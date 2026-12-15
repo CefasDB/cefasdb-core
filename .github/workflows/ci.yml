@@ -128,11 +128,11 @@ jobs:
           go-version-file: go.mod
           cache: true
       - name: install gremlins
-        run: go install github.com/go-gremlins/gremlins/cmd/gremlins@latest
+        run: go install github.com/go-gremlins/gremlins/cmd/gremlins@v0.6.0
       - name: gremlins unleash
         continue-on-error: true
         run: |
-          gremlins unleash ./pkg/core/... \
+          gremlins unleash ./internal/core \
             --workers 2 \
             --output mutation-report.json
       - name: upload mutation report
