@@ -75,7 +75,7 @@ func (h *Handlers) HandleTable(w http.ResponseWriter, r *http.Request) {
 		httpx.WriteErr(w, http.StatusBadRequest, fmt.Errorf("table name required"))
 		return
 	}
-	if !auth.RequireAnyScope(w, r, auth.ScopeTableDescribe) {
+	if !auth.RequireAnyScope(w, r, auth.TableScopes(auth.ScopeTableDescribe, name)...) {
 		return
 	}
 	td, err := h.cat.Describe(name)
@@ -91,12 +91,14 @@ func (h *Handlers) HandleTable(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handlers) create(w http.ResponseWriter, r *http.Request) {
-	if !auth.RequireAnyScope(w, r, auth.ScopeTableCreate) {
-		return
-	}
+	// The body names the table, so the per-table scope is checked after
+	// decoding it.
 	var req createTableRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		httpx.WriteErr(w, http.StatusBadRequest, err)
+		return
+	}
+	if !auth.RequireAnyScope(w, r, auth.TableScopes(auth.ScopeTableCreate, req.Name)...) {
 		return
 	}
 	td := types.TableDescriptor{
@@ -145,9 +147,6 @@ func (h *Handlers) HandleUpdateTimeToLive(w http.ResponseWriter, r *http.Request
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
-	if !auth.RequireAnyScope(w, r, auth.ScopeTableCreate) {
-		return
-	}
 	var req struct {
 		Table         string `json:"table"`
 		AttributeName string `json:"attributeName"`
@@ -157,6 +156,9 @@ func (h *Handlers) HandleUpdateTimeToLive(w http.ResponseWriter, r *http.Request
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(&req); err != nil {
 		httpx.WriteErr(w, http.StatusBadRequest, err)
+		return
+	}
+	if !auth.RequireAnyScope(w, r, auth.TableScopes(auth.ScopeTableCreate, req.Table)...) {
 		return
 	}
 	td, err := h.cat.Describe(req.Table)

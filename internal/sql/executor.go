@@ -53,12 +53,16 @@ type Reader interface {
 	ScanTable(table string, limit int) ([]types.Item, error)
 }
 
-// Writer is the mutation surface the SQL executor needs. Two methods —
-// PutItemWith covers INSERT and UPDATE (read-modify-write through
-// Reader.GetItem first), DeleteItemWith covers DELETE.
+// Writer is the mutation surface the SQL executor needs. PutItemWith
+// covers INSERT; UpdateItemFunc covers UPDATE and DeleteItemFunc a
+// conditional DELETE, both as one read-modify-write under the item's
+// key lock so concurrent writers cannot lose updates; DeleteItemWith
+// covers an unconditional DELETE.
 type Writer interface {
 	PutItemWith(td types.TableDescriptor, item types.Item, opts pebble.PutOptions) error
 	DeleteItemWith(td types.TableDescriptor, key types.Item, opts pebble.DeleteOptions) error
+	UpdateItemFunc(td types.TableDescriptor, key types.Item, fn func(prior types.Item) (types.Item, error)) (prior, next types.Item, err error)
+	DeleteItemFunc(td types.TableDescriptor, key types.Item, check func(prior types.Item) error) (prior types.Item, err error)
 }
 
 // Storage composes Reader and Writer. The real *pebble.DB satisfies
@@ -261,43 +265,49 @@ func (e *Executor) execInsert(p *PlanPutItem) (*Result, error) {
 }
 
 func (e *Executor) execUpdate(p *PlanUpdate) (*Result, error) {
-	prior, err := e.Storage.GetItem(p.Table, p.Descriptor.KeySchema, p.Key)
+	// The condition, the actions and the write run as one
+	// read-modify-write under the item's key lock: a separate read and
+	// write would let a concurrent writer's update be lost.
+	var oldImage types.Item
+	_, next, err := e.Storage.UpdateItemFunc(p.Descriptor, p.Key, func(prior types.Item) (types.Item, error) {
+		if prior == nil {
+			return nil, nil
+		}
+		if p.If != nil {
+			ok, err := EvalBool(p.If, prior, nil)
+			if err != nil {
+				return nil, err
+			}
+			if !ok {
+				return nil, storage.ErrConditionFailed
+			}
+		}
+		oldImage = cloneItem(prior)
+		for _, a := range p.Actions {
+			if isCounterAttribute(p.Descriptor, a.Column) {
+				return nil, fmt.Errorf("UPDATE cannot modify counter column %q; use AtomicUpdate", a.Column)
+			}
+			if err := applyAction(prior, a); err != nil {
+				return nil, fmt.Errorf("UPDATE %s %q: %w", actionKindName(a.Kind), a.Column, err)
+			}
+		}
+		return prior, nil
+	})
 	if err != nil {
-		if errors.Is(err, types.ErrItemNotFound) {
-			return &Result{AffectedRows: 0}, nil
-		}
 		return nil, err
 	}
-	if p.If != nil {
-		ok, err := EvalBool(p.If, prior, nil)
-		if err != nil {
-			return nil, err
-		}
-		if !ok {
-			return nil, storage.ErrConditionFailed
-		}
-	}
-	oldImage := cloneItem(prior)
-	for _, a := range p.Actions {
-		if isCounterAttribute(p.Descriptor, a.Column) {
-			return nil, fmt.Errorf("UPDATE cannot modify counter column %q; use AtomicUpdate", a.Column)
-		}
-		if err := applyAction(prior, a); err != nil {
-			return nil, fmt.Errorf("UPDATE %s %q: %w", actionKindName(a.Kind), a.Column, err)
-		}
-	}
-	if err := e.Storage.PutItemWith(p.Descriptor, prior, pebble.PutOptions{AllowCounterWrite: true}); err != nil {
-		return nil, err
+	if next == nil {
+		return &Result{AffectedRows: 0}, nil
 	}
 	if e.MutationHook != nil {
-		if err := e.MutationHook(ItemMutation{Table: p.Table, OldItem: cloneItem(oldImage), NewItem: cloneItem(prior)}); err != nil {
+		if err := e.MutationHook(ItemMutation{Table: p.Table, OldItem: cloneItem(oldImage), NewItem: cloneItem(next)}); err != nil {
 			return nil, err
 		}
 	}
 	res := &Result{AffectedRows: 1}
 	switch p.Returning {
 	case ReturningNew, ReturningAll:
-		res.Rows = []types.Item{cloneItem(prior)}
+		res.Rows = []types.Item{cloneItem(next)}
 	case ReturningOld:
 		res.Rows = []types.Item{oldImage}
 	}
@@ -307,22 +317,26 @@ func (e *Executor) execUpdate(p *PlanUpdate) (*Result, error) {
 func (e *Executor) execDelete(p *PlanDelete) (*Result, error) {
 	var oldImage types.Item
 	if p.If != nil || p.Returning != ReturningNone || e.MutationHook != nil {
-		prior, err := e.Storage.GetItem(p.Table, p.Descriptor.KeySchema, p.Key)
-		if err != nil && !errors.Is(err, types.ErrItemNotFound) {
+		// The condition and the old image come from the same locked read
+		// as the delete, so a concurrent write cannot slip in between.
+		prior, err := e.Storage.DeleteItemFunc(p.Descriptor, p.Key, func(prior types.Item) error {
+			if p.If == nil {
+				return nil
+			}
+			ok, err := EvalBool(p.If, prior, nil)
+			if err != nil {
+				return err
+			}
+			if !ok {
+				return storage.ErrConditionFailed
+			}
+			return nil
+		})
+		if err != nil {
 			return nil, err
 		}
 		oldImage = prior
-		if p.If != nil {
-			ok, evalErr := EvalBool(p.If, prior, nil)
-			if evalErr != nil {
-				return nil, evalErr
-			}
-			if !ok {
-				return nil, storage.ErrConditionFailed
-			}
-		}
-	}
-	if err := e.Storage.DeleteItemWith(p.Descriptor, p.Key, pebble.DeleteOptions{}); err != nil {
+	} else if err := e.Storage.DeleteItemWith(p.Descriptor, p.Key, pebble.DeleteOptions{}); err != nil {
 		return nil, err
 	}
 	if e.MutationHook != nil {

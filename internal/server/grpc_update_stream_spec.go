@@ -31,7 +31,7 @@ import (
 func (s *GRPCServer) UpdateStreamSpecification(ctx context.Context, req *cefaspb.UpdateStreamSpecificationRequest) (*cefaspb.UpdateStreamSpecificationResponse, error) {
 	_, span := tracing.Tracer().Start(ctx, "UpdateStreamSpecification")
 	defer span.End()
-	if err := requireScope(ctx, auth.ScopeTableCreate); err != nil {
+	if err := requireTableScope(ctx, auth.ScopeTableCreate, req.GetTableName()); err != nil {
 		return nil, err
 	}
 	if req.GetTableName() == "" {

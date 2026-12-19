@@ -243,10 +243,10 @@ func (s *GRPCServer) compact(table string, lower, upper []byte, parallelize bool
 func (s *GRPCServer) CreateTable(ctx context.Context, req *cefaspb.CreateTableRequest) (*cefaspb.CreateTableResponse, error) {
 	ctx, span := tracing.Tracer().Start(ctx, "CreateTable")
 	defer span.End()
-	if err := requireScope(ctx, auth.ScopeTableCreate); err != nil {
+	td := pbToTableDescriptor(req.GetDescriptor_())
+	if err := requireTableScope(ctx, auth.ScopeTableCreate, td.Name); err != nil {
 		return nil, err
 	}
-	td := pbToTableDescriptor(req.GetDescriptor_())
 	if err := s.cat.Create(td); err != nil {
 		return nil, mapStorageErr(err)
 	}
@@ -275,7 +275,7 @@ func (s *GRPCServer) CreateTable(ctx context.Context, req *cefaspb.CreateTableRe
 func (s *GRPCServer) DescribeTable(ctx context.Context, req *cefaspb.DescribeTableRequest) (*cefaspb.DescribeTableResponse, error) {
 	ctx, span := tracing.Tracer().Start(ctx, "DescribeTable")
 	defer span.End()
-	if err := requireScope(ctx, auth.ScopeTableDescribe); err != nil {
+	if err := requireTableScope(ctx, auth.ScopeTableDescribe, req.GetName()); err != nil {
 		return nil, err
 	}
 	td, err := s.cat.Describe(req.GetName())
@@ -317,7 +317,7 @@ func (s *GRPCServer) enrichTableDescriptor(td types.TableDescriptor) types.Table
 func (s *GRPCServer) DropTable(ctx context.Context, req *cefaspb.DropTableRequest) (*cefaspb.DropTableResponse, error) {
 	ctx, span := tracing.Tracer().Start(ctx, "DropTable")
 	defer span.End()
-	if err := requireScope(ctx, auth.ScopeTableDrop); err != nil {
+	if err := requireTableScope(ctx, auth.ScopeTableDrop, req.GetName()); err != nil {
 		return nil, err
 	}
 	if err := s.cat.Drop(req.GetName()); err != nil {
@@ -332,7 +332,7 @@ func (s *GRPCServer) DropTable(ctx context.Context, req *cefaspb.DropTableReques
 func (s *GRPCServer) UpdateTimeToLive(ctx context.Context, req *cefaspb.UpdateTimeToLiveRequest) (*cefaspb.UpdateTimeToLiveResponse, error) {
 	ctx, span := tracing.Tracer().Start(ctx, "UpdateTimeToLive")
 	defer span.End()
-	if err := requireScope(ctx, auth.ScopeTableCreate); err != nil {
+	if err := requireTableScope(ctx, auth.ScopeTableCreate, req.GetTableName()); err != nil {
 		return nil, err
 	}
 	spec := req.GetTimeToLiveSpecification()
@@ -378,7 +378,7 @@ func (s *GRPCServer) UpdateTimeToLive(ctx context.Context, req *cefaspb.UpdateTi
 func (s *GRPCServer) DescribeTimeToLive(ctx context.Context, req *cefaspb.DescribeTimeToLiveRequest) (*cefaspb.DescribeTimeToLiveResponse, error) {
 	ctx, span := tracing.Tracer().Start(ctx, "DescribeTimeToLive")
 	defer span.End()
-	if err := requireScope(ctx, auth.ScopeTableDescribe); err != nil {
+	if err := requireTableScope(ctx, auth.ScopeTableDescribe, req.GetTableName()); err != nil {
 		return nil, err
 	}
 	td, err := s.cat.Describe(req.GetTableName())
@@ -488,7 +488,7 @@ func (s *GRPCServer) GetItem(ctx context.Context, req *cefaspb.GetItemRequest) (
 	if err != nil {
 		return nil, mapStorageErr(err)
 	}
-	rawItem, err := db.GetEncodedItemByKeyBytesCtx(ctx, req.GetTable(), pkBytes, skBytes)
+	rawItem, err := db.GetEncodedItemForKeyCtx(ctx, req.GetTable(), ks, pkBytes, skBytes)
 	if err != nil {
 		if errors.Is(err, types.ErrItemNotFound) {
 			s.observeRangeMetric(rangeMetricRead, pkBytes, uint64(len(pkBytes)), started)
@@ -1483,9 +1483,9 @@ func sqlScopeCheck(ctx context.Context, stmt cefassql.Stmt) error {
 			auth.TableScope(auth.ScopeItemDelete, s.Table),
 			auth.WildcardScope(auth.ScopeItemDelete))
 	case *cefassql.CreateTableStmt:
-		return requireScope(ctx, auth.ScopeTableCreate)
+		return requireTableScope(ctx, auth.ScopeTableCreate, s.Table)
 	case *cefassql.DropTableStmt:
-		return requireScope(ctx, auth.ScopeTableDrop)
+		return requireTableScope(ctx, auth.ScopeTableDrop, s.Table)
 	}
 	return nil
 }
@@ -2470,6 +2470,8 @@ func mapStorageErr(err error) error {
 	case errors.Is(err, types.ErrStreamIteratorInvalid):
 		return status.Error(codes.InvalidArgument, err.Error())
 	case errors.Is(err, types.ErrStreamIteratorExpired), errors.Is(err, types.ErrStreamTrimmed):
+		return status.Error(codes.FailedPrecondition, err.Error())
+	case errors.Is(err, storage.ErrKeyCollision):
 		return status.Error(codes.FailedPrecondition, err.Error())
 	case errors.Is(err, storage.ErrConditionFailed):
 		return status.Error(codes.FailedPrecondition, err.Error())

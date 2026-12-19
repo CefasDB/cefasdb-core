@@ -418,9 +418,9 @@ func sqlEnforceScope(w http.ResponseWriter, r *http.Request, stmt cefassql.Stmt)
 			auth.WildcardScope(auth.ScopeItemDelete),
 		)
 	case *cefassql.CreateTableStmt:
-		return auth.RequireAnyScope(w, r, auth.ScopeTableCreate)
+		return auth.RequireAnyScope(w, r, auth.TableScopes(auth.ScopeTableCreate, s.Table)...)
 	case *cefassql.DropTableStmt:
-		return auth.RequireAnyScope(w, r, auth.ScopeTableDrop)
+		return auth.RequireAnyScope(w, r, auth.TableScopes(auth.ScopeTableDrop, s.Table)...)
 	}
 	return true
 }

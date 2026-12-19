@@ -712,6 +712,9 @@ func mapWriteErr(err error) int {
 	if errors.Is(err, types.ErrTableAlreadyExists) {
 		return http.StatusConflict
 	}
+	if errors.Is(err, storage.ErrKeyCollision) {
+		return http.StatusConflict
+	}
 	if errors.Is(err, types.ErrStreamNotFound) || errors.Is(err, types.ErrStreamShardNotFound) {
 		return http.StatusNotFound
 	}

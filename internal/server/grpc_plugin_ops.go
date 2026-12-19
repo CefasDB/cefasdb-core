@@ -61,7 +61,7 @@ type annConfig struct {
 func (s *GRPCServer) CreateIndex(ctx context.Context, req *cefaspb.CreateIndexRequest) (*cefaspb.CreateIndexResponse, error) {
 	ctx, span := tracing.Tracer().Start(ctx, "CreateIndex")
 	defer span.End()
-	if err := requireScope(ctx, auth.ScopeTableCreate); err != nil {
+	if err := requireTableScope(ctx, auth.ScopeTableCreate, req.GetDescriptor_().GetTable()); err != nil {
 		return nil, err
 	}
 	d := req.GetDescriptor_()
@@ -114,7 +114,7 @@ func (s *GRPCServer) CreateIndex(ctx context.Context, req *cefaspb.CreateIndexRe
 func (s *GRPCServer) DescribeIndex(ctx context.Context, req *cefaspb.DescribeIndexRequest) (*cefaspb.DescribeIndexResponse, error) {
 	ctx, span := tracing.Tracer().Start(ctx, "DescribeIndex")
 	defer span.End()
-	if err := requireScope(ctx, auth.ScopeTableDescribe); err != nil {
+	if err := requireTableScope(ctx, auth.ScopeTableDescribe, req.GetTable()); err != nil {
 		return nil, err
 	}
 	d, ok, err := s.lookupPluginIndexDescriptor(req.GetTable(), req.GetName())
@@ -130,7 +130,7 @@ func (s *GRPCServer) DescribeIndex(ctx context.Context, req *cefaspb.DescribeInd
 func (s *GRPCServer) RebuildIndex(ctx context.Context, req *cefaspb.RebuildIndexRequest) (*cefaspb.RebuildIndexResponse, error) {
 	ctx, span := tracing.Tracer().Start(ctx, "RebuildIndex")
 	defer span.End()
-	if err := requireScope(ctx, auth.ScopeTableCreate); err != nil {
+	if err := requireTableScope(ctx, auth.ScopeTableCreate, req.GetTable()); err != nil {
 		return nil, err
 	}
 	d, ok, err := s.lookupPluginIndexDescriptor(req.GetTable(), req.GetName())

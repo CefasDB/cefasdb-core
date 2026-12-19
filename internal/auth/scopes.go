@@ -40,6 +40,18 @@ func WildcardScope(base string) string {
 	return base + ":*"
 }
 
+// TableScopes lists the scopes that authorize `base` on `table`: the
+// bare scope (every table, as before per-table scopes existed), the
+// table-scoped form and the wildcard, e.g. for "cefas:table:create" on
+// "events": cefas:table:create, cefas:table:create:events and
+// cefas:table:create:*. An empty table accepts only the bare scope.
+func TableScopes(base, table string) []string {
+	if table == "" {
+		return []string{base}
+	}
+	return []string{base, TableScope(base, table), WildcardScope(base)}
+}
+
 // HasScope reports whether `c` holds `want`. Wildcard claims match
 // any sibling: a token holding "cefas:item:write:*" satisfies
 // "cefas:item:write:<any table>". The reverse does NOT hold — a

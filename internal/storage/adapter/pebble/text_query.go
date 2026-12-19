@@ -369,6 +369,10 @@ func (d *DB) walkText(ctx context.Context, td types.TableDescriptor, p textQuery
 			if err != nil {
 				return err
 			}
+			// The primary prefix is pk_hash8: skip rows of a colliding partition key.
+			if td.KeySchema.PK != "" && !storage.ItemPKMatches(item, td.KeySchema.PK, p.pk) {
+				continue
+			}
 			if textMatches(td, p, item) {
 				more, err := visit(item, sk)
 				if err != nil {
