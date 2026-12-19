@@ -589,18 +589,24 @@ func (e *Executor) execQuery(p *PlanQuery) (*Result, error) {
 	)
 	openLow := p.SKLow.T == types.AttrNull
 	openHigh := p.SKHigh.T == types.AttrNull
+	// LIMIT caps the rows returned, not the rows read. Storage may only
+	// apply it when no later step drops or reorders rows.
+	sourceLimit := p.Limit
+	if p.PostFilter != nil || p.OrderDesc {
+		sourceLimit = 0
+	}
 
 	switch {
 	case p.IndexName != "":
 		items, err = e.Storage.QueryByGSI(p.Descriptor, p.IndexName, p.PKValue, pebble.QueryOptions{
 			SKLow:  p.SKLow,
 			SKHigh: p.SKHigh,
-			Limit:  p.Limit,
+			Limit:  sourceLimit,
 		})
 	case openLow && openHigh:
-		items, err = e.Storage.QueryByPK(p.Table, p.Descriptor.KeySchema, p.PKValue, p.Limit)
+		items, err = e.Storage.QueryByPK(p.Table, p.Descriptor.KeySchema, p.PKValue, sourceLimit)
 	default:
-		items, err = e.Storage.QueryByPKRange(p.Table, p.Descriptor.KeySchema, p.PKValue, p.SKLow, p.SKHigh, p.Limit)
+		items, err = e.Storage.QueryByPKRange(p.Table, p.Descriptor.KeySchema, p.PKValue, p.SKLow, p.SKHigh, sourceLimit)
 	}
 	if err != nil {
 		return nil, err
@@ -618,11 +624,14 @@ func (e *Executor) execQuery(p *PlanQuery) (*Result, error) {
 		}
 		items = filtered
 	}
-	if p.Count {
-		return &Result{AffectedRows: len(items)}, nil
-	}
 	if p.OrderDesc {
 		reverse(items)
+	}
+	if p.Limit > 0 && len(items) > p.Limit {
+		items = items[:p.Limit]
+	}
+	if p.Count {
+		return &Result{AffectedRows: len(items)}, nil
 	}
 	if len(p.Project) > 0 {
 		project(items, p.Project)
