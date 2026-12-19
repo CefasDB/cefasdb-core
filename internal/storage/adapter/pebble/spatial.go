@@ -345,6 +345,9 @@ func iterateAndResolve(
 		if err != nil {
 			return fmt.Errorf("decode item: %w", err)
 		}
+		if td.KeySchema.PK != "" && !storage.ItemPKMatches(item, td.KeySchema.PK, primaryPK) {
+			continue
+		}
 		if !accept(item) {
 			continue
 		}

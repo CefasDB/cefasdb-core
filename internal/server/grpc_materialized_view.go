@@ -28,7 +28,7 @@ const mvPropagationTimeout = 5 * time.Second
 func (s *GRPCServer) CreateMaterializedView(ctx context.Context, req *cefaspb.CreateMaterializedViewRequest) (*cefaspb.CreateMaterializedViewResponse, error) {
 	ctx, span := tracing.Tracer().Start(ctx, "CreateMaterializedView")
 	defer span.End()
-	if err := requireScope(ctx, auth.ScopeTableCreate); err != nil {
+	if err := requireTableScope(ctx, auth.ScopeTableCreate, req.GetDescriptor_().GetBaseTable(), req.GetDescriptor_().GetName()); err != nil {
 		return nil, err
 	}
 	desc := pbToMVDescriptor(req.GetDescriptor_())

@@ -222,6 +222,36 @@ func TestScopeMatrix(t *testing.T) {
 			wantStatus: http.StatusForbidden,
 		},
 		{
+			name:        "table create scoped to the table allowed",
+			tokenScopes: []string{"cefas:table:create:events"},
+			required:    auth.TableScopes(auth.ScopeTableCreate, "events"),
+			wantStatus:  http.StatusOK,
+		},
+		{
+			name:        "table create scoped to another table denied",
+			tokenScopes: []string{"cefas:table:create:events"},
+			required:    auth.TableScopes(auth.ScopeTableCreate, "other"),
+			wantStatus:  http.StatusForbidden,
+		},
+		{
+			name:        "bare table create still covers every table",
+			tokenScopes: []string{auth.ScopeTableCreate},
+			required:    auth.TableScopes(auth.ScopeTableCreate, "other"),
+			wantStatus:  http.StatusOK,
+		},
+		{
+			name:        "table create wildcard covers every table",
+			tokenScopes: []string{"cefas:table:create:*"},
+			required:    auth.TableScopes(auth.ScopeTableCreate, "other"),
+			wantStatus:  http.StatusOK,
+		},
+		{
+			name:        "table scope without a table needs the bare scope",
+			tokenScopes: []string{"cefas:table:create:*"},
+			required:    auth.TableScopes(auth.ScopeTableCreate, ""),
+			wantStatus:  http.StatusForbidden,
+		},
+		{
 			name:        "cluster admin needed for cluster ops",
 			tokenScopes: []string{"cefas:item:write:*"},
 			required:    []string{auth.ScopeClusterAdmin},

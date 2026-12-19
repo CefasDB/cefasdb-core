@@ -2,7 +2,9 @@ package server
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 
 	"google.golang.org/grpc/codes"
@@ -50,12 +52,12 @@ func (s *GRPCServer) TransactWriteItems(ctx context.Context, req *cefaspb.Transa
 		return nil, mapStorageErr(err)
 	}
 
-	// Two-pass: pre-flight every ConditionExpression (Put / Delete /
-	// ConditionCheck), then commit a single batch with the Puts and
-	// Deletes. A TOCTOU window exists between the read and the
-	// commit; single-pebble-process makes it negligible, multi-shard
-	// would need 2PC anyway.
+	// Every ConditionExpression (Put / Delete / ConditionCheck) becomes a
+	// check the storage evaluates under the same key locks and snapshot
+	// as the commit, so no concurrent writer can change an item between
+	// its check and the write.
 	batchOps := make([]pebble.BatchOp, 0, len(ops))
+	var checks []pebble.BatchCheck
 	mirrorBuckets := make(map[*pebble.DB][]pebble.BatchOp)
 	var primary *pebble.DB
 	var releases []func()
@@ -64,6 +66,7 @@ func (s *GRPCServer) TransactWriteItems(ctx context.Context, req *cefaspb.Transa
 			releases[i]()
 		}
 	}()
+	seen := make(map[string]int, len(ops))
 	for i, op := range ops {
 		key, err := transactKey(op, td.KeySchema)
 		if err != nil {
@@ -73,6 +76,14 @@ func (s *GRPCServer) TransactWriteItems(ctx context.Context, req *cefaspb.Transa
 		if err != nil {
 			return nil, status.Errorf(codes.InvalidArgument, "ops[%d]: %v", i, err)
 		}
+		dup, err := transactItemID(key, td.KeySchema)
+		if err != nil {
+			return nil, status.Errorf(codes.InvalidArgument, "ops[%d]: %v", i, err)
+		}
+		if first, ok := seen[dup]; ok {
+			return nil, status.Errorf(codes.InvalidArgument, "ops[%d]: same item as ops[%d]; a transaction may touch each item once", i, first)
+		}
+		seen[dup] = i
 		targets, err := s.writeTargetsForPK(pkBytes)
 		if err != nil {
 			return nil, mapStorageErr(err)
@@ -85,8 +96,7 @@ func (s *GRPCServer) TransactWriteItems(ctx context.Context, req *cefaspb.Transa
 		}
 
 		if cond := strings.TrimSpace(op.GetConditionExpression()); cond != "" {
-			c, err := storage.ParseCondition(cond)
-			if err != nil {
+			if _, err := storage.ParseCondition(cond); err != nil {
 				return nil, status.Errorf(codes.InvalidArgument, "ops[%d].condition_expression: %v", i, err)
 			}
 			rawBinds, err := pbToItem(op.GetBinds())
@@ -97,17 +107,7 @@ func (s *GRPCServer) TransactWriteItems(ctx context.Context, req *cefaspb.Transa
 			for k, v := range rawBinds {
 				binds[strings.TrimPrefix(k, ":")] = v
 			}
-			prior, err := primary.GetItemCtx(ctx, table, td.KeySchema, key)
-			if err != nil && err != types.ErrItemNotFound {
-				return nil, mapStorageErr(err)
-			}
-			ok, err := c.Evaluate(prior, binds)
-			if err != nil {
-				return nil, status.Errorf(codes.InvalidArgument, "ops[%d]: evaluate condition: %v", i, err)
-			}
-			if !ok {
-				return nil, status.Errorf(codes.FailedPrecondition, "ops[%d]: condition failed", i)
-			}
+			checks = append(checks, pebble.BatchCheck{Index: i, Key: key, Condition: cond, Binds: binds})
 		}
 		var batchOp *pebble.BatchOp
 		switch x := op.GetOp().(type) {
@@ -122,7 +122,7 @@ func (s *GRPCServer) TransactWriteItems(ctx context.Context, req *cefaspb.Transa
 			next := pebble.BatchOp{Op: pebble.BatchOpDelete, Key: key}
 			batchOp = &next
 		case *cefaspb.TransactWriteOp_ConditionCheck_:
-			// already evaluated above; emits no mutation
+			// Only a check; emits no mutation.
 		default:
 			return nil, status.Errorf(codes.InvalidArgument, "ops[%d]: missing op", i)
 		}
@@ -133,13 +133,18 @@ func (s *GRPCServer) TransactWriteItems(ctx context.Context, req *cefaspb.Transa
 			}
 		}
 	}
+	if len(batchOps) == 0 && len(checks) > 0 {
+		if err := primary.BatchWriteItemCheckedCtx(ctx, td, nil, checks); err != nil {
+			return nil, mapTransactErr(err)
+		}
+	}
 	if len(batchOps) > 0 {
 		pluginPlan, err := s.planPluginIndexBatch(primary, td, batchOps)
 		if err != nil {
 			return nil, mapWriteMutationErr(err)
 		}
-		if err := primary.BatchWriteItemCtx(ctx, td, batchOps); err != nil {
-			return nil, mapStorageErr(err)
+		if err := primary.BatchWriteItemCheckedCtx(ctx, td, batchOps, checks); err != nil {
+			return nil, mapTransactErr(err)
 		}
 		for mirror, mirrorOps := range mirrorBuckets {
 			if err := mirror.BatchWriteItemCtx(ctx, td, mirrorOps); err != nil {
@@ -260,4 +265,32 @@ func transactKey(op *cefaspb.TransactWriteOp, ks types.KeySchema) (types.Item, e
 		return nil, fmt.Errorf("missing op")
 	}
 	return pbToItem(raw)
+}
+
+// transactItemID identifies the item an op touches, for rejecting two
+// ops on one item (DynamoDB rejects them too).
+func transactItemID(key types.Item, ks types.KeySchema) (string, error) {
+	pk, err := storage.AttrCanonicalBytes(key[ks.PK])
+	if err != nil {
+		return "", fmt.Errorf("PK %q: %w", ks.PK, err)
+	}
+	id := strconv.Itoa(len(pk)) + ":" + string(pk)
+	if ks.SK != "" {
+		sk, err := storage.AttrCanonicalBytes(key[ks.SK])
+		if err != nil {
+			return "", fmt.Errorf("SK %q: %w", ks.SK, err)
+		}
+		id += string(sk)
+	}
+	return id, nil
+}
+
+// mapTransactErr keeps the "ops[i]: condition failed" message of a
+// failed check; other errors map as storage errors.
+func mapTransactErr(err error) error {
+	var failed *storage.ConditionFailedAt
+	if errors.As(err, &failed) {
+		return status.Error(codes.FailedPrecondition, failed.Error())
+	}
+	return mapStorageErr(err)
 }

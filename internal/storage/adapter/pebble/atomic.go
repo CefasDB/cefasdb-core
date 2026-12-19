@@ -170,6 +170,9 @@ func (d *DB) AtomicUpdate(td types.TableDescriptor, keyAttrs types.Item, opts At
 			return AtomicResult{}, fmt.Errorf("decode prior: %w", err)
 		}
 	}
+	if err := checkPriorOwner(priorItem, td.KeySchema.PK, pk); err != nil {
+		return AtomicResult{}, err
+	}
 
 	if !cond.IsZero() {
 		ok, err := cond.Evaluate(priorItem, opts.Binds)

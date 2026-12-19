@@ -154,6 +154,17 @@ func requireScope(ctx context.Context, scope string) error {
 	return requireAnyScope(ctx, scope)
 }
 
+// requireTableScope checks a table-administration scope for one table:
+// the bare scope, its table-scoped form or its wildcard (auth.TableScopes).
+func requireTableScope(ctx context.Context, base string, tables ...string) error {
+	for _, table := range tables {
+		if err := requireAnyScope(ctx, auth.TableScopes(base, table)...); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func requireAnyScope(ctx context.Context, scopes ...string) error {
 	claims, ok := identitymw.ClaimsFromContext(ctx)
 	if !ok {

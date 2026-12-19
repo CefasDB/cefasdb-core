@@ -272,8 +272,20 @@ func TableBase(table string) string { return pTables + table }
 
 func escapeKeySegment(s string) string { return url.PathEscape(s) }
 
+// pkHashSum is the partition hash. Tests replace it to force collisions.
+var pkHashSum = xxhash.Sum64
+
+// SetPKHashForTesting replaces the storage partition hash and returns a
+// function that restores it. Only tests call it, to force collisions;
+// it is not safe for concurrent use with storage operations.
+func SetPKHashForTesting(f func([]byte) uint64) (restore func()) {
+	prev := pkHashSum
+	pkHashSum = f
+	return func() { pkHashSum = prev }
+}
+
 func pkHash8(serialized []byte) []byte {
-	h := xxhash.Sum64(serialized)
+	h := pkHashSum(serialized)
 	var b [8]byte
 	binary.BigEndian.PutUint64(b[:], h)
 	return b[:]

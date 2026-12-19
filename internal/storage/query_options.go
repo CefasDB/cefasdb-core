@@ -1,6 +1,10 @@
 package storage
 
-import "github.com/CefasDb/cefasdb/pkg/types"
+import (
+	"fmt"
+
+	"github.com/CefasDb/cefasdb/pkg/types"
+)
 
 // PutOptions controls optional behaviour for PutItem-style writes.
 type PutOptions struct {
@@ -49,3 +53,26 @@ const (
 	BatchOpPut BatchOpKind = iota + 1
 	BatchOpDelete
 )
+
+// BatchCheck is a condition a checked batch write evaluates against the
+// current item at Key, under the same key locks as the write. Index is
+// the caller's position for the check (e.g. the transaction op index),
+// reported back in ConditionFailedAt.
+type BatchCheck struct {
+	Index     int
+	Key       types.Item
+	Condition string
+	Binds     map[string]types.AttributeValue
+}
+
+// ConditionFailedAt reports which check of a checked batch write failed.
+// It matches ErrConditionFailed under errors.Is.
+type ConditionFailedAt struct {
+	Index int
+}
+
+func (e *ConditionFailedAt) Error() string {
+	return fmt.Sprintf("ops[%d]: condition failed", e.Index)
+}
+
+func (e *ConditionFailedAt) Unwrap() error { return ErrConditionFailed }
