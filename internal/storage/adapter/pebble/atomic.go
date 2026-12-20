@@ -63,10 +63,8 @@ const (
 // tight; bigger mutators should compose multiple actions instead.
 var ErrAtomicUnsupported = errors.New("cefas/storage: atomic action not supported")
 
-// atomicMutexShards is the fanout of the per-key mutex pool. 64 buckets
-// is plenty for counter workloads: contention only matters when two
-// writers land on the same shard *and* the same bucket, which collapses
-// to a Mutex.Lock anyway.
+// The default implementation holds the selected stripes through commit.
+// The optional per-DB registry in primary_locks.go keeps that scope per key.
 const (
 	atomicMutexShards     = 64
 	atomicDedupTTL        = 60 * time.Second
@@ -78,10 +76,6 @@ var (
 	atomicMu   [atomicMutexShards]sync.Mutex
 	atomicSeed = maphash.MakeSeed()
 )
-
-func atomicLock(key []byte) *sync.Mutex {
-	return &atomicMu[atomicLockIndex(key)]
-}
 
 func atomicLockIndex(key []byte) uint64 {
 	var h maphash.Hash
@@ -145,9 +139,8 @@ func (d *DB) AtomicUpdate(td types.TableDescriptor, keyAttrs types.Item, opts At
 		return AtomicResult{}, fmt.Errorf("condition: %w", err)
 	}
 
-	mu := atomicLock(primaryKey)
-	mu.Lock()
-	defer mu.Unlock()
+	guard := d.lockPrimaryKey(primaryKey)
+	defer guard.unlock()
 	// Reserved immediately before the sequence allocation below and
 	// released after the commit returned.
 	var stream nativeStreamReservation

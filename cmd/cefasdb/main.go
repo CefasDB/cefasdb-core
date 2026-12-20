@@ -110,6 +110,7 @@ func main() {
 		streamRetentionCleanupBatch = flag.Int("storage-stream-retention-cleanup-batch-size", 0, "Maximum expired CDC records removed per cleanup tick. 0 inherits config/default.")
 		storageChangeLogMode        = flag.String("storage-changelog-mode", "", "Physical changelog mode: always, streams-only, or off. Empty inherits config/default.")
 		storageAdaptiveMode         = flag.Bool("storage-adaptive-mode", false, "Enable workload-mode adaptive tuner (read/write ratio observer adjusts commitLoop merge cap and retention interval). Off by default.")
+		storageKeyLocks             = flag.Bool("storage-key-locks", false, "Use experimental per-key Pebble locks")
 		ttlReaperEnabled            = flag.Bool("storage-ttl-reaper-enabled", false, "Enable leader-owned background row/index expiration cleanup.")
 		ttlReaperInterval           = flag.Duration("storage-ttl-reaper-interval", 0, "TTL sweep interval; zero inherits config/default.")
 		ttlReaperBatchSize          = flag.Int("storage-ttl-reaper-batch-size", 0, "TTL pointer budget per table per sweep; zero inherits config/default.")
@@ -340,6 +341,7 @@ func main() {
 			StreamRetention:               bootstrapserver.StreamRetentionOptions(cfg),
 			ChangeLogMode:                 cfg.Storage.ChangeLogMode,
 			AdaptiveStorageMode:           *storageAdaptiveMode,
+			StorageKeyLocks:               *storageKeyLocks,
 			RaftProfile:                   cfg.Storage.RaftProfile,
 			HeartbeatMS:                   int(cfg.Raft.HeartbeatTimeout / time.Millisecond),
 			ElectionMS:                    int(cfg.Raft.ElectionTimeout / time.Millisecond),
@@ -370,7 +372,9 @@ func main() {
 		logger.Info("multi-Raft enabled", "shards", cfg.Cluster.Shards, "mux", cfg.Cluster.MuxAddr, "peers", cfg.Cluster.Peers)
 	} else {
 		var err error
-		db, err = pebble.Open(bootstrapserver.StorageOptions(cfg, cfg.Data))
+		options := bootstrapserver.StorageOptions(cfg, cfg.Data)
+		options.KeyLocks = *storageKeyLocks
+		db, err = pebble.Open(options)
 		if err != nil {
 			logger.Error("open pebble", "err", err)
 			os.Exit(1)

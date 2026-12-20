@@ -30,9 +30,8 @@ func (d *DB) UpdateItemFunc(td types.TableDescriptor, keyAttrs types.Item, fn fu
 	if err := d.rmwReadBarrier(); err != nil {
 		return nil, nil, err
 	}
-	mu := atomicLock(primaryKey)
-	mu.Lock()
-	defer mu.Unlock()
+	guard := d.lockPrimaryKey(primaryKey)
+	defer guard.unlock()
 
 	prior, err = d.readPriorLocked(td, primaryKey, pk)
 	if err != nil {
@@ -76,9 +75,8 @@ func (d *DB) DeleteItemFunc(td types.TableDescriptor, keyAttrs types.Item, check
 	if err := d.rmwReadBarrier(); err != nil {
 		return nil, err
 	}
-	mu := atomicLock(primaryKey)
-	mu.Lock()
-	defer mu.Unlock()
+	guard := d.lockPrimaryKey(primaryKey)
+	defer guard.unlock()
 
 	prior, err = d.readPriorLocked(td, primaryKey, pk)
 	if err != nil {
@@ -105,7 +103,7 @@ func (d *DB) rmwReadBarrier() error {
 }
 
 // readPriorLocked reads the current item for a read-modify-write. The
-// caller holds atomicLock(primaryKey). An item hidden from GetItem (TTL
+// caller holds the primary-key lock. An item hidden from GetItem (TTL
 // visibility) reads as absent; an item of a colliding partition key is
 // ErrKeyCollision.
 func (d *DB) readPriorLocked(td types.TableDescriptor, primaryKey, pk []byte) (types.Item, error) {

@@ -326,7 +326,7 @@ func (c *ttlChunk) empty() bool {
 // ttlReaperMaxChunkBytes (a single victim larger than that commits alone).
 func (sw *ttlSweep) group(ctx context.Context, victims []ttlVictim, keys [][]byte) error {
 	db := sw.r.db
-	unlock := lockPrimaryKeys(keys)
+	unlock := db.lockPrimaryKeys(keys)
 	defer unlock()
 	chunk := &ttlChunk{b: db.Batch()}
 	defer func() { _ = chunk.b.Close() }()
