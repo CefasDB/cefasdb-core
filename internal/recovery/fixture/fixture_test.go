@@ -18,6 +18,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	recoverymodel "github.com/CefasDb/cefasdb/internal/recovery/model"
@@ -401,16 +402,22 @@ func TestRunWorkloadReplayReturnsCommittedResultAndSeedAcceptsMarker(t *testing.
 		Manifest: manifest, Contract: contract, ContractRef: ref, Phase: "replay-v1",
 		Duration: time.Second, Workers: 1, QueueDepth: 2, RPCTimeout: 100 * time.Millisecond,
 	}
-	start := time.Date(2100, 1, 1, 0, 0, 0, 0, time.UTC)
-	first, err := runWorkload(context.Background(), fake, newFakeClock(start), request)
-	if err != nil {
-		t.Fatal(err)
-	}
-	afterFirst := fake.mutationSnapshot()
-	second, err := runWorkload(context.Background(), fake, newFakeClock(start), request)
-	if err != nil {
-		t.Fatal(err)
-	}
+	// Advance virtual time only when the scheduler and worker are both
+	// blocked. An eager timer can otherwise fire during a simulated RPC.
+	var first, second WorkloadReport
+	var afterFirst mutationCounts
+	synctest.Test(t, func(t *testing.T) {
+		var err error
+		first, err = runWorkload(t.Context(), fake, realWorkloadClock{}, request)
+		if err != nil {
+			t.Fatal(err)
+		}
+		afterFirst = fake.mutationSnapshot()
+		second, err = runWorkload(t.Context(), fake, realWorkloadClock{}, request)
+		if err != nil {
+			t.Fatal(err)
+		}
+	})
 	if !reflect.DeepEqual(first, second) {
 		t.Fatalf("replayed workload result changed:\nfirst=%+v\nsecond=%+v", first, second)
 	}
