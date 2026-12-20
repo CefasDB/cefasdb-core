@@ -11,14 +11,14 @@ import (
 // openMemPebble returns an in-memory Pebble DB for benchmarks. Memory
 // FS keeps the micro-bench numbers focused on the encode / batch merge
 // CPU rather than disk variance.
-func openMemPebble(b *testing.B) *pebbledb.DB {
-	b.Helper()
+func openMemPebble(tb testing.TB) *pebbledb.DB {
+	tb.Helper()
 	opts := &pebbledb.Options{FS: vfs.NewMem()}
 	d, err := pebbledb.Open("bench", opts)
 	if err != nil {
-		b.Fatalf("open mem pebble: %v", err)
+		tb.Fatalf("open mem pebble: %v", err)
 	}
-	b.Cleanup(func() { _ = d.Close() })
+	tb.Cleanup(func() { _ = d.Close() })
 	return d
 }
 
@@ -38,50 +38,34 @@ func makeBatchRepr(b *testing.B, d *pebbledb.DB, key, value []byte) []byte {
 	return cp
 }
 
-// BenchmarkApplyLoopMergeMicro replays the hot section of db.go
-// applyLoop: take N independent payload reprs, build a merged batch
-// via SetRepr+Apply, and produce the final encoded payload. Wave 3
-// #432 will remove the two append-copies inside the loop body; this
-// benchmark captures the savings.
+// BenchmarkApplyLoopMergeMicro exercises the production merge and encode
+// path with the queue and the writers' original batches already prepared.
 func BenchmarkApplyLoopMergeMicro(b *testing.B) {
 	const valueSize = 256
-	for _, mergeSize := range []int{8, 32, 64, 128} {
+	for _, mergeSize := range []int{1, 8, 32, 64, 128} {
 		b.Run(fmt.Sprintf("merge=%d", mergeSize), func(b *testing.B) {
 			d := openMemPebble(b)
-			reprs := make([][]byte, mergeSize)
+			reqs := make([]*applyReq, mergeSize)
 			val := make([]byte, valueSize)
-			for i := range reprs {
+			for i := range reqs {
 				key := []byte(fmt.Sprintf("k%08d", i))
-				reprs[i] = makeBatchRepr(b, d, key, val)
+				reqs[i] = applyRequest(makeBatchRepr(b, d, key, val))
 			}
 			enc, err := newRaftPayloadEncoder(Config{})
 			if err != nil {
-				b.Fatalf("encoder: %v", err)
+				b.Fatal(err)
 			}
 			b.ReportAllocs()
 			b.SetBytes(int64(valueSize * mergeSize))
 			b.ResetTimer()
 			for i := 0; i < b.N; i++ {
-				merged := d.NewBatch()
-				// First payload — same shape as applyLoop "first" path.
-				if err := merged.SetRepr(append([]byte(nil), reprs[0]...)); err != nil {
-					b.Fatalf("setrepr first: %v", err)
+				repr, valid := mergeApplyRequests(reqs)
+				if len(valid) != mergeSize {
+					b.Fatal("unexpected batch rejection")
 				}
-				// Remaining payloads — same shape as the drain loop.
-				for j := 1; j < mergeSize; j++ {
-					tmp := d.NewBatch()
-					if err := tmp.SetRepr(append([]byte(nil), reprs[j]...)); err != nil {
-						b.Fatalf("setrepr merge: %v", err)
-					}
-					if err := merged.Apply(tmp, nil); err != nil {
-						b.Fatalf("apply: %v", err)
-					}
-					_ = tmp.Close()
+				if _, err := enc.encodeOwned(repr); err != nil {
+					b.Fatal(err)
 				}
-				if _, err := enc.Encode(merged.Repr()); err != nil {
-					b.Fatalf("encode: %v", err)
-				}
-				_ = merged.Close()
 			}
 		})
 	}
