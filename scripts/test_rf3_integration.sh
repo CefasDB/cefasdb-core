@@ -1,16 +1,17 @@
 #!/usr/bin/env bash
-# Provision both fresh clusters required by TestFreshRF3TypedClientEvidence.
 set -euo pipefail
+# Run the timed MMR probe alone. Only the recovery fixture needs six live nodes.
+tests=(go test -tags=integration -race -count=1 -timeout=15m)
+result=0
+"${tests[@]}" ./internal/core/query/mmr || result=1
+go list -tags=integration ./... | grep -Ev '/internal/(core/query/mmr|recovery/fixture)$' | xargs "${tests[@]}" || result=1
+
 root=$(mktemp -d)
 pids=()
-cleanup() {
-  if (( ${#pids[@]} )); then
-    kill "${pids[@]}" 2>/dev/null || true
-    wait || true
-  fi
+trap '
+  if (( ${#pids[@]} )); then kill "${pids[@]}" 2>/dev/null || true; wait || true; fi
   rm -rf -- "$root"
-}
-trap cleanup EXIT
+' EXIT
 
 peers() {
   local base=$1 prefix=${2:-} i sep=''
@@ -31,7 +32,6 @@ for base in 19100 19200; do
     pids+=("$!")
   done
 done
-
 deadline=$((SECONDS+45))
 for port in 1911{1,2,3} 1921{1,2,3}; do
   until curl -fs --max-time 1 "http://127.0.0.1:$port/v1/cluster/status" |
@@ -46,4 +46,5 @@ for port in 1911{1,2,3} 1921{1,2,3}; do
 done
 for pid in "${pids[@]}"; do kill -0 "$pid"; done
 export CEFAS_RECOVERY_RF3_ENDPOINTS=127.0.0.1:19121,127.0.0.1:19221
-go test -tags=integration -race -count=1 -timeout=15m "${@:-./...}"
+"${tests[@]}" ./internal/recovery/fixture || result=1
+exit "$result"
