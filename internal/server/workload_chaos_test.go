@@ -219,7 +219,14 @@ func startQuotaFixture(t *testing.T, floodMaxInFlight int) (cefaspb.CefasClient,
 	cat.OnServiceLevelChanged(quota.Invalidate)
 	srv := server.NewGRPCServer(db, cat, nil)
 
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	return quotaClients(t, srv, quota)
+}
+
+func quotaClients(
+	t *testing.T, srv *server.GRPCServer, quota *server.SLQuotaController,
+) (cefaspb.CefasClient, cefaspb.CefasClient) {
+	t.Helper()
+	ln, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatalf("listen: %v", err)
 	}

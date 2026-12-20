@@ -3,6 +3,7 @@ package pebble
 import (
 	"errors"
 	"hash/maphash"
+	"reflect"
 	"strconv"
 	"sync"
 	"testing"
@@ -12,6 +13,15 @@ import (
 	"github.com/CefasDb/cefasdb/internal/testutil/wait"
 	"github.com/CefasDb/cefasdb/pkg/types"
 )
+
+const missingID = "attribute_not_exists(id)"
+
+func requireLockTestSuccess(t *testing.T, err error) {
+	t.Helper()
+	if err != nil {
+		t.Fatal(err)
+	}
+}
 
 func TestPrimaryKeyLocksConditionalPut(t *testing.T) {
 	t.Parallel()
@@ -25,12 +35,7 @@ func TestPrimaryKeyLocksConditionalPut(t *testing.T) {
 
 func checkConditionalPut(t *testing.T, enabled bool) {
 	t.Helper()
-	const missingID = "attribute_not_exists(id)"
-	db, err := Open(Options{Path: t.TempDir(), KeyLocks: enabled})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = db.Close() }()
+	db := openChangeLogTestDBWithOptions(t, Options{KeyLocks: enabled})
 	td := types.TableDescriptor{Name: "conditions", KeySchema: types.KeySchema{PK: "id"}}
 	start := make(chan struct{})
 	results := make(chan error, 32)
@@ -109,11 +114,7 @@ func TestPrimaryKeyLockPartitionCollision(t *testing.T) {
 
 func TestDisjointBatchesOverlapCommit(t *testing.T) {
 	t.Parallel()
-	db, err := Open(Options{Path: t.TempDir(), ChangeLogMode: ChangeLogModeStreamsOnly, KeyLocks: true})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = db.Close() }()
+	db := openChangeLogTestDBWithOptions(t, Options{ChangeLogMode: ChangeLogModeStreamsOnly, KeyLocks: true})
 	td := types.TableDescriptor{Name: "overlap", KeySchema: types.KeySchema{PK: "id"}}
 	r := &blockedNativeCommit{db: db, first: make(chan struct{}), release: make(chan struct{})}
 	db.AttachReplicator(r)
@@ -160,22 +161,16 @@ func writeDisjointBatch(db *DB, td types.TableDescriptor, prefix string) <-chan 
 // commit, even when none of its mutations target that key.
 func TestPrimaryKeyLocksCoverBatchChecks(t *testing.T) {
 	t.Parallel()
-	db, err := Open(Options{Path: t.TempDir(), KeyLocks: true, ChangeLogMode: ChangeLogModeStreamsOnly})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = db.Close() }()
+	db := openChangeLogTestDBWithOptions(t, Options{KeyLocks: true, ChangeLogMode: ChangeLogModeStreamsOnly})
 	td := types.TableDescriptor{Name: "checks", KeySchema: types.KeySchema{PK: "id"}}
-	key := types.Item{"id": {T: types.AttrS, S: "condition"}}
-	item := types.Item{"id": {T: types.AttrS, S: "target"}}
+	key := types.Item{"id": streamS("condition")}
+	item := types.Item{"id": streamS("target")}
 	ops := []BatchOp{{Op: BatchOpPut, Item: item}}
-	checks := []BatchCheck{{Key: key, Index: 2, Condition: "attribute_not_exists(id)"}}
+	checks := []BatchCheck{{Key: key, Index: 2, Condition: missingID}}
 	r := &blockedNativeCommit{db: db, first: make(chan struct{}), release: make(chan struct{})}
 	db.AttachReplicator(r)
 	done := make(chan error, 1)
-	go func() { // Joined after releasing the commit gate below.
-		done <- db.BatchWriteItemCheckedCtx(t.Context(), td, ops, checks)
-	}()
+	go func() { done <- db.BatchWriteItemCheckedCtx(t.Context(), td, ops, checks) }()
 	select {
 	case err := <-done:
 		t.Fatalf("batch skipped replication: %v", err)
@@ -184,16 +179,12 @@ func TestPrimaryKeyLocksCoverBatchChecks(t *testing.T) {
 	checkKeyHeld(t, db, td.Name, "condition")
 	checkKeyHeld(t, db, td.Name, "target")
 	close(r.release)
-	if err := <-done; err != nil {
-		t.Fatal(err)
-	}
-	_, _, err = db.UpdateItemFunc(td, key, func(types.Item) (types.Item, error) {
+	requireLockTestSuccess(t, <-done)
+	_, _, err := db.UpdateItemFunc(td, key, func(types.Item) (types.Item, error) {
 		checkKeyHeld(t, db, td.Name, "condition")
 		return key, nil
 	})
-	if err != nil {
-		t.Fatal(err)
-	}
+	requireLockTestSuccess(t, err)
 	err = db.BatchWriteItemCheckedCtx(t.Context(), td, ops, checks)
 	var failed *storage.ConditionFailedAt
 	if !errors.As(err, &failed) || failed.Index != 2 {
@@ -203,9 +194,7 @@ func TestPrimaryKeyLocksCoverBatchChecks(t *testing.T) {
 		checkKeyHeld(t, db, td.Name, "condition")
 		return nil
 	})
-	if err != nil {
-		t.Fatal(err)
-	}
+	requireLockTestSuccess(t, err)
 }
 
 // Inspect during a paused operation so the test needs no timing assumptions.
@@ -227,44 +216,44 @@ func checkKeyHeld(t *testing.T, db *DB, table, pk string) {
 func TestPrimaryKeyLocksMemoryCommit(t *testing.T) {
 	t.Parallel()
 	db := openChangeLogTestDBWithOptions(t, Options{KeyLocks: true, ChangeLogMode: ChangeLogModeStreamsOnly})
-	td := types.TableDescriptor{Name: "cache", StorageClass: types.StorageClassMemory, KeySchema: types.KeySchema{PK: "id", SK: "seq"}}
+	td := types.TableDescriptor{
+		Name: "cache", StorageClass: types.StorageClassMemory,
+		KeySchema: types.KeySchema{PK: "id", SK: "seq"},
+	}
 	row := func(id, seq string) types.Item { return types.Item{"id": streamS(id), "seq": streamS(seq)} }
 	a, b, c := row("p", "1"), row("p", "2"), row("q", "1")
-	if err := db.PutItem(td.Name, td.KeySchema, a); err != nil {
-		t.Fatal(err)
-	}
-	if err := db.LoadMemoryTable(td.Name); err != nil {
-		t.Fatal(err)
-	}
-	if err := db.BatchWriteItem(td, []BatchOp{{Op: BatchOpPut, Item: b}, {Op: BatchOpPut, Item: c}}); err != nil {
-		t.Fatal(err)
-	}
+	requireLockTestSuccess(t, db.PutItem(td.Name, td.KeySchema, a))
+	requireLockTestSuccess(t, db.LoadMemoryTable(td.Name))
+	requireLockTestSuccess(t, db.BatchWriteItem(td, []BatchOp{{Op: BatchOpPut, Item: b}, {Op: BatchOpPut, Item: c}}))
 	// A failed check must publish neither the delete nor the new value.
 	changed := row("p", "2")
 	changed["value"] = streamS("updated")
 	ops := []BatchOp{{Op: BatchOpDelete, Key: a}, {Op: BatchOpPut, Item: changed}}
-	checks := []BatchCheck{{Key: c, Condition: "attribute_not_exists(id)"}}
+	checks := []BatchCheck{{Key: c, Condition: missingID}}
 	if err := db.BatchWriteItemCheckedCtx(t.Context(), td, ops, checks); !errors.Is(err, storage.ErrConditionFailed) {
 		t.Fatalf("check: %v", err)
 	}
 	got, err := db.QueryByPK(td.Name, td.KeySchema, streamS("p"), 0)
-	if err != nil || len(got) != 2 || got[0]["seq"].S != "1" || got[1]["value"].S != "" {
+	if err != nil || !reflect.DeepEqual(got, []types.Item{a, b}) {
 		t.Fatalf("uncommitted change: %v %v", got, err)
 	}
-	if err := db.BatchWriteItem(td, ops); err != nil {
-		t.Fatal(err)
-	}
+	requireLockTestSuccess(t, db.BatchWriteItem(td, ops))
 	got, err = db.BatchGetItem(td.Name, td.KeySchema, []types.Item{a, b, c})
-	if err != nil || len(got) != 3 || got[0] != nil || got[1]["value"].S != "updated" || got[2]["id"].S != "q" {
+	if err != nil || !reflect.DeepEqual(got, []types.Item{nil, changed, c}) {
 		t.Fatalf("committed batch: %v %v", got, err)
 	}
 	got, err = db.ScanTable(td.Name, 1)
-	if err != nil || len(got) != 1 || got[0]["id"].S == "" {
+	if err != nil || len(got) != 1 || (!reflect.DeepEqual(got[0], changed) && !reflect.DeepEqual(got[0], c)) {
 		t.Fatalf("limited scan: %v %v", got, err)
 	}
+	checkMemoryDeletion(t, db, td)
+}
+
+func checkMemoryDeletion(t *testing.T, db *DB, td types.TableDescriptor) {
+	t.Helper()
 	// A visitor can remove rows without deadlocking the memory snapshot.
 	var seen string
-	err = db.ScanTableWith(td.Name, func(item types.Item) bool {
+	err := db.ScanTableWith(td.Name, func(item types.Item) bool {
 		seen += item["id"].S
 		if err := db.DeleteItemWith(td, item, DeleteOptions{}); err != nil {
 			t.Error(err)
@@ -279,7 +268,10 @@ func TestPrimaryKeyLocksMemoryCommit(t *testing.T) {
 func TestPrimaryKeyLocksAtomicRetry(t *testing.T) {
 	t.Parallel()
 	db := openChangeLogTestDBWithOptions(t, Options{KeyLocks: true})
-	td := types.TableDescriptor{Name: "atomic", StorageClass: types.StorageClassMemory, KeySchema: types.KeySchema{PK: "id"}}
+	td := types.TableDescriptor{
+		Name: "atomic", StorageClass: types.StorageClassMemory,
+		KeySchema: types.KeySchema{PK: "id"},
+	}
 	key := types.Item{"id": streamS("account")}
 	apply := func(expr string) AtomicAction {
 		return AtomicAction{Kind: AtomicActionApply, Attribute: "amount", Expression: expr}
@@ -287,8 +279,10 @@ func TestPrimaryKeyLocksAtomicRetry(t *testing.T) {
 	// All errors occur under the guard, after an earlier action. None
 	// may leak the guard, commit the increment or consume the request ID.
 	incr := AtomicAction{Kind: AtomicActionAddReturn, Attribute: "amount", Value: streamN("1")}
-	for _, expr := range []string{"", ".", "1.2.3", "(1", "(1/0)", "bad(", "max(1", "max(1)", "min()",
-		"clamp(2,3,0)", "clamp(1)", "1 +", "1 *", "-", "missing", "id", "unknown(1)", ")", "1 2", "1@"} {
+	for _, expr := range []string{
+		"", ".", "1.2.3", "(1", "(1/0)", "bad(", "max(1", "max(1)", "min()",
+		"clamp(2,3,0)", "clamp(1)", "1 +", "1 *", "-", "missing", "id", "unknown(1)", ")", "1 2", "1@",
+	} {
 		opts := AtomicOptions{RequestID: "retry", Actions: []AtomicAction{incr, apply(expr)}}
 		if _, err := db.AtomicUpdate(td, key, opts); err == nil {
 			t.Fatalf("accepted %q", expr)
@@ -297,31 +291,34 @@ func TestPrimaryKeyLocksAtomicRetry(t *testing.T) {
 	if _, err := db.GetItem(td.Name, td.KeySchema, key); !errors.Is(err, types.ErrItemNotFound) {
 		t.Fatalf("partial commit: %v", err)
 	}
-	opts := AtomicOptions{RequestID: "retry", Actions: []AtomicAction{incr,
+	opts := AtomicOptions{RequestID: "retry", Actions: []AtomicAction{
+		incr,
 		apply("max(-3,+2,amount)"), apply("min(5,amount,3)"), apply("clamp(-amount,0,4)"),
-		apply("clamp(5,0,4)"), apply("(amount*3-1)/2")}}
+		apply("clamp(5,0,4)"), apply("(amount*3-1)/2"),
+	}}
+	checkAtomicRetries(t, func() (AtomicResult, error) { return db.AtomicUpdate(td, key, opts) })
+	item, err := db.GetItemByKeyBytes(td.Name, []byte("account"), nil)
+	if err != nil || item["amount"].N != "5.5" {
+		t.Fatalf("atomic retry: %v %v", item, err)
+	}
+}
+
+func checkAtomicRetries(t *testing.T, update func() (AtomicResult, error)) {
+	t.Helper()
+	want := []types.AttributeValue{streamN("1"), streamN("2"), streamN("2"), streamN("0"), streamN("4"), streamN("5.5")}
 	var wg sync.WaitGroup
 	for range 16 {
 		wg.Go(func() {
-			res, err := db.AtomicUpdate(td, key, opts)
-			if err != nil || !res.Created || len(res.Returned) != 6 {
+			res, err := update()
+			if err != nil || !res.Created || !reflect.DeepEqual(res.Returned, want) {
 				t.Errorf("unexpected result: %+v %v", res, err)
 				return
-			}
-			for i, want := range []string{"1", "2", "2", "0", "4", "5.5"} {
-				if res.Returned[i].N != want {
-					t.Errorf("action %d: got %q, want %q", i, res.Returned[i].N, want)
-				}
 			}
 			res.Item["amount"] = streamN("0")
 			res.Returned[0] = streamN("0")
 		})
 	}
 	wg.Wait()
-	item, err := db.GetItemByKeyBytes(td.Name, []byte("account"), nil)
-	if err != nil || item["amount"].N != "5.5" {
-		t.Fatalf("atomic retry: %v %v", item, err)
-	}
 }
 
 func TestPrimaryKeyLocksPressure(t *testing.T) {
@@ -331,20 +328,18 @@ func TestPrimaryKeyLocksPressure(t *testing.T) {
 	}})
 	td := types.TableDescriptor{Name: "pressure", KeySchema: types.KeySchema{PK: "id"}}
 	key := types.Item{"id": streamS("a")}
-	if err := db.PutItemWith(td, key, PutOptions{}); err != nil {
-		t.Fatal(err)
-	}
-	if err := db.Raw().Flush(); err != nil {
-		t.Fatal(err)
-	}
+	requireLockTestSuccess(t, db.PutItemWith(td, key, PutOptions{}))
+	requireLockTestSuccess(t, db.Raw().Flush())
 	if p := db.WritePressure(); p.State != PressureCritical || p.Reason != "read_amp" {
 		t.Fatalf("expected critical pressure after flush: %+v", p)
 	}
 	_, atomicErr := db.AtomicUpdate(td, key, AtomicOptions{})
 	_, _, updateErr := db.UpdateItemFunc(td, key, nil)
 	_, deleteErr := db.DeleteItemFunc(td, key, nil)
-	for _, err := range []error{atomicErr, updateErr, deleteErr, db.PutItemWith(td, key, PutOptions{}),
-		db.BatchWriteItem(td, []BatchOp{{Op: BatchOpDelete, Key: key}}), db.DeleteItemWith(td, key, DeleteOptions{})} {
+	for _, err := range []error{
+		atomicErr, updateErr, deleteErr, db.PutItemWith(td, key, PutOptions{}),
+		db.BatchWriteItem(td, []BatchOp{{Op: BatchOpDelete, Key: key}}), db.DeleteItemWith(td, key, DeleteOptions{}),
+	} {
 		if !errors.Is(err, ErrThrottled) {
 			t.Errorf("expected throttling, got %v", err)
 		}
@@ -359,29 +354,29 @@ func TestPrimaryKeyLocksStreamRetry(t *testing.T) {
 	db := openChangeLogTestDBWithOptions(t, Options{KeyLocks: true})
 	td := streamTestTable()
 	key := types.Item{"id": streamS("a")}
+	const field = "payload"
 	payload := types.AttributeValue{T: types.AttrM, M: types.Item{
 		"parts": {T: types.AttrL, L: []types.AttributeValue{{T: types.AttrBS, BS: [][]byte{{1, 2}}}}},
 	}}
-	opts := AtomicOptions{RequestID: "once", Actions: []AtomicAction{{Kind: AtomicActionSet, Attribute: "payload", Value: payload}}}
+	set := AtomicAction{Kind: AtomicActionSet, Attribute: field, Value: payload}
+	opts := AtomicOptions{RequestID: "once", Actions: []AtomicAction{set}}
 	first, err := db.AtomicUpdate(td, key, opts)
-	if err != nil {
-		t.Fatal(err)
-	}
+	requireLockTestSuccess(t, err)
 	// Neither the dedup cache nor the published stream may alias a caller's result.
 	first.Returned[0].M["parts"].L[0].BS[0][0] = 9
 	retry, err := db.AtomicUpdate(td, key, opts)
-	if err != nil || retry.Item["payload"].M["parts"].L[0].BS[0][0] != 1 {
+	requireLockTestSuccess(t, err)
+	if retry.Item[field].M["parts"].L[0].BS[0][0] != 1 {
 		t.Fatalf("replayed image: %+v %v", retry, err)
 	}
-	if err := db.BatchWriteItem(td, []BatchOp{{Op: BatchOpDelete, Key: key}}); err != nil {
-		t.Fatal(err)
-	}
+	requireLockTestSuccess(t, db.BatchWriteItem(td, []BatchOp{{Op: BatchOpDelete, Key: key}}))
 	records, err := db.changeRecordsAfter(td.Name, 0, 0, 0)
-	if err != nil || len(records) != 2 || records[0].EventName != ChangeEventInsert || records[1].EventName != ChangeEventRemove {
+	if err != nil || len(records) != 2 || records[0].EventName != ChangeEventInsert ||
+		records[1].EventName != ChangeEventRemove {
 		t.Fatalf("expected one insert and one removal: %+v %v", records, err)
 	}
 	for _, image := range []types.Item{records[0].NewItem, records[1].OldItem} {
-		if image["payload"].M["parts"].L[0].BS[0][0] != 1 {
+		if image[field].M["parts"].L[0].BS[0][0] != 1 {
 			t.Fatalf("unexpected stream image: %+v", image)
 		}
 	}
@@ -391,9 +386,9 @@ func TestPrimaryKeyLocksTTLRefresh(t *testing.T) {
 	t.Parallel()
 	db := openChangeLogTestDBWithOptions(t, Options{KeyLocks: true})
 	td := streamTestTable()
-	td.TTLAttribute, td.StorageClass = "expiry", types.StorageClassMemory
+	td.TTLAttribute, td.StorageClass = "renewAt", types.StorageClassMemory
 	for _, id := range []string{"renew", "remove"} {
-		if err := db.PutItemWith(td, types.Item{"id": streamS(id), "expiry": streamN("1")}, PutOptions{}); err != nil {
+		if err := db.PutItemWith(td, types.Item{"id": streamS(id), td.TTLAttribute: streamN("1")}, PutOptions{}); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -419,10 +414,9 @@ func TestPrimaryKeyLocksTTLRefresh(t *testing.T) {
 		}, 5*time.Second, time.Millisecond, "reaper did not wait for the primary key")
 		return key, nil
 	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	wait.Eventually(t, func() bool { return db.TTLStatus().Sweeps > 0 }, 5*time.Second, time.Millisecond, "TTL sweep stalled")
+	requireLockTestSuccess(t, err)
+	wait.Eventually(t, func() bool { return db.TTLStatus().Sweeps > 0 },
+		5*time.Second, time.Millisecond, "TTL sweep stalled")
 	rows, err := db.ScanTable(td.Name, 0)
 	if err != nil || len(rows) != 1 || rows[0]["id"].S != "renew" || db.TTLStatus().Deleted != 1 {
 		t.Fatalf("TTL sweep after renewal: %v %v %+v", rows, err, db.TTLStatus())
