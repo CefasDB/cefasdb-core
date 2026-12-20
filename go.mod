@@ -2,7 +2,7 @@ module github.com/CefasDb/cefasdb
 
 go 1.26.0
 
-toolchain go1.26.9
+toolchain go1.26.12
 
 require (
 	github.com/RoaringBitmap/roaring/v2 v2.18.2
