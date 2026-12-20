@@ -20,7 +20,7 @@ peers() {
   done
 }
 
-go build -o "$root/cefasdb" ./cmd/cefasdb
+CGO_ENABLED=0 go build -o "$root/cefasdb" ./cmd/cefasdb
 for base in 19100 19200; do
   for i in 1 2 3; do
     GOMAXPROCS=2 "$root/cefasdb" -data "$root/$((base+i))" -shards 2 -replication-factor 3 \

@@ -104,7 +104,10 @@ jobs:
       - run: go install golang.org/x/vuln/cmd/govulncheck@v1.9.0
       - name: govulncheck
         continue-on-error: true
-        run: govulncheck ./...
+        run: |
+          govulncheck ./...
+          # Release binaries use the pure Go compression path.
+          CGO_ENABLED=0 govulncheck ./cmd/cefasdb ./cmd/cefas-manager
 
   gosec:
     name: gosec (warn-only — phase 0a)
