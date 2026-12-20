@@ -21,6 +21,7 @@ import (
 // batches.
 type logStore struct {
 	pebble *pebbledb.DB
+	write  *pebbledb.WriteOptions
 }
 
 var (
@@ -41,7 +42,9 @@ var (
 	}()
 )
 
-func newLogStore(p *pebbledb.DB) *logStore { return &logStore{pebble: p} }
+func newLogStore(p *pebbledb.DB, write *pebbledb.WriteOptions) *logStore {
+	return &logStore{pebble: p, write: write}
+}
 
 func logKey(index uint64) []byte {
 	out := make([]byte, len(logKeyPrefix)+8)
@@ -131,7 +134,7 @@ func (s *logStore) StoreLog(log *hraft.Log) error {
 	if err != nil {
 		return err
 	}
-	return s.pebble.Set(logKey(log.Index), enc, pebbledb.NoSync)
+	return s.pebble.Set(logKey(log.Index), enc, s.write)
 }
 
 func (s *logStore) StoreLogs(logs []*hraft.Log) error {
@@ -149,7 +152,7 @@ func (s *logStore) StoreLogs(logs []*hraft.Log) error {
 			return err
 		}
 	}
-	return b.Commit(pebbledb.NoSync)
+	return b.Commit(s.write)
 }
 
 func (s *logStore) DeleteRange(min, max uint64) error {
@@ -167,5 +170,5 @@ func (s *logStore) DeleteRange(min, max uint64) error {
 			break
 		}
 	}
-	return s.pebble.DeleteRange(logKey(min), endNext, pebbledb.NoSync)
+	return s.pebble.DeleteRange(logKey(min), endNext, s.write)
 }
