@@ -389,6 +389,12 @@ func TestCollectSourceSummaryRequiresPointBoundStreamFence(t *testing.T) {
 }
 
 func TestRunWorkloadReplayReturnsCommittedResultAndSeedAcceptsMarker(t *testing.T) {
+	// Advance time only when the scheduler and worker are both blocked.
+	// Eager timers can otherwise fire during a simulated RPC.
+	synctest.Test(t, checkWorkloadReplay)
+}
+
+func checkWorkloadReplay(t *testing.T) {
 	manifest, _ := testManifest(t)
 	contract, ref := testContract(t, 2, 2)
 	fake := newFakeFixture(contract.Workload)
@@ -402,22 +408,15 @@ func TestRunWorkloadReplayReturnsCommittedResultAndSeedAcceptsMarker(t *testing.
 		Manifest: manifest, Contract: contract, ContractRef: ref, Phase: "replay-v1",
 		Duration: time.Second, Workers: 1, QueueDepth: 2, RPCTimeout: 100 * time.Millisecond,
 	}
-	// Advance virtual time only when the scheduler and worker are both
-	// blocked. An eager timer can otherwise fire during a simulated RPC.
-	var first, second WorkloadReport
-	var afterFirst mutationCounts
-	synctest.Test(t, func(t *testing.T) {
-		var err error
-		first, err = runWorkload(t.Context(), fake, realWorkloadClock{}, request)
-		if err != nil {
-			t.Fatal(err)
-		}
-		afterFirst = fake.mutationSnapshot()
-		second, err = runWorkload(t.Context(), fake, realWorkloadClock{}, request)
-		if err != nil {
-			t.Fatal(err)
-		}
-	})
+	first, err := runWorkload(t.Context(), fake, realWorkloadClock{}, request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	afterFirst := fake.mutationSnapshot()
+	second, err := runWorkload(t.Context(), fake, realWorkloadClock{}, request)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if !reflect.DeepEqual(first, second) {
 		t.Fatalf("replayed workload result changed:\nfirst=%+v\nsecond=%+v", first, second)
 	}
