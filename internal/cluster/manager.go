@@ -15,6 +15,7 @@ import (
 	"github.com/CefasDb/cefasdb/internal/routing"
 	"github.com/CefasDb/cefasdb/internal/storage"
 	pebble "github.com/CefasDb/cefasdb/internal/storage/adapter/pebble"
+	"github.com/CefasDb/cefasdb/internal/writestats"
 )
 
 // ShardConfig configures a single shard's storage + raft. Most fields
@@ -126,6 +127,10 @@ type Config struct {
 	StreamRetention     pebble.StreamRetentionOptions
 	ChangeLogMode       string
 	AdaptiveStorageMode bool
+	StorageKeyLocks     bool
+	QuorumSync          bool
+	ApplyWindow         int
+	WriteStats          *writestats.Recorder
 	RaftProfile         string
 	RaftTuning          pebble.PebbleTuning
 
@@ -340,6 +345,8 @@ func (m *Manager) openShardWithPlacement(ctx context.Context, shardID uint32, me
 		StreamRetention: m.cfg.StreamRetention,
 		ChangeLogMode:   m.cfg.ChangeLogMode,
 		AdaptiveMode:    m.cfg.AdaptiveStorageMode,
+		KeyLocks:        m.cfg.StorageKeyLocks,
+		WriteStats:      m.cfg.WriteStats,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("storage: %w", err)
@@ -370,6 +377,9 @@ func (m *Manager) openShardWithPlacement(ctx context.Context, shardID uint32, me
 	// shard's placement voters so replication-factor changes the actual
 	// Raft quorum, not only the catalog metadata.
 	rcfg := craft.Config{
+		QuorumSync:                    m.cfg.QuorumSync,
+		ApplyWindow:                   m.cfg.ApplyWindow,
+		WriteStats:                    m.cfg.WriteStats,
 		Path:                          raftDir,
 		SelfID:                        m.cfg.SelfID,
 		BindAddr:                      m.cfg.MuxAddr,

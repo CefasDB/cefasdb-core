@@ -234,3 +234,64 @@ func deterministicBytes(n int) []byte {
 	}
 	return out
 }
+
+func TestRaftPayloadOwnership(t *testing.T) {
+	t.Parallel()
+	raw := LogCompressionStats{RawPayloads: 2}
+	snappy := Config{LogCompression: LogCompressionSnappy}
+	fallback := Config{LogCompression: LogCompressionSnappy, LogCompressionMinBytes: 1}
+	cooldown := fallback
+	cooldown.LogCompressionSkipCooldown = time.Hour
+	for _, tc := range []struct {
+		name  string
+		cfg   Config
+		input []byte
+		want  LogCompressionStats
+	}{
+		{"raw", Config{}, []byte("raw"), raw},
+		{"small", snappy, []byte("short"), raw},
+		{"fallback", fallback, []byte("short"), raw},
+		{"snappy", snappy, bytes.Repeat([]byte("large"), 4096), LogCompressionStats{CompressedPayloads: 2}},
+		{"cooldown", cooldown, []byte("short"), LogCompressionStats{RawPayloads: 1, SkippedPayloads: 1}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			encoder, err := newRaftPayloadEncoder(tc.cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			size := checkRaftPayloadOwnership(t, encoder, tc.input, tc.want.CompressedPayloads != 0)
+			want := tc.want
+			want.RawBytes = 2 * uint64(len(tc.input))
+			want.EncodedBytes = 2 * size
+			if got := encoder.Stats(); got != want {
+				t.Fatalf("stats: got %+v, want %+v", got, want)
+			}
+		})
+	}
+}
+
+func checkRaftPayloadOwnership(t *testing.T, encoder *raftPayloadEncoder, original []byte, compressed bool) uint64 {
+	t.Helper()
+	input := bytes.Clone(original)
+	independent, err := encoder.Encode(input)
+	if err != nil {
+		t.Fatal(err)
+	}
+	owned, err := encoder.encodeOwned(input)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(independent, owned) || bytes.HasPrefix(owned, raftSnappyPayloadMagic) != compressed {
+		t.Fatal("payload format changed")
+	}
+	if !compressed && &owned[0] != &input[0] {
+		t.Fatal("unnecessary copy of owned payload")
+	}
+	clear(input)
+	decoded, err := decodeRaftPayload(independent)
+	if err != nil || !bytes.Equal(decoded, original) {
+		t.Fatalf("borrowed payload was retained: %v", err)
+	}
+	return uint64(len(owned))
+}

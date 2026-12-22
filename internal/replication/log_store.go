@@ -9,6 +9,8 @@ import (
 	pebbledb "github.com/cockroachdb/pebble"
 	codec "github.com/hashicorp/go-msgpack/v2/codec"
 	hraft "github.com/hashicorp/raft"
+
+	"github.com/CefasDb/cefasdb/internal/writestats"
 )
 
 // logStore implements hashicorp/raft.LogStore over Pebble. Entries
@@ -20,7 +22,9 @@ import (
 // no internal locking is needed; multi-write atomicity uses Pebble
 // batches.
 type logStore struct {
+	stats  *writestats.Recorder
 	pebble *pebbledb.DB
+	write  *pebbledb.WriteOptions
 }
 
 var (
@@ -30,9 +34,20 @@ var (
 	errLogNotFound = hraft.ErrLogNotFound
 
 	msgpackHandle = &codec.MsgpackHandle{}
+	// Large coalesced entries otherwise grow the decoder's byte slice in
+	// 256 KiB increments, copying the prefix each time. Limit the larger
+	// initial allocation to local log reads. Encoding and Raft RPCs keep
+	// their existing handles. Both handles are immutable after first use.
+	largeLogHandle = func() *codec.MsgpackHandle {
+		h := &codec.MsgpackHandle{}
+		h.MaxInitLen = 1 << 20
+		return h
+	}()
 )
 
-func newLogStore(p *pebbledb.DB) *logStore { return &logStore{pebble: p} }
+func newLogStore(p *pebbledb.DB, write *pebbledb.WriteOptions) *logStore {
+	return &logStore{pebble: p, write: write}
+}
 
 func logKey(index uint64) []byte {
 	out := make([]byte, len(logKeyPrefix)+8)
@@ -62,7 +77,11 @@ func encodeLog(log *hraft.Log) ([]byte, error) {
 }
 
 func decodeLog(value []byte, out *hraft.Log) error {
-	dec := codec.NewDecoderBytes(value, msgpackHandle)
+	handle := msgpackHandle
+	if len(value) > 256<<10 {
+		handle = largeLogHandle
+	}
+	dec := codec.NewDecoderBytes(value, handle)
 	if err := dec.Decode(out); err != nil {
 		return fmt.Errorf("decode log: %w", err)
 	}
@@ -118,7 +137,10 @@ func (s *logStore) StoreLog(log *hraft.Log) error {
 	if err != nil {
 		return err
 	}
-	return s.pebble.Set(logKey(log.Index), enc, pebbledb.NoSync)
+	if s.stats != nil {
+		defer s.stats.Since(writestats.WAL, s.stats.Start())
+	}
+	return s.pebble.Set(logKey(log.Index), enc, s.write)
 }
 
 func (s *logStore) StoreLogs(logs []*hraft.Log) error {
@@ -136,7 +158,10 @@ func (s *logStore) StoreLogs(logs []*hraft.Log) error {
 			return err
 		}
 	}
-	return b.Commit(pebbledb.NoSync)
+	if s.stats != nil {
+		defer s.stats.Since(writestats.WAL, s.stats.Start())
+	}
+	return b.Commit(s.write)
 }
 
 func (s *logStore) DeleteRange(min, max uint64) error {
@@ -154,5 +179,5 @@ func (s *logStore) DeleteRange(min, max uint64) error {
 			break
 		}
 	}
-	return s.pebble.DeleteRange(logKey(min), endNext, pebbledb.NoSync)
+	return s.pebble.DeleteRange(logKey(min), endNext, s.write)
 }

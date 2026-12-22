@@ -9,7 +9,10 @@ import (
 	"time"
 
 	pebbledb "github.com/cockroachdb/pebble"
+	"github.com/cockroachdb/pebble/vfs"
 	hraft "github.com/hashicorp/raft"
+
+	"github.com/CefasDb/cefasdb/internal/writestats"
 )
 
 // Config configures a raft.DB.
@@ -19,6 +22,15 @@ import (
 // Bootstrap=true. After bootstrap subsequent nodes join via AddVoter
 // from the current leader.
 type Config struct {
+	// QuorumSync waits for the WAL on each voter before acknowledging a
+	// log, term or vote update. Zero preserves the existing storage profile.
+	QuorumSync bool
+	// WriteStats enables optional timers shared by the server's groups.
+	WriteStats *writestats.Recorder
+	// ApplyWindow above one requires synchronous Raft writes. Zero and one
+	// wait for local apply before submitting another merged proposal.
+	ApplyWindow int
+
 	// Path is the parent directory for raft state. Snapshots live
 	// under Path/snapshots; the Pebble DB itself is supplied via
 	// AttachPebble below — the storage layer owns it.
@@ -49,7 +61,8 @@ type Config struct {
 	LogCompressionMinSavingsRatio float64
 	LogCompressionSkipCooldown    time.Duration
 
-	// ApplyTimeout bounds each Replicate call's raft round-trip.
+	// ApplyTimeout bounds enqueueing a proposal into Raft. Once submitted,
+	// completion still waits for the Raft future, including local apply.
 	ApplyTimeout time.Duration
 
 	// LogOutput is the destination for raft's internal logs. Defaults
@@ -154,8 +167,9 @@ type DB struct {
 }
 
 type applyReq struct {
-	repr []byte
-	done chan error
+	queued time.Time
+	repr   []byte
+	done   chan error
 }
 
 const (
@@ -172,6 +186,9 @@ const (
 // otherwise they fall back to pdb for legacy shared-store deployments.
 // Close does not close either Pebble store; callers retain ownership.
 func Open(ctx context.Context, cfg Config, pdb *pebbledb.DB, raftStores ...*pebbledb.DB) (*DB, error) {
+	if cfg.ApplyWindow < 0 || cfg.ApplyWindow > MaxApplyWindow || (cfg.ApplyWindow > 1 && !cfg.QuorumSync) {
+		return nil, fmt.Errorf("raft: apply window must be 0..%d and requires quorum sync above 1", MaxApplyWindow)
+	}
 	if pdb == nil {
 		return nil, fmt.Errorf("raft: pdb is required")
 	}
@@ -213,11 +230,20 @@ func Open(ctx context.Context, cfg Config, pdb *pebbledb.DB, raftStores ...*pebb
 		applyStopped:   make(chan struct{}),
 	}
 
-	logs := newLogStore(raftPDB)
-	stable := newStableStore(raftPDB)
+	logs, stable := newRaftStores(raftPDB, cfg.QuorumSync)
+	logs.stats = cfg.WriteStats
 	snaps, err := newSnapshotStore(cfg.Path + "/snapshots")
 	if err != nil {
 		return nil, fmt.Errorf("snapshot store: %w", err)
+	}
+	if cfg.QuorumSync {
+		// HashiCorp creates snapshots/snapshots under the group root.
+		// Publish newly created stores before any voter can reply.
+		for _, path := range []string{cfg.Path + "/snapshots", cfg.Path} {
+			if err := syncStoreDir(vfs.Default, path); err != nil {
+				return nil, fmt.Errorf("sync store directory %s: %w", path, err)
+			}
+		}
 	}
 	d.fsm = newFSM(pdb, cfg.CommittedApplier)
 	d.snapshotStore = snaps
@@ -545,16 +571,48 @@ func (d *DB) Replicate(repr []byte) error {
 	if len(repr) == 0 {
 		return nil
 	}
+	stats := d.cfg.WriteStats
+	start := stats.Start()
+	if stats != nil {
+		defer stats.Since(writestats.Replicate, start)
+	}
 	req := &applyReq{
-		repr: repr,
-		done: make(chan error, 1),
+		queued: start,
+		repr:   repr,
+		done:   make(chan error, 1),
 	}
 	select {
 	case d.applyCh <- req:
 	case <-d.stopCh:
 		return fmt.Errorf("raft: db closing")
 	}
-	return <-req.done
+	// A send can win the select concurrently with the final stop drain.
+	// Only a fully stopped resolver guarantees no remaining access to repr.
+	select {
+	case err := <-req.done:
+		return err
+	case <-d.applyStopped:
+		select {
+		case err := <-req.done:
+			return err
+		default:
+			return errors.New("raft: db closed before submission")
+		}
+	}
+}
+
+// Reject queued requests before closing applyStopped. A racing sender that
+// misses this drain still observes applyStopped in Replicate.
+func (d *DB) rejectQueuedApplies() {
+	err := errors.New("raft: db closing")
+	for {
+		select {
+		case req := <-d.applyCh:
+			req.done <- err
+		default:
+			return
+		}
+	}
 }
 
 // applyLoop merges concurrent Replicate calls into a single raft.Apply.
@@ -563,88 +621,51 @@ func (d *DB) Replicate(repr []byte) error {
 // across calls, raft's log ordering guarantees the usual sequential
 // semantics.
 //
-// Tail-latency: a submitter that arrives just after the loop kicked
-// off a merge pays one cycle of wait. With raftMergeBatch=128 the
-// per-merge wait is dwarfed by the AE round-trip we save by sharing.
+// Exactly one goroutine submits the merged entries, including when
+// local completion of earlier entries overlaps the next submission.
 func (d *DB) applyLoop() {
 	defer close(d.applyStopped)
+	window, stats := newApplyWindow(d.cfg.ApplyWindow), d.cfg.WriteStats
+	defer window.close()
 	for {
 		var first *applyReq
 		select {
 		case <-d.stopCh:
-			for {
-				select {
-				case req := <-d.applyCh:
-					req.done <- fmt.Errorf("raft: db closing")
-				default:
-					return
-				}
-			}
+			d.rejectQueuedApplies()
+			return
 		case first = <-d.applyCh:
 		}
 
-		merged := d.pebble.NewBatch()
-		if err := merged.SetRepr(append([]byte(nil), first.repr...)); err != nil {
-			first.done <- fmt.Errorf("raft apply: setrepr first: %w", err)
-			_ = merged.Close()
-			continue
-		}
-		reqs := []*applyReq{first}
-
-	drain:
-		for len(reqs) < raftMergeBatch {
-			select {
-			case more := <-d.applyCh:
-				tmp := d.pebble.NewBatch()
-				if err := tmp.SetRepr(append([]byte(nil), more.repr...)); err != nil {
-					more.done <- fmt.Errorf("raft apply: setrepr merge: %w", err)
-					_ = tmp.Close()
-					break drain
-				}
-				if err := merged.Apply(tmp, nil); err != nil {
-					more.done <- fmt.Errorf("raft apply: merge: %w", err)
-					_ = tmp.Close()
-					break drain
-				}
-				_ = tmp.Close()
-				reqs = append(reqs, more)
-			default:
-				break drain
+		ready := drainApplyRequests(first, d.applyCh)
+		if stats != nil {
+			for _, req := range ready {
+				stats.Since(writestats.Queue, req.queued)
 			}
+		}
+		start := stats.Start()
+		repr, reqs := mergeApplyRequests(ready)
+		if len(reqs) == 0 {
+			continue
 		}
 
 		// Leadership may have shifted between the IsLeader check and
 		// here; bail out cleanly. Submitters retry against the new
 		// leader through the existing not-leader path.
 		if !d.IsLeader() {
-			_ = merged.Close()
-			for _, r := range reqs {
-				r.done <- ErrNotLeader
-			}
+			rejectApplyRequests(reqs, ErrNotLeader)
 			continue
 		}
 
-		cp, err := d.payloadEncoder.Encode(merged.Repr())
-		_ = merged.Close()
+		cp, err := d.payloadEncoder.encodeOwned(repr)
 		if err != nil {
-			err = fmt.Errorf("raft apply: encode payload: %w", err)
-			for _, r := range reqs {
-				r.done <- err
-			}
+			rejectApplyRequests(reqs, fmt.Errorf("raft apply: encode payload: %w", err))
 			continue
 		}
-		f := d.raft.Apply(cp, d.cfg.applyTimeout())
-		err = mapApplyError(f.Error())
-		if err != nil {
-			err = fmt.Errorf("raft apply: %w", err)
-		} else if resp := f.Response(); resp != nil {
-			if applyErr, ok := resp.(error); ok && applyErr != nil {
-				err = applyErr
-			}
-		}
-		for _, r := range reqs {
-			r.done <- err
-		}
+		stats.Since(writestats.Merge, start)
+		start = stats.Start()
+		future := d.raft.Apply(cp, d.cfg.applyTimeout())
+		stats.Since(writestats.Submit, start)
+		window.track(future, reqs)
 	}
 }
 
@@ -667,4 +688,25 @@ func netAddrFromString(s string) net.Addr {
 		return nil
 	}
 	return addr
+}
+
+func syncStoreDir(fs vfs.FS, path string) error {
+	dir, err := fs.OpenDir(path)
+	if err != nil {
+		return err
+	}
+	err = dir.Sync()
+	closeErr := dir.Close()
+	if err != nil {
+		return err
+	}
+	return closeErr
+}
+
+func newRaftStores(db *pebbledb.DB, quorumSync bool) (*logStore, *stableStore) {
+	write := pebbledb.NoSync
+	if quorumSync {
+		write = pebbledb.Sync
+	}
+	return newLogStore(db, write), newStableStore(db, write)
 }

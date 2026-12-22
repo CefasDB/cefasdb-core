@@ -33,6 +33,7 @@ import (
 	"github.com/CefasDb/cefasdb/internal/server"
 	pebble "github.com/CefasDb/cefasdb/internal/storage/adapter/pebble"
 	"github.com/CefasDb/cefasdb/internal/tracing"
+	"github.com/CefasDb/cefasdb/internal/writestats"
 	cefaspb "github.com/CefasDb/cefasdb/pkg/protocol"
 
 	// Side-effect import: every built-in plugin registers against
@@ -110,6 +111,10 @@ func main() {
 		streamRetentionCleanupBatch = flag.Int("storage-stream-retention-cleanup-batch-size", 0, "Maximum expired CDC records removed per cleanup tick. 0 inherits config/default.")
 		storageChangeLogMode        = flag.String("storage-changelog-mode", "", "Physical changelog mode: always, streams-only, or off. Empty inherits config/default.")
 		storageAdaptiveMode         = flag.Bool("storage-adaptive-mode", false, "Enable workload-mode adaptive tuner (read/write ratio observer adjusts commitLoop merge cap and retention interval). Off by default.")
+		raftQuorumSync              = flag.Bool("raft-quorum-sync", false, "Sync Raft log and vote writes on each voter")
+		raftWindow                  = flag.Int("raft-apply-window", 1, "In-flight proposals (2..4 need -raft-quorum-sync)")
+		writePathMetrics            = flag.Bool("write-path-metrics", false, "Export write stage timings on /metrics")
+		storageKeyLocks             = flag.Bool("storage-key-locks", false, "Use experimental per-key Pebble locks")
 		ttlReaperEnabled            = flag.Bool("storage-ttl-reaper-enabled", false, "Enable leader-owned background row/index expiration cleanup.")
 		ttlReaperInterval           = flag.Duration("storage-ttl-reaper-interval", 0, "TTL sweep interval; zero inherits config/default.")
 		ttlReaperBatchSize          = flag.Int("storage-ttl-reaper-batch-size", 0, "TTL pointer budget per table per sweep; zero inherits config/default.")
@@ -235,7 +240,31 @@ func main() {
 		os.Exit(1)
 	}
 
-	// Initialise tracing first so subsequent setup gets spans on
+	if err := validateWriteSettings(cfg, *raftWindow, *raftQuorumSync, *writePathMetrics); err != nil {
+		logger.Error("write settings", "err", err)
+		os.Exit(1)
+	}
+
+	// Metrics: always-on unless explicitly disabled.
+	var prom *metrics.Metrics
+	if cfg.Metrics.Enabled {
+		prom = metrics.NewWithRangeHotspots(bootstrapserver.RangeHotspotConfig(cfg))
+	}
+
+	var writeStats *writestats.Recorder
+	if *writePathMetrics {
+		writeStats = writestats.New(prom.Registry)
+		if err := writeStats.InstallRaftTimers(); err != nil {
+			logger.Error("write metrics", "err", err)
+			os.Exit(1)
+		}
+	}
+	if *raftQuorumSync || *writePathMetrics || *storageKeyLocks {
+		logger.Info("write settings", "quorum_sync", *raftQuorumSync, "apply_window", *raftWindow,
+			"key_locks", *storageKeyLocks, "write_metrics", *writePathMetrics)
+	}
+
+	// Initialise tracing before starting listeners so subsequent setup gets spans on
 	// failure. tracingShutdown is a no-op when no endpoint is set.
 	tracingShutdown, err := tracing.Init(context.Background(), tracing.Config{
 		Endpoint:   cfg.Tracing.Endpoint,
@@ -251,12 +280,6 @@ func main() {
 		defer cancel()
 		_ = tracingShutdown(ctx)
 	}()
-
-	// Metrics: always-on unless explicitly disabled.
-	var prom *metrics.Metrics
-	if cfg.Metrics.Enabled {
-		prom = metrics.NewWithRangeHotspots(bootstrapserver.RangeHotspotConfig(cfg))
-	}
 
 	pprofSrv, err := server.StartPprof(server.PprofOptions{
 		Addr:      *pprofAddr,
@@ -323,6 +346,9 @@ func main() {
 
 	if cfg.Cluster.Shards > 0 {
 		mgr, err = cluster.Open(context.Background(), cluster.Config{
+			QuorumSync:                    *raftQuorumSync,
+			ApplyWindow:                   *raftWindow,
+			WriteStats:                    writeStats,
 			Root:                          cfg.Data,
 			Shards:                        cfg.Cluster.Shards,
 			ReplicationFactor:             cfg.Cluster.ReplicationFactor,
@@ -340,6 +366,7 @@ func main() {
 			StreamRetention:               bootstrapserver.StreamRetentionOptions(cfg),
 			ChangeLogMode:                 cfg.Storage.ChangeLogMode,
 			AdaptiveStorageMode:           *storageAdaptiveMode,
+			StorageKeyLocks:               *storageKeyLocks,
 			RaftProfile:                   cfg.Storage.RaftProfile,
 			HeartbeatMS:                   int(cfg.Raft.HeartbeatTimeout / time.Millisecond),
 			ElectionMS:                    int(cfg.Raft.ElectionTimeout / time.Millisecond),
@@ -370,7 +397,10 @@ func main() {
 		logger.Info("multi-Raft enabled", "shards", cfg.Cluster.Shards, "mux", cfg.Cluster.MuxAddr, "peers", cfg.Cluster.Peers)
 	} else {
 		var err error
-		db, err = pebble.Open(bootstrapserver.StorageOptions(cfg, cfg.Data))
+		options := bootstrapserver.StorageOptions(cfg, cfg.Data)
+		options.KeyLocks = *storageKeyLocks
+		options.WriteStats = writeStats
+		db, err = pebble.Open(options)
 		if err != nil {
 			logger.Error("open pebble", "err", err)
 			os.Exit(1)
@@ -435,6 +465,9 @@ func main() {
 		}
 		defer raftStore.Close()
 		raftDB, err = craft.Open(context.Background(), craft.Config{
+			QuorumSync:                    *raftQuorumSync,
+			ApplyWindow:                   *raftWindow,
+			WriteStats:                    writeStats,
 			Path:                          path,
 			SelfID:                        cfg.Cluster.SelfID,
 			BindAddr:                      cfg.Raft.Bind,
@@ -671,6 +704,23 @@ func main() {
 			gsrv.Stop()
 		}
 	}
+}
+
+func validateWriteSettings(cfg config.Config, width int, syncQuorum, timings bool) error {
+	if width < 1 || width > craft.MaxApplyWindow || (width > 1 && !syncQuorum) {
+		return fmt.Errorf("-raft-apply-window must be 1..%d and needs -raft-quorum-sync above 1", craft.MaxApplyWindow)
+	}
+	hasRaft := cfg.Raft.Bind != ""
+	if cfg.Cluster.Shards > 0 {
+		hasRaft = len(cfg.Cluster.Peers) != 0
+	}
+	if syncQuorum && !hasRaft {
+		return errors.New("-raft-quorum-sync requires Raft")
+	}
+	if timings && !cfg.Metrics.Enabled {
+		return errors.New("-write-path-metrics requires the metrics endpoint")
+	}
+	return nil
 }
 
 func raftIdentityLeaseRequired(cfg config.Config) bool {

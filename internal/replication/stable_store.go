@@ -16,11 +16,14 @@ import (
 // keys return zero values — not errors.
 type stableStore struct {
 	pebble *pebbledb.DB
+	write  *pebbledb.WriteOptions
 }
 
 var stableKeyPrefix = []byte("raft/stable/")
 
-func newStableStore(p *pebbledb.DB) *stableStore { return &stableStore{pebble: p} }
+func newStableStore(p *pebbledb.DB, write *pebbledb.WriteOptions) *stableStore {
+	return &stableStore{pebble: p, write: write}
+}
 
 func stableKey(key []byte) []byte {
 	out := make([]byte, len(stableKeyPrefix)+len(key))
@@ -30,7 +33,7 @@ func stableKey(key []byte) []byte {
 }
 
 func (s *stableStore) Set(key, val []byte) error {
-	return s.pebble.Set(stableKey(key), val, pebbledb.NoSync)
+	return s.pebble.Set(stableKey(key), val, s.write)
 }
 
 func (s *stableStore) Get(key []byte) ([]byte, error) {

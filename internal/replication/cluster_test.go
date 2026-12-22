@@ -3,7 +3,6 @@ package replication_test
 import (
 	"context"
 	"errors"
-	"fmt"
 	"io"
 	"net"
 	"testing"
@@ -45,39 +44,38 @@ func pickPort(t testing.TB) string {
 	return l.Addr().String()
 }
 
-// startCluster spins up `count` nodes on ephemeral ports. The first
-// node bootstraps the cluster from the full peer set; the others wait
-// to be joined (they would normally join via AddVoter, but for the
-// bootstrap path we pass the same Configuration to every node so they
-// agree on initial membership).
-func startCluster(t testing.TB, count int) []*node {
-	t.Helper()
-	ids := make([]string, count)
-	addrs := make([]string, count)
-	for i := range ids {
-		ids[i] = fmt.Sprintf("n%d", i)
-		addrs[i] = pickPort(t)
-	}
-	peers := map[string]string{}
-	for i := range ids {
-		peers[ids[i]] = addrs[i]
-	}
-	httpPeers := map[string]string{}
-	for i := range ids {
-		httpPeers[ids[i]] = fmt.Sprintf("http://%s", addrs[i]) // placeholder
-	}
+// All three test voters bootstrap from the same peer set on loopback.
+func startCluster(tb testing.TB) []*node {
+	tb.Helper()
+	return startClusterWith(tb, pebble.Options{}, nil)
+}
 
-	nodes := make([]*node, count)
+func testPeers(tb testing.TB) ([]string, map[string]string, map[string]string) {
+	tb.Helper()
+	ids := []string{"n0", "n1", "n2"}
+	peers, httpPeers := make(map[string]string, len(ids)), make(map[string]string, len(ids))
+	for _, id := range ids {
+		peers[id] = pickPort(tb)
+		httpPeers[id] = "http://" + peers[id]
+	}
+	return ids, peers, httpPeers
+}
+
+func startClusterWith(tb testing.TB, opts pebble.Options, configure func(*craft.Config, *pebble.DB)) []*node {
+	tb.Helper()
+	ids, peers, httpPeers := testPeers(tb)
+	nodes := make([]*node, len(ids))
 	for i := range nodes {
-		dir := t.TempDir()
-		st, err := pebble.Open(pebble.Options{Path: dir + "/state"})
+		dir := tb.TempDir()
+		opts.Path = dir + "/state"
+		st, err := pebble.Open(opts)
 		if err != nil {
-			t.Fatalf("open storage[%d]: %v", i, err)
+			tb.Fatalf("open storage[%d]: %v", i, err)
 		}
 		cfg := craft.Config{
 			Path:          dir,
 			SelfID:        ids[i],
-			BindAddr:      addrs[i],
+			BindAddr:      peers[ids[i]],
 			Bootstrap:     true, // every node sees the same peer set
 			PeerAddrs:     peers,
 			PeerHTTPAddrs: httpPeers,
@@ -88,13 +86,16 @@ func startCluster(t testing.TB, count int) []*node {
 			ApplyTimeout:  3 * time.Second,
 			LogOutput:     io.Discard,
 		}
+		if configure != nil {
+			configure(&cfg, st)
+		}
 		r, err := craft.Open(context.Background(), cfg, st.Raw())
 		if err != nil {
 			_ = st.Close()
-			t.Fatalf("open raft[%d]: %v", i, err)
+			tb.Fatalf("open raft[%d]: %v", i, err)
 		}
 		st.AttachReplicator(r)
-		nodes[i] = &node{t: t, id: ids[i], bind: addrs[i], storage: st, raft: r}
+		nodes[i] = &node{t: tb, id: ids[i], bind: peers[ids[i]], storage: st, raft: r}
 	}
 	return nodes
 }
@@ -158,7 +159,7 @@ func TestRaftReplicatesAcrossNodes(t *testing.T) {
 	if testing.Short() {
 		t.Skip("short")
 	}
-	nodes := startCluster(t, 3)
+	nodes := startCluster(t)
 	defer func() {
 		for _, n := range nodes {
 			n.close()
@@ -190,7 +191,7 @@ func TestRaftFollowerWritesAreRejected(t *testing.T) {
 	if testing.Short() {
 		t.Skip("short")
 	}
-	nodes := startCluster(t, 3)
+	nodes := startCluster(t)
 	defer func() {
 		for _, n := range nodes {
 			n.close()
@@ -211,7 +212,7 @@ func TestRaftTransfersLeadershipToSpecificNode(t *testing.T) {
 	if testing.Short() {
 		t.Skip("short")
 	}
-	nodes := startCluster(t, 3)
+	nodes := startCluster(t)
 	defer func() {
 		for _, n := range nodes {
 			n.close()
@@ -232,7 +233,7 @@ func TestRaftSurvivesLeaderLoss(t *testing.T) {
 	if testing.Short() {
 		t.Skip("short")
 	}
-	nodes := startCluster(t, 3)
+	nodes := startCluster(t)
 	defer func() {
 		for _, n := range nodes {
 			n.close()

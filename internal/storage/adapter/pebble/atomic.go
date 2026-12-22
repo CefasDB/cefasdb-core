@@ -26,6 +26,7 @@ package pebble
 
 import (
 	"container/list"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"hash/maphash"
@@ -63,25 +64,18 @@ const (
 // tight; bigger mutators should compose multiple actions instead.
 var ErrAtomicUnsupported = errors.New("cefas/storage: atomic action not supported")
 
-// atomicMutexShards is the fanout of the per-key mutex pool. 64 buckets
-// is plenty for counter workloads: contention only matters when two
-// writers land on the same shard *and* the same bucket, which collapses
-// to a Mutex.Lock anyway.
+// The default implementation holds the selected stripes through commit.
+// The optional per-DB registry in primary_locks.go keeps that scope per key.
 const (
 	atomicMutexShards     = 64
 	atomicDedupTTL        = 60 * time.Second
 	atomicDedupMaxEntries = 100_000
-	atomicDedupKeySep     = "\x00"
 )
 
 var (
 	atomicMu   [atomicMutexShards]sync.Mutex
 	atomicSeed = maphash.MakeSeed()
 )
-
-func atomicLock(key []byte) *sync.Mutex {
-	return &atomicMu[atomicLockIndex(key)]
-}
 
 func atomicLockIndex(key []byte) uint64 {
 	var h maphash.Hash
@@ -130,6 +124,9 @@ func (d *DB) AtomicUpdate(td types.TableDescriptor, keyAttrs types.Item, opts At
 	if err := validateAtomicCounterActions(td, opts.Actions); err != nil {
 		return AtomicResult{}, err
 	}
+	if err := validateAtomicKeyActions(td.KeySchema, opts.Actions); err != nil {
+		return AtomicResult{}, err
+	}
 	pk, sk, err := extractKeyBytes(keyAttrs, td.KeySchema)
 	if err != nil {
 		return AtomicResult{}, err
@@ -137,7 +134,7 @@ func (d *DB) AtomicUpdate(td types.TableDescriptor, keyAttrs types.Item, opts At
 	primaryKey := storage.KeyPrimary(td.Name, pk, sk)
 	dedupKey := ""
 	if strings.TrimSpace(opts.RequestID) != "" {
-		dedupKey = atomicDedupKey(primaryKey, opts.RequestID)
+		dedupKey = atomicDedupKey(primaryKey, keyAttrs[td.KeySchema.PK].T, pk, opts.RequestID)
 	}
 
 	cond, err := storage.ParseCondition(opts.Condition)
@@ -145,19 +142,12 @@ func (d *DB) AtomicUpdate(td types.TableDescriptor, keyAttrs types.Item, opts At
 		return AtomicResult{}, fmt.Errorf("condition: %w", err)
 	}
 
-	mu := atomicLock(primaryKey)
-	mu.Lock()
-	defer mu.Unlock()
+	guard := d.lockPrimaryKey(primaryKey)
+	defer guard.unlock()
 	// Reserved immediately before the sequence allocation below and
 	// released after the commit returned.
 	var stream nativeStreamReservation
 	defer stream.done()
-	if dedupKey != "" {
-		if cached, ok := d.atomicDedupGet(dedupKey, time.Now()); ok {
-			return cached, nil
-		}
-	}
-
 	prior, err := d.snapshotGet(primaryKey)
 	if err != nil && !errors.Is(err, ErrNotFound) {
 		return AtomicResult{}, fmt.Errorf("read prior: %w", err)
@@ -170,8 +160,15 @@ func (d *DB) AtomicUpdate(td types.TableDescriptor, keyAttrs types.Item, opts At
 			return AtomicResult{}, fmt.Errorf("decode prior: %w", err)
 		}
 	}
-	if err := checkPriorOwner(priorItem, td.KeySchema.PK, pk); err != nil {
+	if err := checkPriorOwner(priorItem, td.KeySchema.PK, keyAttrs[td.KeySchema.PK].T, pk); err != nil {
 		return AtomicResult{}, err
+	}
+	// The replay cache is consulted only once the row is known to belong
+	// to this partition key.
+	if dedupKey != "" {
+		if cached, ok := d.atomicDedupGet(dedupKey, time.Now()); ok {
+			return cached, nil
+		}
 	}
 
 	if !cond.IsZero() {
@@ -341,8 +338,30 @@ type atomicDedupEntry struct {
 	result    AtomicResult
 }
 
-func atomicDedupKey(primaryKey []byte, requestID string) string {
-	return string(primaryKey) + atomicDedupKeySep + requestID
+// atomicDedupKey names one request on one item. Every part is length
+// prefixed, and the typed partition key is part of it, so two partition
+// keys that share a storage key do not share entries.
+func atomicDedupKey(primaryKey []byte, pkType types.AttrType, pk []byte, requestID string) string {
+	out := make([]byte, 0, len(primaryKey)+len(pk)+len(requestID)+16)
+	out = binary.AppendUvarint(out, uint64(len(primaryKey)))
+	out = append(out, primaryKey...)
+	out = append(out, byte(pkType))
+	out = binary.AppendUvarint(out, uint64(len(pk)))
+	out = append(out, pk...)
+	out = append(out, requestID...)
+	return string(out)
+}
+
+// validateAtomicKeyActions refuses an action on a key attribute: the item
+// would stay under its storage key while its key attribute names another
+// partition. UpdateItem has the same rule.
+func validateAtomicKeyActions(ks types.KeySchema, actions []AtomicAction) error {
+	for i, act := range actions {
+		if act.Attribute != "" && (act.Attribute == ks.PK || (ks.SK != "" && act.Attribute == ks.SK)) {
+			return fmt.Errorf("action %d: %w: key attribute %q cannot be changed", i, ErrAtomicUnsupported, act.Attribute)
+		}
+	}
+	return nil
 }
 
 func (d *DB) atomicDedupGet(key string, now time.Time) (AtomicResult, bool) {

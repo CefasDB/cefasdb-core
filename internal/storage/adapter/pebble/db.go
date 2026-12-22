@@ -11,6 +11,7 @@ import (
 	"sync/atomic"
 
 	"github.com/CefasDb/cefasdb/internal/storage"
+	"github.com/CefasDb/cefasdb/internal/writestats"
 
 	pebbledb "github.com/cockroachdb/pebble"
 )
@@ -106,6 +107,10 @@ type Options struct {
 	// by default; counter increments and the goroutine are skipped when
 	// disabled, so the hot path pays nothing.
 	AdaptiveMode bool
+	// KeyLocks enables a per-DB registry of active primary keys. The
+	// default keeps the process-wide striped locks. Fixed at Open.
+	KeyLocks   bool
+	WriteStats *writestats.Recorder
 }
 
 // DB wraps a *pebble.DB with cefas-specific helpers: a group-commit
@@ -119,10 +124,12 @@ type DB struct {
 	stopCh   chan struct{}
 	stopped  chan struct{}
 
-	syncOpt *pebbledb.WriteOptions
-	repl    Replicator
-	bp      backpressureController
-	lanes   *dbLanes
+	syncOpt    *pebbledb.WriteOptions
+	repl       Replicator
+	bp         backpressureController
+	lanes      *dbLanes
+	keyLocks   *primaryLocks
+	writeStats *writestats.Recorder
 
 	writeDraining       atomic.Bool
 	writeDrainingReason atomic.Value // string
@@ -230,6 +237,7 @@ func Open(opts Options) (*DB, error) {
 		stopCh:               make(chan struct{}),
 		stopped:              make(chan struct{}),
 		syncOpt:              syncOpt,
+		writeStats:           opts.WriteStats,
 		bp:                   newBackpressureController(opts.Backpressure),
 		lanes:                newDBLanes(opts.Lanes),
 		streamRetention:      normalizeStreamRetentionOptions(opts.StreamRetention),
@@ -241,6 +249,9 @@ func Open(opts Options) (*DB, error) {
 		atomicDedup:          make(map[string]*list.Element),
 		streamTables:         make(map[string]struct{}),
 		events:               events,
+	}
+	if opts.KeyLocks {
+		wrapper.keyLocks = new(primaryLocks)
 	}
 	if opts.AdaptiveMode {
 		wrapper.workload = newWorkloadMode(wrapper.streamRetention.Interval)

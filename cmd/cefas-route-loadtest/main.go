@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/cespare/xxhash/v2"
+	"golang.org/x/sync/errgroup"
 	"google.golang.org/grpc"
 
 	"github.com/CefasDb/cefasdb/pkg/client"
@@ -25,12 +26,17 @@ import (
 )
 
 type cfg struct {
+	VerifyOnly            bool
+	WriteAPI              string
+	MeasureE2E            bool
+	ReservedCores         int
 	Nodes                 string
 	Table                 string
 	Items                 int64
 	Keyspace              int64
 	MixedDuration         time.Duration
 	BatchSize             int
+	ShardParallelism      int
 	Workers               int
 	ReadWorkers           int
 	WriteRate             int64
@@ -83,22 +89,27 @@ type clients struct {
 }
 
 type batchJob struct {
-	start int64
-	end   int64
+	queued time.Time
+	start  int64
+	end    int64
 }
 
 type phaseRecorder struct {
-	name    string
-	started time.Time
-	units   atomic.Int64
-	rpcs    atomic.Int64
-	errors  atomic.Int64
+	name     string
+	started  time.Time
+	units    atomic.Int64
+	rpcs     atomic.Int64
+	errors   atomic.Int64
+	attempts atomic.Int64
 
 	mu        sync.Mutex
 	latencies []time.Duration
 }
 
 type phaseSummary struct {
+	Attempts         int64   `json:"write_attempts,omitempty"`
+	MeanItems        float64 `json:"mean_items_per_request,omitempty"`
+	PerCore          float64 `json:"units_per_second_per_core,omitempty"`
 	Name             string  `json:"name"`
 	Units            int64   `json:"units"`
 	RPCs             int64   `json:"rpc_calls"`
@@ -165,6 +176,14 @@ func main() {
 		}
 	}
 
+	if c.VerifyOnly {
+		if err := verifyReplicas(ctx, c, cs, rt); err != nil {
+			fatal("verify replicas", err)
+		}
+		fmt.Printf("verified %d items on all three voters of %s\n", c.Items, c.Table)
+		return
+	}
+
 	if err := ensureTable(ctx, c, cs, shards); err != nil {
 		fatal("ensure table", err)
 	}
@@ -206,6 +225,11 @@ func main() {
 		}
 	}
 
+	if c.ReservedCores > 0 {
+		for i := range phases {
+			phases[i].PerCore = phases[i].ThroughputPerSec / float64(c.ReservedCores)
+		}
+	}
 	if c.JSONOutput != "" {
 		var routeStats *client.RouteAwareReadStats
 		if c.ClientRouteAwareReads && cs.routeReadClient != nil {
@@ -243,7 +267,12 @@ func parseFlags() cfg {
 	flag.Int64Var(&c.Items, "items", 200000, "seed items to write before mixed phase")
 	flag.Int64Var(&c.Keyspace, "keyspace", 0, "existing keyspace for read-only/mixed reads; defaults to --items")
 	flag.DurationVar(&c.MixedDuration, "mixed-duration", 30*time.Minute, "run mixed reads/writes for this duration")
+	flag.BoolVar(&c.VerifyOnly, "verify-only", false, "read and verify the first -items keys on all three voters, without DDL or writes")
+	flag.StringVar(&c.WriteAPI, "write-api", "batch", "batch or put (one actual PutItem RPC per item)")
+	flag.BoolVar(&c.MeasureE2E, "measure-e2e", false, "include work queue, routing and sibling shard writes in latency")
+	flag.IntVar(&c.ReservedCores, "reserved-cores", 0, "physical cores reserved across the whole cluster, including frontends")
 	flag.IntVar(&c.BatchSize, "batch-size", 500, "items per generated write batch")
+	flag.IntVar(&c.ShardParallelism, "shard-parallelism", 1, "maximum simultaneous shard RPCs per generated batch (1..12)")
 	flag.IntVar(&c.Workers, "workers", 64, "concurrent write workers")
 	flag.IntVar(&c.ReadWorkers, "read-workers", 64, "concurrent read workers")
 	flag.Int64Var(&c.WriteRate, "write-rate", 15000, "target write units per second; 0 uncapped")
@@ -266,6 +295,15 @@ func parseFlags() cfg {
 	flag.StringVar(&c.Label, "label", "", "label stored in JSON report")
 	flag.Parse()
 
+	if c.ShardParallelism < 1 || c.ShardParallelism > 12 {
+		fatal("invalid flags", errors.New("-shard-parallelism must be between 1 and 12"))
+	}
+	if c.WriteAPI != "put" && c.WriteAPI != "batch" || c.ReservedCores < 0 {
+		fatal("invalid flags", errors.New("require -write-api put|batch and nonnegative -reserved-cores"))
+	}
+	if c.WriteAPI == "put" {
+		c.BatchSize = 1
+	}
 	if c.BatchSize <= 0 || c.Workers <= 0 || c.ReadWorkers <= 0 || c.Users <= 0 || c.LatencySampleRate <= 0 {
 		fatal("invalid flags", errors.New("batch-size, workers, read-workers, users and latency-sample-rate must be > 0"))
 	}
@@ -358,14 +396,42 @@ func fetchStatus(ctx context.Context, cs *clients) (client.ClusterStatus, error)
 	}
 	sort.Strings(ids)
 	var last error
+	var first *client.ClusterStatus
 	for _, id := range ids {
 		rpcCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 		st, err := cs.byNode[id].Status(rpcCtx)
 		cancel()
-		if err == nil {
-			return st, nil
+		if err != nil {
+			last = err
+			continue
 		}
-		last = err
+		// In a sparse RF3 placement each node knows its local leaders.
+		// Never combine hints across placement or routing epochs.
+		if first == nil {
+			first = &st
+		}
+		if st.RoutingEpoch != first.RoutingEpoch || st.PlacementVersion != first.PlacementVersion {
+			continue
+		}
+		hints := make(map[uint32]string, len(st.Shards))
+		for _, sh := range st.Shards {
+			hints[sh.ID] = sh.LeaderHint
+		}
+		complete := true
+		for i, sh := range first.Shards {
+			if sh.LeaderHint == "" {
+				first.Shards[i].LeaderHint = hints[sh.ID]
+				if hints[sh.ID] == "" {
+					complete = false
+				}
+			}
+		}
+		if complete {
+			break
+		}
+	}
+	if first != nil {
+		return *first, nil
 	}
 	return client.ClusterStatus{}, last
 }
@@ -615,7 +681,7 @@ func runWrite(ctx context.Context, c cfg, cs *clients, rt *router, startID, item
 		go func() {
 			defer wg.Done()
 			for job := range jobs {
-				if err := writeBatch(phaseCtx, c, cs, rt, rec, job.start, job.end); err != nil {
+				if err := writeBatch(phaseCtx, c, cs, rt, rec, job.start, job.end, job.queued); err != nil {
 					rec.errors.Add(1)
 					firstErrOnce.Do(func() { firstErr = err })
 					cancel()
@@ -632,7 +698,7 @@ func runWrite(ctx context.Context, c cfg, cs *clients, rt *router, startID, item
 		select {
 		case <-phaseCtx.Done():
 			break
-		case jobs <- batchJob{start: offset, end: end}:
+		case jobs <- batchJob{start: offset, end: end, queued: emissionTime(c, producerStarted, emitted)}:
 		}
 		emitted += end - offset
 		if !throttle(phaseCtx, producerStarted, emitted, c.WriteRate) {
@@ -679,7 +745,7 @@ func runMixed(ctx context.Context, c cfg, cs *clients, rt *router, keyspace int6
 			go func() {
 				defer writeWG.Done()
 				for job := range writeJobs {
-					if err := writeBatch(phaseCtx, c, cs, rt, writeRec, job.start, job.end); err != nil {
+					if err := writeBatch(phaseCtx, c, cs, rt, writeRec, job.start, job.end, job.queued); err != nil {
 						writeRec.errors.Add(1)
 						setErr(err)
 						return
@@ -727,7 +793,7 @@ func runMixed(ctx context.Context, c cfg, cs *clients, rt *router, keyspace int6
 				select {
 				case <-phaseCtx.Done():
 					return
-				case writeJobs <- batchJob{start: offset, end: end}:
+				case writeJobs <- batchJob{start: offset, end: end, queued: emissionTime(c, producerStarted, emitted)}:
 				}
 				emitted += end - offset
 				if !throttle(phaseCtx, producerStarted, emitted, c.WriteRate) {
@@ -776,11 +842,22 @@ func readItem(ctx context.Context, c cfg, cs *clients, rt *router, id int64) (ty
 	return getItemWithRetry(ctx, cs, target, c.Table, key)
 }
 
-func writeBatch(ctx context.Context, c cfg, cs *clients, rt *router, rec *phaseRecorder, start, end int64) error {
-	type shardBatch struct {
-		target routeTarget
-		ops    []client.BatchWriteOp
+func emissionTime(c cfg, started time.Time, emitted int64) time.Time {
+	if !c.MeasureE2E {
+		return time.Time{}
 	}
+	if c.WriteRate == 0 {
+		return time.Now()
+	}
+	return started.Add(time.Duration(float64(emitted) * float64(time.Second) / float64(c.WriteRate)))
+}
+
+type shardBatch struct {
+	target routeTarget
+	ops    []client.BatchWriteOp
+}
+
+func writeBatch(ctx context.Context, c cfg, cs *clients, rt *router, rec *phaseRecorder, start, end int64, queued time.Time) error {
 	groups := map[uint32]*shardBatch{}
 	repeatPayload := repeatedPayload(c.PayloadBytes)
 	for id := start; id < end; id++ {
@@ -796,21 +873,53 @@ func writeBatch(ctx context.Context, c cfg, cs *clients, rt *router, rec *phaseR
 		payload := payloadFor(id, c.PayloadBytes, c.PayloadMode, repeatPayload)
 		group.ops = append(group.ops, client.BatchWriteOp{Put: makeItem(id, c.Users, payload)})
 	}
-	for _, group := range groups {
+	return sendShards(ctx, groups, c.ShardParallelism, func(ctx context.Context, group *shardBatch) error {
 		rpcCtx, cancelRPC := context.WithTimeout(ctx, c.RPCTimeout)
 		t0 := time.Now()
-		err := batchWriteWithRetry(rpcCtx, cs, group.target, c.Table, group.ops)
+		if !queued.IsZero() {
+			t0 = queued
+		}
+		err := batchWriteWithRetry(rpcCtx, cs, group.target, c.Table, group.ops, c.WriteAPI, rec)
 		lat := time.Since(t0)
 		cancelRPC()
 		if err != nil {
 			return err
 		}
 		rec.record(int64(len(group.ops)), lat, c.LatencySampleRate)
+		return nil
+	})
+}
+
+// Each shard receives exactly one ordered slice. A failure cancels sibling
+// RPCs and waits for their exit. Never retry a partially completed batch.
+func sendShards(ctx context.Context, groups map[uint32]*shardBatch, limit int,
+	send func(context.Context, *shardBatch) error,
+) error {
+	if limit <= 1 || len(groups) <= 1 {
+		for _, group := range groups {
+			if err := send(ctx, group); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	g, child := errgroup.WithContext(ctx)
+	g.SetLimit(limit)
+	for _, group := range groups {
+		g.Go(func() error { // Joined by Wait, bounded by the parent RPC context.
+			if err := child.Err(); err != nil {
+				return fmt.Errorf("before shard submission: %w", err)
+			}
+			return send(child, group)
+		})
+	}
+	if err := g.Wait(); err != nil {
+		return fmt.Errorf("parallel batch: %w", err)
 	}
 	return nil
 }
 
-func batchWriteWithRetry(ctx context.Context, cs *clients, target routeTarget, table string, ops []client.BatchWriteOp) error {
+func batchWriteWithRetry(ctx context.Context, cs *clients, target routeTarget, table string, ops []client.BatchWriteOp, api string, rec *phaseRecorder) error {
 	var last error
 	candidates := retryOrder(target, cs.order)
 	for {
@@ -819,7 +928,13 @@ func batchWriteWithRetry(ctx context.Context, cs *clients, target routeTarget, t
 			if cli == nil {
 				continue
 			}
-			err := cli.BatchWriteItem(ctx, table, ops)
+			rec.attempts.Add(1)
+			var err error
+			if api == "put" {
+				err = cli.PutItem(ctx, table, ops[0].Put)
+			} else {
+				err = cli.BatchWriteItem(ctx, table, ops)
+			}
 			if err == nil {
 				return nil
 			}
@@ -969,6 +1084,10 @@ func (r *phaseRecorder) summary() phaseSummary {
 	r.mu.Lock()
 	lats := append([]time.Duration(nil), r.latencies...)
 	r.mu.Unlock()
+	out.Attempts = r.attempts.Load()
+	if rpcs > 0 && out.Attempts > 0 {
+		out.MeanItems = float64(units) / float64(rpcs)
+	}
 	if len(lats) > 0 {
 		sort.Slice(lats, func(i, j int) bool { return lats[i] < lats[j] })
 		out.LatencySamples = len(lats)

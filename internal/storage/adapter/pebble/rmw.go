@@ -30,11 +30,10 @@ func (d *DB) UpdateItemFunc(td types.TableDescriptor, keyAttrs types.Item, fn fu
 	if err := d.rmwReadBarrier(); err != nil {
 		return nil, nil, err
 	}
-	mu := atomicLock(primaryKey)
-	mu.Lock()
-	defer mu.Unlock()
+	guard := d.lockPrimaryKey(primaryKey)
+	defer guard.unlock()
 
-	prior, err = d.readPriorLocked(td, primaryKey, pk)
+	prior, err = d.readPriorLocked(td, primaryKey, keyAttrs[td.KeySchema.PK].T, pk)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -49,7 +48,7 @@ func (d *DB) UpdateItemFunc(td types.TableDescriptor, keyAttrs types.Item, fn fu
 	if err != nil {
 		return prior, nil, err
 	}
-	if !bytes.Equal(npk, pk) || !bytes.Equal(nsk, sk) {
+	if !bytes.Equal(npk, pk) || !bytes.Equal(nsk, sk) || !sameKeyTypes(next, keyAttrs, td.KeySchema) {
 		return prior, nil, fmt.Errorf("update must not change the key attributes")
 	}
 	if err := validateDescriptorItem(td, next); err != nil {
@@ -59,6 +58,47 @@ func (d *DB) UpdateItemFunc(td types.TableDescriptor, keyAttrs types.Item, fn fu
 		return prior, nil, err
 	}
 	return prior, next, nil
+}
+
+// PutItemFunc puts item after check accepts the current item (nil when
+// absent), both under the item's per-key lock: a condition the storage
+// expression language cannot state, such as a SQL INSERT ... IF, holds for
+// the item it overwrites. A check error aborts the put and is returned as
+// is. prior is the item check saw.
+func (d *DB) PutItemFunc(td types.TableDescriptor, item types.Item, opts PutOptions, check func(prior types.Item) error) (prior types.Item, err error) {
+	if err := d.checkWritePressure(); err != nil {
+		return nil, err
+	}
+	if err := validateDescriptorItem(td, item); err != nil {
+		return nil, err
+	}
+	if err := validatePutItemCounters(td, nil, item, opts.AllowCounterWrite); err != nil {
+		return nil, err
+	}
+	pk, sk, err := extractKeyBytes(item, td.KeySchema)
+	if err != nil {
+		return nil, err
+	}
+	primaryKey := storage.KeyPrimary(td.Name, pk, sk)
+	if err := d.rmwReadBarrier(); err != nil {
+		return nil, err
+	}
+	guard := d.lockPrimaryKey(primaryKey)
+	defer guard.unlock()
+
+	prior, err = d.readPriorLocked(td, primaryKey, item[td.KeySchema.PK].T, pk)
+	if err != nil {
+		return nil, err
+	}
+	if check != nil {
+		if err := check(cloneItem(prior)); err != nil {
+			return prior, err
+		}
+	}
+	if err := d.putItemLocked(td, item, opts, primaryKey, pk); err != nil {
+		return prior, err
+	}
+	return prior, nil
 }
 
 // DeleteItemFunc deletes one item after check accepts the current item
@@ -76,11 +116,10 @@ func (d *DB) DeleteItemFunc(td types.TableDescriptor, keyAttrs types.Item, check
 	if err := d.rmwReadBarrier(); err != nil {
 		return nil, err
 	}
-	mu := atomicLock(primaryKey)
-	mu.Lock()
-	defer mu.Unlock()
+	guard := d.lockPrimaryKey(primaryKey)
+	defer guard.unlock()
 
-	prior, err = d.readPriorLocked(td, primaryKey, pk)
+	prior, err = d.readPriorLocked(td, primaryKey, keyAttrs[td.KeySchema.PK].T, pk)
 	if err != nil {
 		return nil, err
 	}
@@ -105,10 +144,10 @@ func (d *DB) rmwReadBarrier() error {
 }
 
 // readPriorLocked reads the current item for a read-modify-write. The
-// caller holds atomicLock(primaryKey). An item hidden from GetItem (TTL
+// caller holds the primary-key lock. An item hidden from GetItem (TTL
 // visibility) reads as absent; an item of a colliding partition key is
 // ErrKeyCollision.
-func (d *DB) readPriorLocked(td types.TableDescriptor, primaryKey, pk []byte) (types.Item, error) {
+func (d *DB) readPriorLocked(td types.TableDescriptor, primaryKey []byte, pkType types.AttrType, pk []byte) (types.Item, error) {
 	raw, err := d.snapshotGet(primaryKey)
 	if errors.Is(err, ErrNotFound) {
 		return nil, nil
@@ -120,7 +159,7 @@ func (d *DB) readPriorLocked(td types.TableDescriptor, primaryKey, pk []byte) (t
 	if err != nil {
 		return nil, fmt.Errorf("decode prior: %w", err)
 	}
-	if err := checkPriorOwner(prior, td.KeySchema.PK, pk); err != nil {
+	if err := checkPriorOwner(prior, td.KeySchema.PK, pkType, pk); err != nil {
 		return nil, err
 	}
 	vis, err := d.visibilityDescriptor(td.Name)
@@ -131,4 +170,14 @@ func (d *DB) readPriorLocked(td types.TableDescriptor, primaryKey, pk []byte) (t
 		return nil, nil
 	}
 	return prior, nil
+}
+
+// sameKeyTypes reports whether a and b carry their key attributes with the
+// same types. The storage key holds untyped bytes, so a change from the
+// string "1" to the number 1 would otherwise pass as no change.
+func sameKeyTypes(a, b types.Item, ks types.KeySchema) bool {
+	if a[ks.PK].T != b[ks.PK].T {
+		return false
+	}
+	return ks.SK == "" || a[ks.SK].T == b[ks.SK].T
 }
