@@ -109,6 +109,48 @@ func TestGSIRangeIsExact(t *testing.T) {
 	}
 }
 
+// A row that an index read cannot decode fails the read, whatever the index
+// projects. Leaving it out would give a short result without a sign of it.
+func TestGSIReadFailsOnABrokenRow(t *testing.T) {
+	for name, projection := range map[string]types.IndexProjection{
+		"KEYS_ONLY":                       {},
+		"INCLUDE without the index's key": {Mode: "INCLUDE", Include: []string{"note"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			db := openTestDB(t)
+			td := types.TableDescriptor{
+				Name:      "events",
+				KeySchema: types.KeySchema{PK: "id"},
+				GSIs:      []types.GSIDescriptor{{Name: "by_kind", KeySchema: types.KeySchema{PK: "kind"}, Projection: projection}},
+			}
+			for _, id := range []string{"a", "b", "c"} {
+				if err := db.PutItemWith(td, types.Item{"id": sAttr(id), "kind": sAttr("k"), "note": sAttr("n")}, pebble.PutOptions{}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			read := func() (int, error) {
+				rows, err := db.QueryByGSI(td, "by_kind", sAttr("k"), pebble.QueryOptions{})
+				return len(rows), err
+			}
+			if n, err := read(); n != 3 || err != nil {
+				t.Fatalf("read %d rows, error %v, want 3", n, err)
+			}
+			if err := db.Delete(storage.KeyPrimary(td.Name, []byte("a"), nil)); err != nil {
+				t.Fatal(err)
+			}
+			if n, err := read(); n != 2 || err != nil {
+				t.Fatalf("without a primary row: read %d rows, error %v, want 2", n, err)
+			}
+			if err := db.Set(storage.KeyPrimary(td.Name, []byte("b"), nil), []byte{0xff}); err != nil {
+				t.Fatal(err)
+			}
+			if n, err := read(); err == nil {
+				t.Errorf("with a broken primary row: read %d rows and no error", n)
+			}
+		})
+	}
+}
+
 // With a single lane worker, a short read must not wait for the end of the
 // long read ahead of it.
 func TestLongReadSharesTheLane(t *testing.T) {

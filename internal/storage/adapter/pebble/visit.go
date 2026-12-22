@@ -180,16 +180,18 @@ func (d *DB) visitGSICtx(ctx context.Context, td types.TableDescriptor, idxName 
 			return t == gsiPKVal.T && bytes.Equal(pk, gsiPK), nil
 		}
 		primary, err := d.getNoLane(storage.KeyPrimary(td.Name, ptrPK, ptrSK))
-		if err != nil {
+		if errors.Is(err, ErrNotFound) {
 			return false, nil
+		}
+		if err != nil {
+			return false, err
 		}
 		if td.KeySchema.PK != "" {
 			if ok, err := storage.EncodedItemPKMatches(primary, td.KeySchema.PK, storage.AnyPKType, ptrPK); err != nil || !ok {
-				return false, nil
+				return false, err
 			}
 		}
-		ok, err = storage.EncodedItemPKMatches(primary, descriptor.KeySchema.PK, gsiPKVal.T, gsiPK)
-		return ok && err == nil, nil
+		return storage.EncodedItemPKMatches(primary, descriptor.KeySchema.PK, gsiPKVal.T, gsiPK)
 	}
 	lower, upper := storage.RangeGSIBySK(td.Name, idxName, gsiPK, low, high)
 	return d.visitIndexCtx(ctx, td, lower, upper, r.Desc, inRange, match, visit)
