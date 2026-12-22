@@ -13,6 +13,7 @@ import (
 
 	"github.com/CefasDb/cefasdb/internal/cluster"
 	"github.com/CefasDb/cefasdb/internal/placement"
+	"github.com/CefasDb/cefasdb/internal/replication"
 	"github.com/CefasDb/cefasdb/internal/routing"
 	pebble "github.com/CefasDb/cefasdb/internal/storage/adapter/pebble"
 	"github.com/CefasDb/cefasdb/internal/testutil/wait"
@@ -360,24 +361,6 @@ func TestMultiShardCluster(t *testing.T) {
 		mgrs[i] = mgr
 	}
 
-	// Wait until every shard has a leader.
-	leaderOfShard := make([]int, shards)
-	for s := uint32(0); s < shards; s++ {
-		leaderOfShard[s] = -1
-		shardID := s
-		wait.Eventually(t, func() bool {
-			for nodeIdx, mgr := range mgrs {
-				sh, _ := mgr.Shard(shardID)
-				if sh != nil && sh.Raft != nil && sh.Raft.IsLeader() {
-					leaderOfShard[shardID] = nodeIdx
-					return true
-				}
-			}
-			return false
-		}, 10*time.Second, 50*time.Millisecond, "shard %d never elected a leader", s)
-	}
-	t.Logf("leaders: shard0=n%d shard1=n%d", leaderOfShard[0], leaderOfShard[1])
-
 	// Find two keys that route to different shards.
 	td := types.TableDescriptor{Name: "events", KeySchema: types.KeySchema{PK: "id"}}
 	router := mgrs[0].Router()
@@ -396,73 +379,57 @@ func TestMultiShardCluster(t *testing.T) {
 		t.Fatalf("could not find keys for both shards")
 	}
 
-	// Write each key on its shard's leader.
-	for shardID, key := range keys {
-		leader := mgrs[leaderOfShard[shardID]]
-		shard, _ := leader.Shard(shardID)
-		item := types.Item{"id": {T: types.AttrS, S: key}, "v": {T: types.AttrS, S: "hello-" + key}}
-		if err := shard.Storage.PutItem(td.Name, td.KeySchema, item); err != nil {
-			t.Fatalf("put on shard %d: %v", shardID, err)
+	// Resolve leadership on every attempt. Any group may elect a new
+	// leader, including one that did not lose its leader in the shutdown.
+	writeAndVerify := func(value string) {
+		t.Helper()
+		for shardID, key := range keys {
+			item := types.Item{"id": {T: types.AttrS, S: key}, "v": {T: types.AttrS, S: value}}
+			wait.Eventually(t, func() bool {
+				for _, mgr := range mgrs {
+					if mgr == nil {
+						continue
+					}
+					sh, ok := mgr.Shard(shardID)
+					if !ok || !sh.Raft.IsLeader() {
+						continue
+					}
+					// Retrying this deterministic overwrite is safe on leadership loss.
+					err := sh.Storage.PutItem(td.Name, td.KeySchema, item)
+					if errors.Is(err, pebble.ErrNotLeader) || errors.Is(err, replication.ErrNotLeader) {
+						continue
+					}
+					if err != nil {
+						t.Fatalf("shard %d put: %v", shardID, err)
+					}
+					return true
+				}
+				return false
+			}, 10*time.Second, 50*time.Millisecond, "no committed write on shard %d", shardID)
+			wait.Eventually(t, func() bool {
+				for _, mgr := range mgrs {
+					if mgr == nil {
+						continue
+					}
+					sh, ok := mgr.Shard(shardID)
+					if !ok {
+						return false
+					}
+					got, err := sh.Storage.GetItem(td.Name, td.KeySchema, types.Item{"id": item["id"]})
+					if err != nil || got["v"].S != value {
+						return false
+					}
+				}
+				return true
+			}, 5*time.Second, 50*time.Millisecond, "shard %d never converged on %q", shardID, value)
 		}
 	}
-
-	// Each follower should see both items on its replica of each
-	// shard within a few seconds.
-	wait.Eventually(t, func() bool {
-		for _, mgr := range mgrs {
-			for shardID, key := range keys {
-				sh, _ := mgr.Shard(shardID)
-				if sh == nil {
-					return false
-				}
-				if _, err := sh.Storage.GetItem(td.Name, td.KeySchema, types.Item{"id": {T: types.AttrS, S: key}}); err != nil {
-					return false
-				}
-			}
-		}
-		return true
-	}, 5*time.Second, 50*time.Millisecond, "followers never converged on the written items")
-
-	// Kill node 0. Surviving shards must keep accepting writes.
+	writeAndVerify("before")
 	if err := mgrs[0].Close(); err != nil {
 		t.Fatalf("close n0: %v", err)
 	}
 	mgrs[0] = nil
-
-	// Wait for re-election on any shard that had n0 as leader.
-	for s := uint32(0); s < shards; s++ {
-		if leaderOfShard[s] != 0 {
-			continue
-		}
-		shardID := s
-		wait.Eventually(t, func() bool {
-			for nodeIdx, mgr := range mgrs {
-				if mgr == nil || nodeIdx == 0 {
-					continue
-				}
-				sh, _ := mgr.Shard(shardID)
-				if sh != nil && sh.Raft.IsLeader() {
-					leaderOfShard[shardID] = nodeIdx
-					return true
-				}
-			}
-			return false
-		}, 10*time.Second, 50*time.Millisecond, "shard %d had no surviving leader after n0 close", s)
-	}
-
-	// Write a fresh value on each surviving shard's leader.
-	for shardID, key := range keys {
-		idx := leaderOfShard[shardID]
-		mgr := mgrs[idx]
-		if mgr == nil {
-			t.Fatalf("shard %d still without surviving leader", shardID)
-		}
-		shard, _ := mgr.Shard(shardID)
-		item := types.Item{"id": {T: types.AttrS, S: key + "-new"}, "v": {T: types.AttrS, S: "post-failover"}}
-		if err := shard.Storage.PutItem(td.Name, td.KeySchema, item); err != nil {
-			t.Fatalf("post-failover write on shard %d: %v", shardID, err)
-		}
-	}
+	writeAndVerify("post-failover")
 }
 
 func hasPrefix(t testing.TB, db *pebble.DB, prefix []byte) bool {

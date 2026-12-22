@@ -49,8 +49,7 @@ func TestWorkloadIsolation_WL4AdmissionCapEngages(t *testing.T) {
 		interactiveReps = 200
 	)
 
-	stub, cleanup := startQuotaFixture(t, floodCap)
-	defer cleanup()
+	stub, _ := startQuotaFixture(t, floodCap)
 
 	ctx := context.Background()
 	mustCreateTable(t, ctx, stub, "Bench")
@@ -94,7 +93,7 @@ func TestWorkloadIsolation_WL4AdmissionCapEngages(t *testing.T) {
 				return
 			default:
 			}
-			if err := tryInteractive(ctx, stub); err != nil {
+			if err := quotaRead(ctx, stub, "interactive"); err != nil {
 				interactiveErrs.Add(1)
 			}
 		}
@@ -124,50 +123,66 @@ func TestWorkloadIsolation_InteractiveLatencyUnderFlood(t *testing.T) {
 	const (
 		floodCap        = 16
 		floodWorkers    = 64
-		floodReqsPer    = 32
 		interactiveReps = 200
 		latencyTol      = 16.0
 	)
 
-	stub, cleanup := startQuotaFixture(t, floodCap)
-	defer cleanup()
-
-	ctx := context.Background()
+	stub, bulk := startQuotaFixture(t, floodCap)
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
 	mustCreateTable(t, ctx, stub, "Bench")
 	mustPutItem(t, ctx, stub, "Bench", "p1")
 
 	base := measureGetLatencies(ctx, t, stub, "interactive", interactiveReps)
 	basep99 := percentile(base, 0.99)
 
-	var wg sync.WaitGroup
+	// Every flood worker completes a first RPC before sampling. Keep the
+	// pressure on through the last sample, including on slow race builds.
+	var ready, wg sync.WaitGroup
+	ready.Add(floodWorkers)
 	stop := make(chan struct{})
-	for i := 0; i < floodWorkers; i++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			for j := 0; j < floodReqsPer; j++ {
+	var served atomic.Int64
+	for range floodWorkers {
+		wg.Go(func() {
+			for first := true; ; first = false {
+				err := quotaRead(ctx, bulk, "flood")
+				if err == nil {
+					served.Add(1)
+				}
+				if first {
+					ready.Done()
+				}
+				if err != nil && status.Code(err) != codes.ResourceExhausted {
+					t.Errorf("flood read failed: %v", err)
+					return
+				}
 				select {
 				case <-stop:
 					return
 				default:
 				}
-				_ = tryFloodRead(ctx, stub)
 			}
-		}()
+		})
 	}
+	ready.Wait()
+	before := served.Load()
 	combined := measureGetLatencies(ctx, t, stub, "interactive", interactiveReps)
+	completed := served.Load() - before
 	close(stop)
 	wg.Wait()
+	if completed == 0 {
+		t.Fatal("no successful background reads under load")
+	}
 
 	combinedp99 := percentile(combined, 0.99)
 	if combinedp99 > time.Duration(float64(basep99)*latencyTol) {
 		t.Errorf("isolation violated: interactive p99 baseline=%v combined=%v (tol %vx)",
 			basep99, combinedp99, latencyTol)
 	}
-	t.Logf("baseline p99=%v combined p99=%v (tol %vx)", basep99, combinedp99, latencyTol)
+	t.Logf("baseline p99=%v combined p99=%v (tol %vx) background reads=%d", basep99, combinedp99, latencyTol, completed)
 }
 
-func startQuotaFixture(t *testing.T, floodMaxInFlight int) (cefaspb.CefasClient, func()) {
+func startQuotaFixture(t *testing.T, floodMaxInFlight int) (cefaspb.CefasClient, cefaspb.CefasClient) {
 	t.Helper()
 	db, err := pebble.Open(pebble.Options{
 		Path: t.TempDir(),
@@ -182,6 +197,7 @@ func startQuotaFixture(t *testing.T, floodMaxInFlight int) (cefaspb.CefasClient,
 	if err != nil {
 		t.Fatalf("pebble: %v", err)
 	}
+	t.Cleanup(func() { _ = db.Close() })
 	cat, err := catalog.New(db)
 	if err != nil {
 		t.Fatalf("catalog: %v", err)
@@ -203,7 +219,14 @@ func startQuotaFixture(t *testing.T, floodMaxInFlight int) (cefaspb.CefasClient,
 	cat.OnServiceLevelChanged(quota.Invalidate)
 	srv := server.NewGRPCServer(db, cat, nil)
 
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	return quotaClients(t, srv, quota)
+}
+
+func quotaClients(
+	t *testing.T, srv *server.GRPCServer, quota *server.SLQuotaController,
+) (cefaspb.CefasClient, cefaspb.CefasClient) {
+	t.Helper()
+	ln, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatalf("listen: %v", err)
 	}
@@ -213,16 +236,18 @@ func startQuotaFixture(t *testing.T, floodMaxInFlight int) (cefaspb.CefasClient,
 	cefaspb.RegisterCefasServer(gsrv, srv)
 	go func() { _ = gsrv.Serve(ln) }()
 
-	conn, err := grpc.NewClient(ln.Addr().String(), grpc.WithTransportCredentials(insecure.NewCredentials()))
-	if err != nil {
-		t.Fatalf("dial: %v", err)
+	t.Cleanup(gsrv.GracefulStop)
+	// Separate clients keep the flood's HTTP/2 send queue out of the
+	// interactive measurement. Both still use the same server and lanes.
+	dial := func() cefaspb.CefasClient {
+		conn, err := grpc.NewClient(ln.Addr().String(), grpc.WithTransportCredentials(insecure.NewCredentials()))
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = conn.Close() })
+		return cefaspb.NewCefasClient(conn)
 	}
-	cleanup := func() {
-		_ = conn.Close()
-		gsrv.GracefulStop()
-		_ = db.Close()
-	}
-	return cefaspb.NewCefasClient(conn), cleanup
+	return dial(), dial()
 }
 
 func mustCreateTable(t *testing.T, ctx context.Context, stub cefaspb.CefasClient, name string) {
@@ -251,17 +276,12 @@ func mustPutItem(t *testing.T, ctx context.Context, stub cefaspb.CefasClient, ta
 
 func measureGetLatencies(ctx context.Context, t *testing.T, stub cefaspb.CefasClient, sl string, reps int) []time.Duration {
 	t.Helper()
-	md := metadata.Pairs(auth.ServiceLevelMetadataKey, sl)
 	out := make([]time.Duration, 0, reps)
 	for i := 0; i < reps; i++ {
 		start := time.Now()
-		rpcCtx := metadata.NewOutgoingContext(ctx, md)
-		_, _ = stub.GetItem(rpcCtx, &cefaspb.GetItemRequest{
-			Table: "Bench",
-			Key: map[string]*cefaspb.AttributeValue{
-				"pk": {Value: &cefaspb.AttributeValue_S{S: "p1"}},
-			},
-		})
+		if err := quotaRead(ctx, stub, sl); err != nil {
+			t.Errorf("interactive read failed: %v", err)
+		}
 		out = append(out, time.Since(start))
 	}
 	return out
@@ -282,23 +302,8 @@ func tryFlood(ctx context.Context, stub cefaspb.CefasClient) bool {
 	return err != nil && status.Code(err) == codes.ResourceExhausted
 }
 
-func tryFloodRead(ctx context.Context, stub cefaspb.CefasClient) bool {
-	md := metadata.Pairs(auth.ServiceLevelMetadataKey, "flood")
-	rpcCtx := metadata.NewOutgoingContext(ctx, md)
-	_, err := stub.GetItem(rpcCtx, &cefaspb.GetItemRequest{
-		Table: "Bench",
-		Key: map[string]*cefaspb.AttributeValue{
-			"pk": {Value: &cefaspb.AttributeValue_S{S: "p1"}},
-		},
-	})
-	return err != nil && status.Code(err) == codes.ResourceExhausted
-}
-
-// tryInteractive issues a read under the "interactive" SL. Returns
-// the gRPC error if any — the WL-4 contract is that no error is
-// ever returned (no caps configured).
-func tryInteractive(ctx context.Context, stub cefaspb.CefasClient) error {
-	md := metadata.Pairs(auth.ServiceLevelMetadataKey, "interactive")
+func quotaRead(ctx context.Context, stub cefaspb.CefasClient, sl string) error {
+	md := metadata.Pairs(auth.ServiceLevelMetadataKey, sl)
 	rpcCtx := metadata.NewOutgoingContext(ctx, md)
 	_, err := stub.GetItem(rpcCtx, &cefaspb.GetItemRequest{
 		Table: "Bench",
