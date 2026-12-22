@@ -394,6 +394,20 @@ func (d *DB) Has(key []byte) (bool, error) {
 	return d.hasNoLane(key)
 }
 
+// HasValue reports whether key has this value, without copying it. Bypasses
+// the read lane for the same reason as Get; see the Get docstring.
+func (d *DB) HasValue(key, value []byte) (bool, error) {
+	v, closer, err := d.db.Get(key)
+	if err == pebbledb.ErrNotFound {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	defer closer.Close()
+	return bytes.Equal(v, value), nil
+}
+
 func (d *DB) hasNoLane(key []byte) (bool, error) {
 	_, closer, err := d.db.Get(key)
 	if err == pebbledb.ErrNotFound {

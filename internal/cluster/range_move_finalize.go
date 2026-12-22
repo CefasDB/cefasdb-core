@@ -94,7 +94,11 @@ func (m *Manager) FinalizeRangeMove(ctx context.Context, req RangeMoveFinalizeRe
 	if err := m.requireRangeMoveFinalizeLeaders(sourceShard, targetShard); err != nil {
 		return RangeMoveFinalizeResult{}, err
 	}
-	tables, err := loadSplitCopyTables(sourceShard.Storage)
+	catalogDB, err := m.catalogStorage()
+	if err != nil {
+		return RangeMoveFinalizeResult{}, err
+	}
+	tables, err := loadSplitCopyTables(catalogDB)
 	if err != nil {
 		return RangeMoveFinalizeResult{}, err
 	}
@@ -115,7 +119,7 @@ func (m *Manager) FinalizeRangeMove(ctx context.Context, req RangeMoveFinalizeRe
 		return RangeMoveFinalizeResult{}, err
 	}
 
-	catalogKeys, err := copyCatalogKeys(ctx, sourceShard.Storage, targetShard.Storage)
+	catalogKeys, err := copyCatalogKeys(ctx, catalogDB, targetShard.Storage)
 	if err != nil {
 		return RangeMoveFinalizeResult{}, fmt.Errorf("copy catalog keys: %w", err)
 	}
@@ -244,7 +248,11 @@ func (m *Manager) resumePublishedRangeMove(ctx context.Context, current placemen
 	if state.Phase == RangeMoveFinalizePhaseDone {
 		return rangeMoveFinalizeResultFromState(state, current), true, nil
 	}
-	tables, err := loadSplitCopyTables(sourceShard.Storage)
+	catalogDB, err := m.catalogStorage()
+	if err != nil {
+		return RangeMoveFinalizeResult{}, true, err
+	}
+	tables, err := loadSplitCopyTables(catalogDB)
 	if err != nil {
 		return RangeMoveFinalizeResult{}, true, err
 	}

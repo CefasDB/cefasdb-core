@@ -128,7 +128,11 @@ func (m *Manager) FinalizeSplit(ctx context.Context, req SplitFinalizeRequest) (
 	if err := m.requireSplitFinalizeLeaders(parentShard, childShard); err != nil {
 		return SplitFinalizeResult{}, err
 	}
-	tables, err := loadSplitCopyTables(parentShard.Storage)
+	catalogDB, err := m.catalogStorage()
+	if err != nil {
+		return SplitFinalizeResult{}, err
+	}
+	tables, err := loadSplitCopyTables(catalogDB)
 	if err != nil {
 		return SplitFinalizeResult{}, err
 	}
@@ -149,7 +153,7 @@ func (m *Manager) FinalizeSplit(ctx context.Context, req SplitFinalizeRequest) (
 		return SplitFinalizeResult{}, err
 	}
 
-	catalogKeys, err := copyCatalogKeys(ctx, parentShard.Storage, childShard.Storage)
+	catalogKeys, err := copyCatalogKeys(ctx, catalogDB, childShard.Storage)
 	if err != nil {
 		return SplitFinalizeResult{}, fmt.Errorf("copy catalog keys: %w", err)
 	}
@@ -384,7 +388,11 @@ func (m *Manager) resumePublishedSplit(ctx context.Context, current placement.Pl
 	if state.Phase == SplitFinalizePhaseDone {
 		return splitFinalizeResultFromState(state, current), true, nil
 	}
-	tables, err := loadSplitCopyTables(parentShard.Storage)
+	catalogDB, err := m.catalogStorage()
+	if err != nil {
+		return SplitFinalizeResult{}, true, err
+	}
+	tables, err := loadSplitCopyTables(catalogDB)
 	if err != nil {
 		return SplitFinalizeResult{}, true, err
 	}
@@ -492,6 +500,19 @@ func validateFinalizeSplit(cat placement.PlacementCatalog, req SplitFinalizeRequ
 		return 0, 0, placement.ShardPlacement{}, placement.ShardPlacement{}, placement.TokenRange{}, placement.InvalidPlan("child range [%d,%d) does not match parent suffix [%d,%d)", childRange.Start, childRange.End, expectedChild.Start, expectedChild.End)
 	}
 	return parentIdx, childIdx, parent, child, parentRangeAfter, nil
+}
+
+// catalogStorage returns the store of the cluster's catalog, shard 0. The other
+// shards get copies of the table descriptors on a best-effort basis: they can
+// lack a table, or have the descriptor of a dropped one with the same name. A
+// split or a range move that used those would leave rows or index entries
+// behind.
+func (m *Manager) catalogStorage() (*pebble.DB, error) {
+	shard0, ok := m.Shard(0)
+	if !ok || shard0 == nil || shard0.Storage == nil {
+		return nil, fmt.Errorf("cluster: shard 0 unavailable")
+	}
+	return shard0.Storage, nil
 }
 
 func loadSplitCopyTables(db *pebble.DB) ([]types.TableDescriptor, error) {
