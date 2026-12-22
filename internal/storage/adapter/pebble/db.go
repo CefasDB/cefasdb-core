@@ -144,7 +144,8 @@ type DB struct {
 
 	memMu     sync.RWMutex
 	memTables map[string]map[string][]byte
-	memLoaded map[string]bool
+	memLoads  map[string]*memLoad
+	memQueue  memQueue
 
 	atomicDedupMu  sync.Mutex
 	atomicDedupLRU *list.List
@@ -245,7 +246,7 @@ func Open(opts Options) (*DB, error) {
 		changeLogMode:        normalizeChangeLogMode(opts.ChangeLogMode),
 		activeBackupRestores: make(map[string]int),
 		memTables:            make(map[string]map[string][]byte),
-		memLoaded:            make(map[string]bool),
+		memLoads:             make(map[string]*memLoad),
 		atomicDedupLRU:       list.New(),
 		atomicDedup:          make(map[string]*list.Element),
 		streamTables:         make(map[string]struct{}),
@@ -565,6 +566,7 @@ func (d *DB) ApplyCommittedBatch(repr []byte) error {
 		if err := batch.Commit(pebbledb.NoSync); err != nil {
 			return fmt.Errorf("fsm apply: commit: %w", err)
 		}
+		d.memoryCommitted(repr)
 		// A promoted follower must allocate after every sequence it applied,
 		// even when it has not restarted since receiving those records.
 		for prior := d.changeIndex.Load(); appliedIndex > prior; prior = d.changeIndex.Load() {
@@ -622,7 +624,11 @@ func (d *DB) commitLoop() {
 			}
 		}
 
+		repr := merged.Repr() // Commit empties a large batch
 		err := merged.Commit(d.syncOpt)
+		if err == nil {
+			d.memoryCommitted(repr)
+		}
 		_ = merged.Close()
 		for _, r := range reqs {
 			r.done <- err

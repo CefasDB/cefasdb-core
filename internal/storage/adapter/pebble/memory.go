@@ -82,49 +82,21 @@ func tableHasCounterDefinition(td types.TableDescriptor) bool {
 	return false
 }
 
-func (d *DB) memorySet(table string, key, value []byte) {
-	d.memMu.Lock()
-	defer d.memMu.Unlock()
-	if d.memTables == nil {
-		d.memTables = make(map[string]map[string][]byte)
-	}
-	if d.memLoaded == nil {
-		d.memLoaded = make(map[string]bool)
-	}
-	m := d.memTables[table]
-	if m == nil {
-		m = make(map[string][]byte)
-		d.memTables[table] = m
-	}
-	d.memLoaded[table] = true
-	m[string(key)] = append([]byte(nil), value...)
-}
-
-func (d *DB) memoryDelete(table string, key []byte) {
-	d.memMu.Lock()
-	defer d.memMu.Unlock()
-	if d.memTables == nil {
-		return
-	}
-	if m := d.memTables[table]; m != nil {
-		delete(m, string(key))
-	}
-}
-
 func (d *DB) memoryHasTable(table string) bool {
-	d.memMu.RLock()
+	if !d.memQueue.has(table) {
+		return false
+	}
+	rows := d.memoryRows(table)
 	defer d.memMu.RUnlock()
-	return d.memLoaded != nil && d.memLoaded[table]
+	return rows != nil
 }
 
 func (d *DB) memoryGet(table string, key []byte) ([]byte, bool) {
-	d.memMu.RLock()
-	defer d.memMu.RUnlock()
-	m := d.memTables[table]
-	if m == nil {
+	if !d.memQueue.has(table) {
 		return nil, false
 	}
-	v, ok := m[string(key)]
+	v, ok := d.memoryRows(table)[string(key)]
+	defer d.memMu.RUnlock()
 	if !ok {
 		return nil, false
 	}
@@ -163,52 +135,12 @@ func (d *DB) memoryVisit(table string, lower, upper []byte, desc bool, visit Row
 	return nil
 }
 
-func (d *DB) ensureMemoryTableLoaded(table string) error {
-	if d.memoryHasTable(table) {
-		return nil
-	}
-	lower, upper := storage.PrefixPrimaryAll(table)
-	it, err := d.Iter(lower, upper)
-	if err != nil {
-		return err
-	}
-	defer it.Close()
-
-	loaded := make(map[string][]byte)
-	for valid := it.First(); valid; valid = it.Next() {
-		key := append([]byte(nil), it.Key()...)
-		value := append([]byte(nil), it.Value()...)
-		loaded[string(key)] = value
-	}
-	if err := it.Error(); err != nil {
-		return err
-	}
-
-	d.memMu.Lock()
-	defer d.memMu.Unlock()
-	if d.memTables == nil {
-		d.memTables = make(map[string]map[string][]byte)
-	}
-	if d.memLoaded == nil {
-		d.memLoaded = make(map[string]bool)
-	}
-	if !d.memLoaded[table] {
-		d.memTables[table] = loaded
-		d.memLoaded[table] = true
-	}
-	return nil
-}
-
 func (d *DB) MemoryTableFootprint(table string) int64 {
-	d.memMu.RLock()
+	rows := d.memoryRows(table)
 	defer d.memMu.RUnlock()
 	var total int64
-	for k, v := range d.memTables[table] {
+	for k, v := range rows {
 		total += int64(len(k) + len(v))
 	}
 	return total
-}
-
-func (d *DB) LoadMemoryTable(table string) error {
-	return d.ensureMemoryTableLoaded(table)
 }

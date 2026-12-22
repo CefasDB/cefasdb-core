@@ -106,6 +106,7 @@ func (d *DB) putItemWithNoLane(td types.TableDescriptor, item types.Item, opts P
 		return err
 	}
 	primaryKey := storage.KeyPrimary(td.Name, pk, sk)
+	d.memoryKeep(td)
 	if strings.TrimSpace(opts.Condition) != "" && d.repl != nil {
 		if err := d.ReadBarrier(5 * time.Second); err != nil {
 			return err
@@ -223,13 +224,7 @@ func (d *DB) putItemLocked(td types.TableDescriptor, item types.Item, opts PutOp
 		}
 	}
 	d.writeStats.Since(writestats.Prepare, prepared)
-	if err := d.CommitBatch(b); err != nil {
-		return err
-	}
-	if isMemoryTable(td) {
-		d.memorySet(td.Name, primaryKey, encoded)
-	}
-	return nil
+	return d.CommitBatch(b)
 }
 
 func (d *DB) putItemCanSkipPrior(td types.TableDescriptor, condition string) bool {
@@ -252,13 +247,7 @@ func (d *DB) putPrimaryWithoutPrior(td types.TableDescriptor, primaryKey, encode
 		return fmt.Errorf("batch set primary: %w", err)
 	}
 	d.writeStats.Since(writestats.Prepare, prepared)
-	if err := d.CommitBatch(b); err != nil {
-		return err
-	}
-	if isMemoryTable(td) {
-		d.memorySet(td.Name, primaryKey, encoded)
-	}
-	return nil
+	return d.CommitBatch(b)
 }
 
 // DeleteItem removes an item identified by its key attributes (no GSI
@@ -388,13 +377,7 @@ func (d *DB) deleteItemLocked(td types.TableDescriptor, keyAttrs types.Item, opt
 			return fmt.Errorf("change log: %w", err)
 		}
 	}
-	if err := d.CommitBatch(b); err != nil {
-		return err
-	}
-	if isMemoryTable(td) {
-		d.memoryDelete(td.Name, primaryKey)
-	}
-	return nil
+	return d.CommitBatch(b)
 }
 
 // snapshotGet performs a single-key read under a Pebble snapshot. The
@@ -789,6 +772,7 @@ func (d *DB) batchWriteItemImpl(td types.TableDescriptor, ops []BatchOp, checks 
 		}
 		checkKeys = append(checkKeys, storage.KeyPrimary(td.Name, pk, sk))
 	}
+	d.memoryKeep(td)
 	if len(checks) > 0 {
 		if err := d.rmwReadBarrier(); err != nil {
 			return err
@@ -818,12 +802,6 @@ func (d *DB) batchWriteItemImpl(td types.TableDescriptor, ops []BatchOp, checks 
 
 	b := d.Batch()
 	defer b.Close()
-	type memDelta struct {
-		key    []byte
-		value  []byte
-		delete bool
-	}
-	var memDeltas []memDelta
 
 	// One BatchID shared across every op in this BatchWriteItem
 	// (#524). Consumers receiving a retried record dedup on
@@ -889,9 +867,6 @@ func (d *DB) batchWriteItemImpl(td types.TableDescriptor, ops []BatchOp, checks 
 			if err := b.Set(primaryKey, enc, nil); err != nil {
 				return err
 			}
-			if isMemoryTable(td) {
-				memDeltas = append(memDeltas, memDelta{key: append([]byte(nil), primaryKey...), value: append([]byte(nil), enc...)})
-			}
 			if d.shouldAppendChangeRecord(td) {
 				rec := newChangeRecord(td, ChangePut, keyItemFromItem(op.Item, td.KeySchema), priorItem, op.Item)
 				rec.BatchID = batchID
@@ -956,9 +931,6 @@ func (d *DB) batchWriteItemImpl(td types.TableDescriptor, ops []BatchOp, checks 
 			if err := deleteNativeCustody(b, td, op.Key); err != nil {
 				return err
 			}
-			if isMemoryTable(td) {
-				memDeltas = append(memDeltas, memDelta{key: append([]byte(nil), primaryKey...), delete: true})
-			}
 			if d.shouldAppendChangeRecord(td) {
 				rec := newChangeRecord(td, ChangeDelete, keyItemFromItem(op.Key, td.KeySchema), priorItem, nil)
 				rec.BatchID = batchID
@@ -985,19 +957,7 @@ func (d *DB) batchWriteItemImpl(td types.TableDescriptor, ops []BatchOp, checks 
 		}
 	}
 	d.writeStats.Since(writestats.Prepare, prepared)
-	if err := d.commitBatchMaybeLocal(b, bypassRepl); err != nil {
-		return err
-	}
-	if isMemoryTable(td) {
-		for _, delta := range memDeltas {
-			if delta.delete {
-				d.memoryDelete(td.Name, delta.key)
-			} else {
-				d.memorySet(td.Name, delta.key, delta.value)
-			}
-		}
-	}
-	return nil
+	return d.commitBatchMaybeLocal(b, bypassRepl)
 }
 
 func (d *DB) commitBatchMaybeLocal(b *pebbledb.Batch, bypassRepl bool) error {
@@ -1028,11 +988,6 @@ func (d *DB) batchPutItemsWithoutPriorImpl(
 ) error {
 	b := d.Batch()
 	defer b.Close()
-	type memDelta struct {
-		key   []byte
-		value []byte
-	}
-	var memDeltas []memDelta
 	owners := batchKeyOwners{}
 	for i, op := range ops {
 		if err := validateDescriptorItem(td, op.Item); err != nil {
@@ -1059,19 +1014,9 @@ func (d *DB) batchPutItemsWithoutPriorImpl(
 		if err := b.Set(primaryKey, enc, nil); err != nil {
 			return err
 		}
-		if isMemoryTable(td) {
-			memDeltas = append(memDeltas, memDelta{key: append([]byte(nil), primaryKey...), value: append([]byte(nil), enc...)})
-		}
 	}
 	d.writeStats.Since(writestats.Prepare, prepared)
-	if err := d.commitBatchMaybeLocal(b, bypassRepl); err != nil {
-		return err
-	}
-	// Only memory tables add deltas, and only a successful commit publishes them.
-	for _, delta := range memDeltas {
-		d.memorySet(td.Name, delta.key, delta.value)
-	}
-	return nil
+	return d.commitBatchMaybeLocal(b, bypassRepl)
 }
 
 // BatchGetItem fetches multiple items by primary key in one pass. The

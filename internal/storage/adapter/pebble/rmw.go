@@ -27,6 +27,7 @@ func (d *DB) UpdateItemFunc(td types.TableDescriptor, keyAttrs types.Item, fn fu
 		return nil, nil, err
 	}
 	primaryKey := storage.KeyPrimary(td.Name, pk, sk)
+	d.memoryKeep(td)
 	if err := d.rmwReadBarrier(); err != nil {
 		return nil, nil, err
 	}
@@ -80,6 +81,7 @@ func (d *DB) PutItemFunc(td types.TableDescriptor, item types.Item, opts PutOpti
 		return nil, err
 	}
 	primaryKey := storage.KeyPrimary(td.Name, pk, sk)
+	d.memoryKeep(td)
 	if err := d.rmwReadBarrier(); err != nil {
 		return nil, err
 	}
