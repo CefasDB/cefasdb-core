@@ -323,10 +323,30 @@ func (s *GRPCServer) DropTable(ctx context.Context, req *cefaspb.DropTableReques
 	if err := s.cat.Drop(req.GetName()); err != nil {
 		return nil, mapStorageErr(err)
 	}
-	if err := s.deletePluginIndexDescriptorsForTable(req.GetName()); err != nil {
+	if err := s.afterTableDrop(req.GetName()); err != nil {
 		return nil, mapStorageErr(err)
 	}
 	return &cefaspb.DropTableResponse{}, nil
+}
+
+// afterTableDrop runs once the catalog dropped a table: it removes the
+// table's plugin index descriptors and, in a multi-shard deployment, the
+// table's rows on the other shards (Catalog.Drop removed shard 0's). Like
+// the descriptor updates on those shards, the row deletes are best effort.
+func (s *GRPCServer) afterTableDrop(name string) error {
+	if err := s.deletePluginIndexDescriptorsForTable(name); err != nil {
+		return err
+	}
+	if s.manager == nil || s.cat.TableRangeShared(name) {
+		return nil
+	}
+	for i, sh := range s.manager.Shards() {
+		if i == 0 || sh == nil || sh.Storage == nil {
+			continue
+		}
+		_ = sh.Storage.DeleteTableData(name)
+	}
+	return nil
 }
 
 func (s *GRPCServer) UpdateTimeToLive(ctx context.Context, req *cefaspb.UpdateTimeToLiveRequest) (*cefaspb.UpdateTimeToLiveResponse, error) {
@@ -488,7 +508,7 @@ func (s *GRPCServer) GetItem(ctx context.Context, req *cefaspb.GetItemRequest) (
 	if err != nil {
 		return nil, mapStorageErr(err)
 	}
-	rawItem, err := db.GetEncodedItemForKeyCtx(ctx, req.GetTable(), ks, pkBytes, skBytes)
+	rawItem, err := db.GetEncodedItemForKeyCtx(ctx, req.GetTable(), ks, pbKeyType(req.GetKey(), ks), pkBytes, skBytes)
 	if err != nil {
 		if errors.Is(err, types.ErrItemNotFound) {
 			s.observeRangeMetric(rangeMetricRead, pkBytes, uint64(len(pkBytes)), started)
@@ -1297,7 +1317,7 @@ func (s *GRPCServer) Sql(ctx context.Context, req *cefaspb.SqlRequest) (*cefaspb
 		ex := &cefassql.Executor{
 			Storage:              s.db,
 			Catalog:              s.cat,
-			TableDropHook:        s.deletePluginIndexDescriptorsForTable,
+			TableDropHook:        s.afterTableDrop,
 			DistanceResolver:     s.sqlDistanceResolver,
 			ANNCandidateResolver: s.sqlANNCandidateResolver,
 		}

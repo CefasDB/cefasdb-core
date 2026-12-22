@@ -14,6 +14,7 @@ import (
 	"reflect"
 	"sort"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -130,6 +131,9 @@ func (c *Catalog) Create(td types.TableDescriptor) error {
 	if td.Name == "" {
 		return fmt.Errorf("table name required")
 	}
+	if !pebble.TableNameSafe(td.Name) {
+		return fmt.Errorf("table name %q must not contain '/'", td.Name)
+	}
 	if td.KeySchema.PK == "" {
 		return fmt.Errorf("KeySchema.PK required")
 	}
@@ -145,6 +149,12 @@ func (c *Catalog) Create(td types.TableDescriptor) error {
 	defer c.mu.Unlock()
 	if _, ok := c.tables[td.Name]; ok {
 		return types.ErrTableAlreadyExists
+	}
+	// Rows left by a dropped table would be served as the new table's.
+	if left, err := c.db.TableHasData(td.Name); err != nil {
+		return err
+	} else if left {
+		return fmt.Errorf("table %q: rows of a dropped table are still stored under this name", td.Name)
 	}
 	if len(td.TextIndexes) > 0 {
 		if _, err := c.db.Get(storage.KeyCatalog(td.Name)); err == nil {
@@ -491,11 +501,45 @@ func (c *Catalog) Drop(name string) error {
 	if _, ok := c.tables[name]; !ok {
 		return types.ErrTableNotFound
 	}
+	// The rows go with the descriptor, so the name can be reused empty. A
+	// table whose key range other tables' keys share keeps its rows (a
+	// table created later under its name is refused while they remain).
+	if !c.tableRangeSharedLocked(name) {
+		if err := c.db.DeleteTableData(name); err != nil {
+			return fmt.Errorf("delete table data: %w", err)
+		}
+	}
 	if err := c.db.Delete(storage.KeyCatalog(name)); err != nil {
 		return fmt.Errorf("delete descriptor: %w", err)
 	}
 	delete(c.tables, name)
 	return nil
+}
+
+// TableRangeShared reports whether keys of another table can fall in the
+// key range of table name, so that deleting the range would delete them:
+// a name with '/' (rows of "a/p" lie inside table "a"), a table whose name
+// extends name with '/', or the table whose CDC custody keys
+// (cefas/t/<table>cdc-custody/) form name's range.
+func (c *Catalog) TableRangeShared(name string) bool {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.tableRangeSharedLocked(name)
+}
+
+func (c *Catalog) tableRangeSharedLocked(name string) bool {
+	if !pebble.TableNameSafe(name) {
+		return true
+	}
+	for other := range c.tables {
+		if other == name {
+			continue
+		}
+		if strings.HasPrefix(other, name+"/") || other+"cdc-custody" == name {
+			return true
+		}
+	}
+	return false
 }
 
 func (c *Catalog) loadAllViews() error {
