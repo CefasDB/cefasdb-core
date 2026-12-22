@@ -128,7 +128,7 @@ func (d *DB) putItemLocked(td types.TableDescriptor, item types.Item, opts PutOp
 	}
 
 	if d.putItemCanSkipPrior(td, opts.Condition) {
-		if err := d.checkStoredOwner(primaryKey, td.KeySchema.PK, pk); err != nil {
+		if err := d.checkStoredOwner(primaryKey, td.KeySchema.PK, item[td.KeySchema.PK].T, pk); err != nil {
 			return err
 		}
 		return d.putPrimaryWithoutPrior(td, primaryKey, encoded)
@@ -154,7 +154,7 @@ func (d *DB) putItemLocked(td types.TableDescriptor, item types.Item, opts PutOp
 			return fmt.Errorf("decode prior: %w", err)
 		}
 	}
-	if err := checkPriorOwner(priorItem, td.KeySchema.PK, pk); err != nil {
+	if err := checkPriorOwner(priorItem, td.KeySchema.PK, item[td.KeySchema.PK].T, pk); err != nil {
 		return err
 	}
 	if err := validatePutItemCounters(td, priorItem, item, opts.AllowCounterWrite); err != nil {
@@ -317,7 +317,7 @@ func (d *DB) deleteItemLocked(td types.TableDescriptor, keyAttrs types.Item, opt
 			return fmt.Errorf("decode prior: %w", err)
 		}
 	}
-	if err := checkPriorOwner(priorItem, td.KeySchema.PK, pk); err != nil {
+	if err := checkPriorOwner(priorItem, td.KeySchema.PK, keyAttrs[td.KeySchema.PK].T, pk); err != nil {
 		return err
 	}
 
@@ -437,9 +437,10 @@ func (d *DB) GetItemCtx(ctx context.Context, table string, ks types.KeySchema, k
 	if err != nil {
 		return nil, err
 	}
+	pkType := keyAttrs[ks.PK].T
 	var item types.Item
 	err = d.runReadCtx(ctx, func() error {
-		v, err := d.getEncodedItemVerifiedNoLane(table, ks.PK, pk, sk)
+		v, err := d.getEncodedItemVerifiedNoLane(table, ks.PK, pkType, pk, sk)
 		if err != nil {
 			return err
 		}
@@ -498,25 +499,25 @@ func (d *DB) GetEncodedItemByKeyBytesCtx(ctx context.Context, table string, pk, 
 // GetEncodedItemForKeyCtx is GetEncodedItemByKeyBytesCtx for a caller
 // that knows the table's partition key attribute, so the collision
 // check does not depend on a descriptor lookup.
-func (d *DB) GetEncodedItemForKeyCtx(ctx context.Context, table string, ks types.KeySchema, pk, sk []byte) ([]byte, error) {
+func (d *DB) GetEncodedItemForKeyCtx(ctx context.Context, table string, ks types.KeySchema, pkType types.AttrType, pk, sk []byte) ([]byte, error) {
 	var out []byte
 	err := d.runReadCtx(ctx, func() error {
 		var err error
-		out, err = d.getEncodedItemVerifiedNoLane(table, ks.PK, pk, sk)
+		out, err = d.getEncodedItemVerifiedNoLane(table, ks.PK, pkType, pk, sk)
 		return err
 	})
 	return out, err
 }
 
 func (d *DB) getEncodedItemByKeyBytesNoLane(table string, pk, sk []byte) ([]byte, error) {
-	return d.getEncodedItemVerifiedNoLane(table, "", pk, sk)
+	return d.getEncodedItemVerifiedNoLane(table, "", storage.AnyPKType, pk, sk)
 }
 
 // getEncodedItemVerifiedNoLane is the point read. The v1 key holds only
 // pk_hash8, so the item found must carry the requested partition key:
 // an item of a colliding partition key reads as absent. pkName is the
 // partition key attribute; empty resolves it from the table descriptor.
-func (d *DB) getEncodedItemVerifiedNoLane(table, pkName string, pk, sk []byte) ([]byte, error) {
+func (d *DB) getEncodedItemVerifiedNoLane(table, pkName string, pkType types.AttrType, pk, sk []byte) ([]byte, error) {
 	primaryKey := storage.KeyPrimary(table, pk, sk)
 	if v, ok := d.memoryGet(table, primaryKey); ok {
 		if pkName == "" {
@@ -526,7 +527,7 @@ func (d *DB) getEncodedItemVerifiedNoLane(table, pkName string, pk, sk []byte) (
 			}
 			pkName = td.KeySchema.PK
 		}
-		if err := verifyEncodedPK(v, pkName, pk); err != nil {
+		if err := verifyEncodedPK(v, pkName, pkType, pk); err != nil {
 			return nil, err
 		}
 		return v, nil
@@ -545,7 +546,7 @@ func (d *DB) getEncodedItemVerifiedNoLane(table, pkName string, pk, sk []byte) (
 	if pkName == "" {
 		pkName = td.KeySchema.PK
 	}
-	if err := verifyEncodedPK(v, pkName, pk); err != nil {
+	if err := verifyEncodedPK(v, pkName, pkType, pk); err != nil {
 		return nil, err
 	}
 	if td.TTLAttribute != "" {
@@ -575,7 +576,7 @@ func (d *DB) QueryByPKCtx(ctx context.Context, table string, ks types.KeySchema,
 		return nil, fmt.Errorf("PK %q: %w", ks.PK, err)
 	}
 	lower, upper := storage.PrefixPrimaryByPK(table, pk)
-	return d.queryPartitionCtx(ctx, table, ks.PK, pk, lower, upper, limit)
+	return d.queryPartitionCtx(ctx, table, ks.PK, pkAttr.T, pk, lower, upper, limit)
 }
 
 // QueryByPKRange constrains SK to [skLow, skHigh).
@@ -607,16 +608,16 @@ func (d *DB) QueryByPKRangeCtx(ctx context.Context, table string, ks types.KeySc
 		}
 	}
 	lower, upper := storage.RangePrimaryBySK(table, pk, lowBytes, highBytes)
-	return d.queryPartitionCtx(ctx, table, ks.PK, pk, lower, upper, limit)
+	return d.queryPartitionCtx(ctx, table, ks.PK, pkAttr.T, pk, lower, upper, limit)
 }
 
 // queryPartitionCtx scans [lower, upper) under one pk_hash8 bucket and
 // keeps only items of partition key pk: a colliding partition key shares
 // the bucket. The limit counts kept items.
-func (d *DB) queryPartitionCtx(ctx context.Context, table, pkName string, pk, lower, upper []byte, limit int) ([]types.Item, error) {
+func (d *DB) queryPartitionCtx(ctx context.Context, table, pkName string, pkType types.AttrType, pk, lower, upper []byte, limit int) ([]types.Item, error) {
 	var out []types.Item
 	visit := func(item types.Item) bool {
-		if pkName != "" && !storage.ItemPKMatches(item, pkName, pk) {
+		if pkName != "" && !storage.ItemPKMatches(item, pkName, pkType, pk) {
 			return true
 		}
 		out = append(out, item)
@@ -682,7 +683,13 @@ func (d *DB) QueryByLSICtx(ctx context.Context, td types.TableDescriptor, idxNam
 		lower, upper = storage.RangeLSIBySK(td.Name, idxName, pkBytes, lo, hi)
 	}
 	// The LSI bucket is pk_hash8: keep only pointers to this partition.
-	match := func(ptrPK, _ []byte, _ types.Item) bool { return bytes.Equal(ptrPK, pkBytes) }
+	match := func(ptrPK, _ []byte, item types.Item) bool {
+		if !bytes.Equal(ptrPK, pkBytes) {
+			return false
+		}
+		av, ok := item[td.KeySchema.PK]
+		return !ok || av.T == primaryPKVal.T
+	}
 	return d.iterateIndexCtx(ctx, td, lower, upper, descriptor.Projection, opts.Limit, match)
 }
 
@@ -755,7 +762,7 @@ func (d *DB) iterateIndexCtx(ctx context.Context, td types.TableDescriptor, lowe
 					return fmt.Errorf("decode item: %w", err)
 				}
 				// The primary row may belong to a colliding partition key.
-				if td.KeySchema.PK != "" && !storage.ItemPKMatches(item, td.KeySchema.PK, pk) {
+				if td.KeySchema.PK != "" && !storage.ItemPKMatches(item, td.KeySchema.PK, storage.AnyPKType, pk) {
 					continue
 				}
 			}
@@ -820,17 +827,17 @@ func (d *DB) QueryByGSICtx(ctx context.Context, td types.TableDescriptor, idxNam
 	// primary row decides.
 	match := func(ptrPK, ptrSK []byte, item types.Item) bool {
 		if _, ok := item[descriptor.KeySchema.PK]; ok {
-			return storage.ItemPKMatches(item, descriptor.KeySchema.PK, gsiPK)
+			return storage.ItemPKMatches(item, descriptor.KeySchema.PK, gsiPKVal.T, gsiPK)
 		}
 		raw, err := d.getNoLane(storage.KeyPrimary(td.Name, ptrPK, ptrSK))
 		if err != nil {
 			return false
 		}
 		primary, err := storage.DecodeItem(raw)
-		if err != nil || (td.KeySchema.PK != "" && !storage.ItemPKMatches(primary, td.KeySchema.PK, ptrPK)) {
+		if err != nil || (td.KeySchema.PK != "" && !storage.ItemPKMatches(primary, td.KeySchema.PK, storage.AnyPKType, ptrPK)) {
 			return false
 		}
-		return storage.ItemPKMatches(primary, descriptor.KeySchema.PK, gsiPK)
+		return storage.ItemPKMatches(primary, descriptor.KeySchema.PK, gsiPKVal.T, gsiPK)
 	}
 	return d.iterateIndexCtx(ctx, td, lower, upper, descriptor.Projection, opts.Limit, match)
 }
@@ -1115,14 +1122,14 @@ func (d *DB) batchWriteItemImpl(td types.TableDescriptor, ops []BatchOp, checks 
 				return fmt.Errorf("op %d encode: %w", i, err)
 			}
 			primaryKey := storage.KeyPrimary(td.Name, pk, sk)
-			if err := owners.claim(primaryKey, pk); err != nil {
+			if err := owners.claim(primaryKey, op.Item[td.KeySchema.PK].T, pk); err != nil {
 				return fmt.Errorf("op %d: %w", i, err)
 			}
 			priorItem, err := readSnapshotItem(snap, primaryKey)
 			if err != nil {
 				return fmt.Errorf("op %d prior: %w", i, err)
 			}
-			if err := checkPriorOwner(priorItem, td.KeySchema.PK, pk); err != nil {
+			if err := checkPriorOwner(priorItem, td.KeySchema.PK, op.Item[td.KeySchema.PK].T, pk); err != nil {
 				return fmt.Errorf("op %d: %w", i, err)
 			}
 			if err := validatePutItemCounters(td, priorItem, op.Item, false); err != nil {
@@ -1182,14 +1189,14 @@ func (d *DB) batchWriteItemImpl(td types.TableDescriptor, ops []BatchOp, checks 
 				return fmt.Errorf("op %d: %w", i, err)
 			}
 			primaryKey := storage.KeyPrimary(td.Name, pk, sk)
-			if err := owners.claim(primaryKey, pk); err != nil {
+			if err := owners.claim(primaryKey, op.Key[td.KeySchema.PK].T, pk); err != nil {
 				return fmt.Errorf("op %d: %w", i, err)
 			}
 			priorItem, err := readSnapshotItem(snap, primaryKey)
 			if err != nil {
 				return fmt.Errorf("op %d prior: %w", i, err)
 			}
-			if err := checkPriorOwner(priorItem, td.KeySchema.PK, pk); err != nil {
+			if err := checkPriorOwner(priorItem, td.KeySchema.PK, op.Key[td.KeySchema.PK].T, pk); err != nil {
 				return fmt.Errorf("op %d: %w", i, err)
 			}
 			gsiOps, err := storage.PlanGSI(td.Name, td.KeySchema, td.GSIs, priorItem, nil)
@@ -1310,10 +1317,10 @@ func (d *DB) batchPutItemsWithoutPriorImpl(td types.TableDescriptor, ops []Batch
 			return fmt.Errorf("op %d encode: %w", i, err)
 		}
 		primaryKey := storage.KeyPrimary(td.Name, pk, sk)
-		if err := owners.claim(primaryKey, pk); err != nil {
+		if err := owners.claim(primaryKey, op.Item[td.KeySchema.PK].T, pk); err != nil {
 			return fmt.Errorf("op %d: %w", i, err)
 		}
-		if err := d.checkStoredOwner(primaryKey, td.KeySchema.PK, pk); err != nil {
+		if err := d.checkStoredOwner(primaryKey, td.KeySchema.PK, op.Item[td.KeySchema.PK].T, pk); err != nil {
 			return fmt.Errorf("op %d: %w", i, err)
 		}
 		if err := b.Set(primaryKey, enc, nil); err != nil {
@@ -1351,7 +1358,7 @@ func (d *DB) BatchGetItemCtx(ctx context.Context, table string, ks types.KeySche
 			if err != nil {
 				return fmt.Errorf("key %d: %w", i, err)
 			}
-			v, err := d.getEncodedItemVerifiedNoLane(table, ks.PK, pk, sk)
+			v, err := d.getEncodedItemVerifiedNoLane(table, ks.PK, ka[ks.PK].T, pk, sk)
 			if errors.Is(err, types.ErrItemNotFound) {
 				out[i] = nil
 				continue
@@ -1403,11 +1410,11 @@ func keyItemFromItem(item types.Item, ks types.KeySchema) types.Item {
 // verifyEncodedPK makes an item of another partition key read as absent.
 // With no known partition key attribute (synthetic tables without a
 // descriptor) there is nothing to compare and the item is returned.
-func verifyEncodedPK(v []byte, pkName string, pk []byte) error {
+func verifyEncodedPK(v []byte, pkName string, pkType types.AttrType, pk []byte) error {
 	if pkName == "" {
 		return nil
 	}
-	ok, err := storage.EncodedItemPKMatches(v, pkName, pk)
+	ok, err := storage.EncodedItemPKMatches(v, pkName, pkType, pk)
 	if err != nil {
 		return err
 	}
@@ -1419,11 +1426,11 @@ func verifyEncodedPK(v []byte, pkName string, pk []byte) error {
 
 // checkPriorOwner refuses a write whose storage key holds an item of a
 // different partition key (a pk_hash8 collision).
-func checkPriorOwner(prior types.Item, pkName string, pk []byte) error {
+func checkPriorOwner(prior types.Item, pkName string, pkType types.AttrType, pk []byte) error {
 	if prior == nil || pkName == "" {
 		return nil
 	}
-	if !storage.ItemPKMatches(prior, pkName, pk) {
+	if !storage.ItemPKMatches(prior, pkName, pkType, pk) {
 		return storage.ErrKeyCollision
 	}
 	return nil
@@ -1431,7 +1438,7 @@ func checkPriorOwner(prior types.Item, pkName string, pk []byte) error {
 
 // checkStoredOwner is checkPriorOwner for the blind-write fast path,
 // which does not otherwise read the prior row.
-func (d *DB) checkStoredOwner(primaryKey []byte, pkName string, pk []byte) error {
+func (d *DB) checkStoredOwner(primaryKey []byte, pkName string, pkType types.AttrType, pk []byte) error {
 	if pkName == "" {
 		return nil
 	}
@@ -1443,7 +1450,7 @@ func (d *DB) checkStoredOwner(primaryKey []byte, pkName string, pk []byte) error
 		return fmt.Errorf("read prior: %w", err)
 	}
 	defer closer.Close()
-	ok, err := storage.EncodedItemPKMatches(v, pkName, pk)
+	ok, err := storage.EncodedItemPKMatches(v, pkName, pkType, pk)
 	if err != nil {
 		return fmt.Errorf("decode prior: %w", err)
 	}
@@ -1457,14 +1464,15 @@ func (d *DB) checkStoredOwner(primaryKey []byte, pkName string, pk []byte) error
 // partition keys map to the same storage key.
 type batchKeyOwners map[string][]byte
 
-func (o batchKeyOwners) claim(primaryKey, pk []byte) error {
+func (o batchKeyOwners) claim(primaryKey []byte, pkType types.AttrType, pk []byte) error {
+	owner := append([]byte{byte(pkType)}, pk...)
 	if prev, ok := o[string(primaryKey)]; ok {
-		if !bytes.Equal(prev, pk) {
+		if !bytes.Equal(prev, owner) {
 			return storage.ErrKeyCollision
 		}
 		return nil
 	}
-	o[string(primaryKey)] = pk
+	o[string(primaryKey)] = owner
 	return nil
 }
 
@@ -1484,7 +1492,7 @@ func evaluateBatchChecks(snap *pebbledb.Snapshot, td types.TableDescriptor, chec
 		if err != nil {
 			return fmt.Errorf("ops[%d]: %w", c.Index, err)
 		}
-		if err := checkPriorOwner(prior, td.KeySchema.PK, pk); err != nil {
+		if err := checkPriorOwner(prior, td.KeySchema.PK, c.Key[td.KeySchema.PK].T, pk); err != nil {
 			return fmt.Errorf("ops[%d]: %w", c.Index, err)
 		}
 		if cond.IsZero() {

@@ -54,12 +54,14 @@ type Reader interface {
 }
 
 // Writer is the mutation surface the SQL executor needs. PutItemWith
-// covers INSERT; UpdateItemFunc covers UPDATE and DeleteItemFunc a
-// conditional DELETE, both as one read-modify-write under the item's
-// key lock so concurrent writers cannot lose updates; DeleteItemWith
-// covers an unconditional DELETE.
+// covers an unconditional INSERT and PutItemFunc a conditional one;
+// UpdateItemFunc covers UPDATE and DeleteItemFunc a conditional DELETE.
+// The Func forms are one read-modify-write under the item's key lock, so
+// concurrent writers cannot lose updates or both pass one condition;
+// DeleteItemWith covers an unconditional DELETE.
 type Writer interface {
 	PutItemWith(td types.TableDescriptor, item types.Item, opts pebble.PutOptions) error
+	PutItemFunc(td types.TableDescriptor, item types.Item, opts pebble.PutOptions, check func(prior types.Item) error) (prior types.Item, err error)
 	DeleteItemWith(td types.TableDescriptor, key types.Item, opts pebble.DeleteOptions) error
 	UpdateItemFunc(td types.TableDescriptor, key types.Item, fn func(prior types.Item) (types.Item, error)) (prior, next types.Item, err error)
 	DeleteItemFunc(td types.TableDescriptor, key types.Item, check func(prior types.Item) error) (prior types.Item, err error)
@@ -233,22 +235,27 @@ func (e *Executor) execDrop(p *PlanDropTable) (*Result, error) {
 func (e *Executor) execInsert(p *PlanPutItem) (*Result, error) {
 	var prior types.Item
 	if p.If != nil || e.MutationHook != nil {
+		// The condition is evaluated under the item's key lock, on the item
+		// the put replaces: a separate read let several concurrent
+		// INSERT ... IF NOT EXISTS succeed.
 		var err error
-		prior, err = e.Storage.GetItem(p.Table, p.Descriptor.KeySchema, keyOnly(p.Item, p.Descriptor.KeySchema))
-		if err != nil && !errors.Is(err, types.ErrItemNotFound) {
-			return nil, err
-		}
-		if p.If != nil {
-			ok, evalErr := EvalBool(p.If, prior, nil)
+		prior, err = e.Storage.PutItemFunc(p.Descriptor, p.Item, pebble.PutOptions{}, func(cur types.Item) error {
+			if p.If == nil {
+				return nil
+			}
+			ok, evalErr := EvalBool(p.If, cur, nil)
 			if evalErr != nil {
-				return nil, evalErr
+				return evalErr
 			}
 			if !ok {
-				return nil, storage.ErrConditionFailed
+				return storage.ErrConditionFailed
 			}
+			return nil
+		})
+		if err != nil {
+			return nil, err
 		}
-	}
-	if err := e.Storage.PutItemWith(p.Descriptor, p.Item, pebble.PutOptions{}); err != nil {
+	} else if err := e.Storage.PutItemWith(p.Descriptor, p.Item, pebble.PutOptions{}); err != nil {
 		return nil, err
 	}
 	if e.MutationHook != nil {
