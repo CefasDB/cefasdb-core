@@ -94,7 +94,7 @@ func TestPITRReplayWaitsForInFlightNativeWrite(t *testing.T) {
 	db.AttachReplicator(r)
 	var releaseOnce sync.Once
 	release := func() { releaseOnce.Do(func() { close(r.release) }) }
-	slow := textEvent("a", "slow", "slow", expiry)
+	slow := pendingRestoreEvent(td.Name, expiry)
 	slowDone := make(chan error, 1)
 	slowExited := make(chan struct{})
 	go func() {
@@ -131,7 +131,9 @@ func TestPITRReplayWaitsForInFlightNativeWrite(t *testing.T) {
 		return db.Set(storage.KeyCatalog(desc.Name), raw)
 	}
 	restoreDone := make(chan error, 1)
+	t.Cleanup(func() { release(); requireLockTestSuccess(t, <-restoreDone) })
 	go func() {
+		defer close(restoreDone)
 		_, err := db.RestoreTableFromBackupWithOptions("snap", td.Name, "logs_pitr", RestoreOptions{TargetChangeIndex: target}, register)
 		restoreDone <- err
 	}()
@@ -352,7 +354,7 @@ func TestRestoreHonoursRequestContext(t *testing.T) {
 	slowExited := make(chan struct{})
 	go func() {
 		defer close(slowExited)
-		_ = db.PutItemWith(td, textEvent("a", "slow", "slow", expiry), PutOptions{})
+		_ = db.PutItemWith(td, pendingRestoreEvent(td.Name, expiry), PutOptions{})
 	}()
 	t.Cleanup(func() { release(); <-slowExited })
 	<-r.first
@@ -361,7 +363,9 @@ func TestRestoreHonoursRequestContext(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	restoreDone := make(chan error, 1)
+	t.Cleanup(func() { release(); requireLockTestSuccess(t, <-restoreDone) })
 	go func() {
+		defer close(restoreDone)
 		_, err := db.RestoreTableFromBackupWithOptionsCtx(ctx, "snap", td.Name, "logs_pitr", RestoreOptions{TargetChangeIndex: target}, register)
 		restoreDone <- err
 	}()
@@ -392,6 +396,17 @@ func TestRestoreHonoursRequestContext(t *testing.T) {
 	if exists, err := db.Has(storage.KeyCatalog("logs_pitr")); err != nil || !exists {
 		t.Fatalf("partial target must stay registered as reported: exists=%v err=%v", exists, err)
 	}
+}
+
+// Keep the paused write off the stripe needed to copy the checkpoint
+// row. Otherwise restore cannot reach the watermark wait under test.
+func pendingRestoreEvent(table string, expiry int64) types.Item {
+	copyStripe := atomicLockIndex(storage.KeyPrimary("logs_pitr", []byte("a"), []byte("base")))
+	key := "slow"
+	for atomicLockIndex(storage.KeyPrimary(table, []byte("a"), []byte(key))) == copyStripe {
+		key += "-"
+	}
+	return textEvent("a", key, "slow", expiry)
 }
 
 // TestTTLReaperConcurrentWithCursorsNeverSkipsOrDuplicates runs the chunked
