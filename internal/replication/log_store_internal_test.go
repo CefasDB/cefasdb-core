@@ -6,6 +6,7 @@ import (
 	"strconv"
 	"testing"
 
+	pebbledb "github.com/cockroachdb/pebble"
 	codec "github.com/hashicorp/go-msgpack/v2/codec"
 	hraft "github.com/hashicorp/raft"
 )
@@ -51,7 +52,7 @@ func checkLogCompatibility(t *testing.T, size int) {
 
 func TestLogStoreMixedEntrySizes(t *testing.T) {
 	t.Parallel()
-	store := newLogStore(openMemPebble(t))
+	store := newLogStore(openMemPebble(t), pebbledb.Sync)
 	entries := []*hraft.Log{
 		{Index: 1, Data: []byte("small")},
 		{Index: 2, Data: bytes.Repeat([]byte("large"), 250000)},

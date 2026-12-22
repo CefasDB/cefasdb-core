@@ -127,6 +127,8 @@ type Config struct {
 	ChangeLogMode       string
 	AdaptiveStorageMode bool
 	StorageKeyLocks     bool
+	QuorumSync          bool
+	ApplyWindow         int
 	RaftProfile         string
 	RaftTuning          pebble.PebbleTuning
 
@@ -372,6 +374,8 @@ func (m *Manager) openShardWithPlacement(ctx context.Context, shardID uint32, me
 	// shard's placement voters so replication-factor changes the actual
 	// Raft quorum, not only the catalog metadata.
 	rcfg := craft.Config{
+		QuorumSync:                    m.cfg.QuorumSync,
+		ApplyWindow:                   m.cfg.ApplyWindow,
 		Path:                          raftDir,
 		SelfID:                        m.cfg.SelfID,
 		BindAddr:                      m.cfg.MuxAddr,

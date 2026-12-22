@@ -110,6 +110,8 @@ func main() {
 		streamRetentionCleanupBatch = flag.Int("storage-stream-retention-cleanup-batch-size", 0, "Maximum expired CDC records removed per cleanup tick. 0 inherits config/default.")
 		storageChangeLogMode        = flag.String("storage-changelog-mode", "", "Physical changelog mode: always, streams-only, or off. Empty inherits config/default.")
 		storageAdaptiveMode         = flag.Bool("storage-adaptive-mode", false, "Enable workload-mode adaptive tuner (read/write ratio observer adjusts commitLoop merge cap and retention interval). Off by default.")
+		raftQuorumSync              = flag.Bool("raft-quorum-sync", false, "Sync Raft log and vote writes on each voter")
+		raftWindow                  = flag.Int("raft-apply-window", 1, "In-flight proposals (2..4 need -raft-quorum-sync)")
 		storageKeyLocks             = flag.Bool("storage-key-locks", false, "Use experimental per-key Pebble locks")
 		ttlReaperEnabled            = flag.Bool("storage-ttl-reaper-enabled", false, "Enable leader-owned background row/index expiration cleanup.")
 		ttlReaperInterval           = flag.Duration("storage-ttl-reaper-interval", 0, "TTL sweep interval; zero inherits config/default.")
@@ -236,6 +238,11 @@ func main() {
 		os.Exit(1)
 	}
 
+	if err := validateWriteSettings(cfg, *raftWindow, *raftQuorumSync); err != nil {
+		logger.Error("write settings", "err", err)
+		os.Exit(1)
+	}
+
 	// Initialise tracing first so subsequent setup gets spans on
 	// failure. tracingShutdown is a no-op when no endpoint is set.
 	tracingShutdown, err := tracing.Init(context.Background(), tracing.Config{
@@ -324,6 +331,8 @@ func main() {
 
 	if cfg.Cluster.Shards > 0 {
 		mgr, err = cluster.Open(context.Background(), cluster.Config{
+			QuorumSync:                    *raftQuorumSync,
+			ApplyWindow:                   *raftWindow,
 			Root:                          cfg.Data,
 			Shards:                        cfg.Cluster.Shards,
 			ReplicationFactor:             cfg.Cluster.ReplicationFactor,
@@ -439,6 +448,8 @@ func main() {
 		}
 		defer raftStore.Close()
 		raftDB, err = craft.Open(context.Background(), craft.Config{
+			QuorumSync:                    *raftQuorumSync,
+			ApplyWindow:                   *raftWindow,
 			Path:                          path,
 			SelfID:                        cfg.Cluster.SelfID,
 			BindAddr:                      cfg.Raft.Bind,
@@ -675,6 +686,20 @@ func main() {
 			gsrv.Stop()
 		}
 	}
+}
+
+func validateWriteSettings(cfg config.Config, width int, syncQuorum bool) error {
+	if width < 1 || width > craft.MaxApplyWindow || (width > 1 && !syncQuorum) {
+		return fmt.Errorf("-raft-apply-window must be 1..%d and needs -raft-quorum-sync above 1", craft.MaxApplyWindow)
+	}
+	hasRaft := cfg.Raft.Bind != ""
+	if cfg.Cluster.Shards > 0 {
+		hasRaft = len(cfg.Cluster.Peers) != 0
+	}
+	if syncQuorum && !hasRaft {
+		return errors.New("-raft-quorum-sync requires Raft")
+	}
+	return nil
 }
 
 func raftIdentityLeaseRequired(cfg config.Config) bool {
