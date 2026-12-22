@@ -128,6 +128,7 @@ type DB struct {
 	repl       Replicator
 	bp         backpressureController
 	lanes      *dbLanes
+	reads      sync.RWMutex // held shared by iterate, so Close waits for its iterators
 	keyLocks   *primaryLocks
 	writeStats *writestats.Recorder
 
@@ -324,6 +325,8 @@ func (d *DB) Close() error {
 	if d.workload != nil {
 		d.workload.stop()
 	}
+	d.reads.Lock()
+	defer d.reads.Unlock()
 	if d.lanes != nil {
 		d.lanes.Close()
 	}

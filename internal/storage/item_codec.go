@@ -4,6 +4,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"math"
+	"slices"
 	"sort"
 
 	"github.com/CefasDb/cefasdb/pkg/types"
@@ -85,6 +86,66 @@ func DecodeItem(data []byte) (types.Item, error) {
 		}
 		p = rest
 		out[name] = av
+	}
+	return out, nil
+}
+
+// DecodeAttr decodes one attribute of an encoded item and skips the others.
+// ok is false when the item does not have it.
+func DecodeAttr(data []byte, name string) (av types.AttributeValue, ok bool, err error) {
+	enc, err := findAttr(data, name)
+	if enc == nil || err != nil {
+		return av, false, err
+	}
+	if av, _, err = readAttr(enc); err != nil {
+		return av, false, fmt.Errorf("decode attr %q: %w", name, err)
+	}
+	return av, true, nil
+}
+
+// findAttr returns the encoded value of one attribute, or nil when the item
+// does not have it.
+func findAttr(data []byte, name string) ([]byte, error) {
+	n, p, err := decodeItemHeader(data)
+	if err != nil {
+		return nil, err
+	}
+	for ; n > 0; n-- {
+		got, value, err := readLenBytes(p)
+		if err != nil {
+			return nil, fmt.Errorf("decode attr name: %w", err)
+		}
+		if p, err = skipAttr(value); err != nil {
+			return nil, fmt.Errorf("decode attr %q: %w", got, err)
+		}
+		if string(got) == name {
+			return value[:len(value)-len(p)], nil
+		}
+	}
+	return nil, nil
+}
+
+// DecodeItemAttrs decodes only the named attributes and skips the others.
+// Names the item does not have are left out.
+func DecodeItemAttrs(data []byte, names []string) (types.Item, error) {
+	n, p, err := decodeItemHeader(data)
+	if err != nil {
+		return nil, err
+	}
+	out := make(types.Item, len(names))
+	for ; n > 0 && len(out) < len(names); n-- {
+		name, rest, err := readLenBytes(p)
+		if err != nil {
+			return nil, fmt.Errorf("decode attr name: %w", err)
+		}
+		if i := slices.IndexFunc(names, func(want string) bool { return want == string(name) }); i >= 0 {
+			out[names[i]], p, err = readAttr(rest)
+		} else {
+			p, err = skipAttr(rest)
+		}
+		if err != nil {
+			return nil, fmt.Errorf("decode attr %q: %w", name, err)
+		}
 	}
 	return out, nil
 }
@@ -361,6 +422,53 @@ func readAttr(p []byte) (types.AttributeValue, []byte, error) {
 		return av, p, nil
 	}
 	return av, nil, fmt.Errorf("unknown attr type %d", t)
+}
+
+// skipAttr returns what follows one encoded attribute value.
+func skipAttr(p []byte) ([]byte, error) {
+	if len(p) == 0 {
+		return nil, fmt.Errorf("attr: empty")
+	}
+	t := types.AttrType(p[0])
+	p = p[1:]
+	switch t {
+	case types.AttrNull:
+		return p, nil
+	case types.AttrBOOL:
+		if len(p) < 1 {
+			return nil, fmt.Errorf("attr BOOL: short")
+		}
+		return p[1:], nil
+	case types.AttrS, types.AttrN, types.AttrB:
+		_, rest, err := readLenBytes(p)
+		return rest, err
+	case types.AttrSS, types.AttrNS, types.AttrBS, types.AttrL, types.AttrM, types.AttrVec:
+	default:
+		return nil, fmt.Errorf("unknown attr type %d", t)
+	}
+	n, p, err := readUvarint(p)
+	if err != nil {
+		return nil, err
+	}
+	if t == types.AttrVec {
+		if uint64(len(p))/8 < n {
+			return nil, fmt.Errorf("attr V: short")
+		}
+		return p[n*8:], nil
+	}
+	for ; n > 0; n-- {
+		if t != types.AttrL { // a set member, or the name of a map entry
+			if _, p, err = readLenBytes(p); err != nil {
+				return nil, err
+			}
+		}
+		if t == types.AttrL || t == types.AttrM {
+			if p, err = skipAttr(p); err != nil {
+				return nil, err
+			}
+		}
+	}
+	return p, nil
 }
 
 // AttrCanonicalBytes returns the deterministic byte form of an attribute

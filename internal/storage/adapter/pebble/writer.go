@@ -577,12 +577,9 @@ func (d *DB) QueryByPK(table string, ks types.KeySchema, pkAttr types.AttributeV
 // QueryByPKCtx returns every item under a single PK through the
 // request's service level read lane.
 func (d *DB) QueryByPKCtx(ctx context.Context, table string, ks types.KeySchema, pkAttr types.AttributeValue, limit int) ([]types.Item, error) {
-	pk, err := storage.AttrCanonicalBytes(pkAttr)
-	if err != nil {
-		return nil, fmt.Errorf("PK %q: %w", ks.PK, err)
-	}
-	lower, upper := storage.PrefixPrimaryByPK(table, pk)
-	return d.queryPartitionCtx(ctx, table, ks.PK, pkAttr.T, pk, lower, upper, limit)
+	return collectRows(limit, func(visit RowVisitor) error {
+		return d.visitPartitionCtx(ctx, table, ks, pkAttr, KeyRange{}, visit)
+	})
 }
 
 // QueryByPKRange constrains SK to [skLow, skHigh).
@@ -596,51 +593,9 @@ func (d *DB) QueryByPKRangeCtx(ctx context.Context, table string, ks types.KeySc
 	if ks.SK == "" {
 		return nil, fmt.Errorf("table %q has no sort key", table)
 	}
-	pk, err := storage.AttrCanonicalBytes(pkAttr)
-	if err != nil {
-		return nil, fmt.Errorf("PK %q: %w", ks.PK, err)
-	}
-	var lowBytes, highBytes []byte
-	if skLow.T != types.AttrNull {
-		lowBytes, err = storage.AttrCanonicalBytes(skLow)
-		if err != nil {
-			return nil, fmt.Errorf("SK low: %w", err)
-		}
-	}
-	if skHigh.T != types.AttrNull {
-		highBytes, err = storage.AttrCanonicalBytes(skHigh)
-		if err != nil {
-			return nil, fmt.Errorf("SK high: %w", err)
-		}
-	}
-	lower, upper := storage.RangePrimaryBySK(table, pk, lowBytes, highBytes)
-	return d.queryPartitionCtx(ctx, table, ks.PK, pkAttr.T, pk, lower, upper, limit)
-}
-
-// queryPartitionCtx scans [lower, upper) under one pk_hash8 bucket and
-// keeps only items of partition key pk: a colliding partition key shares
-// the bucket. The limit counts kept items.
-func (d *DB) queryPartitionCtx(ctx context.Context, table, pkName string, pkType types.AttrType, pk, lower, upper []byte, limit int) ([]types.Item, error) {
-	var out []types.Item
-	visit := func(item types.Item) bool {
-		if pkName != "" && !storage.ItemPKMatches(item, pkName, pkType, pk) {
-			return true
-		}
-		out = append(out, item)
-		return limit <= 0 || len(out) < limit
-	}
-	var err error
-	if d.memoryHasTable(table) {
-		err = d.runReadCtx(ctx, func() error {
-			return d.memoryScanWith(table, lower, upper, visit)
-		})
-	} else {
-		err = d.scanItemsWithCtx(ctx, lower, upper, visit)
-	}
-	if err != nil {
-		return nil, err
-	}
-	return out, nil
+	return collectRows(limit, func(visit RowVisitor) error {
+		return d.visitPartitionCtx(ctx, table, ks, pkAttr, KeyRange{Low: skLow, High: skHigh}, visit)
+	})
 }
 
 // QueryByLSI iterates a local-secondary-index partition, resolves
@@ -653,11 +608,9 @@ func (d *DB) QueryByLSI(td types.TableDescriptor, idxName string, primaryPKVal t
 // QueryByLSICtx iterates a local-secondary-index partition through
 // the request's service level read lane.
 func (d *DB) QueryByLSICtx(ctx context.Context, td types.TableDescriptor, idxName string, primaryPKVal types.AttributeValue, opts QueryOptions) ([]types.Item, error) {
-	var descriptor types.LSIDescriptor
 	found := false
 	for _, l := range td.LSIs {
 		if l.Name == idxName {
-			descriptor = l
 			found = true
 			break
 		}
@@ -689,104 +642,16 @@ func (d *DB) QueryByLSICtx(ctx context.Context, td types.TableDescriptor, idxNam
 		lower, upper = storage.RangeLSIBySK(td.Name, idxName, pkBytes, lo, hi)
 	}
 	// The LSI bucket is pk_hash8: keep only pointers to this partition.
-	match := func(ptrPK, _ []byte, item types.Item) bool {
+	match := func(ptrPK, _, row []byte) (bool, error) {
 		if !bytes.Equal(ptrPK, pkBytes) {
-			return false
+			return false, nil
 		}
-		av, ok := item[td.KeySchema.PK]
-		return !ok || av.T == primaryPKVal.T
+		t, _, ok, err := storage.EncodedKeyAttr(row, td.KeySchema.PK)
+		return !ok || t == primaryPKVal.T, err
 	}
-	return d.iterateIndexCtx(ctx, td, lower, upper, descriptor.Projection, opts.Limit, match)
-}
-
-// iterateIndex walks an index keyspace and resolves each pointer
-// according to the supplied projection mode. INCLUDE / ALL pointers
-// avoid the dereference Get by carrying the projected payload in the
-// value blob.
-func (d *DB) iterateIndex(td types.TableDescriptor, lower, upper []byte, projection types.IndexProjection, limit int) ([]types.Item, error) {
-	return d.iterateIndexCtx(context.Background(), td, lower, upper, projection, limit, nil)
-}
-
-// iterateIndexCtx resolves index pointers. match, when set, drops
-// entries that a hashed index bucket shares with another partition; it
-// gets the pointer's primary PK/SK bytes and the resolved item.
-func (d *DB) iterateIndexCtx(ctx context.Context, td types.TableDescriptor, lower, upper []byte, projection types.IndexProjection, limit int, match func(ptrPK, ptrSK []byte, item types.Item) bool) ([]types.Item, error) {
-	var out []types.Item
-	err := d.runReadCtx(ctx, func() error {
-		it, err := d.iterNoLane(lower, upper)
-		if err != nil {
-			return err
-		}
-		defer it.Close()
-
-		for valid := it.First(); valid; valid = it.Next() {
-			v := it.Value()
-			ptrCopy := make([]byte, len(v))
-			copy(ptrCopy, v)
-			pk, sk, projectedBytes, mode, err := storage.DecodeProjectedPointer(ptrCopy)
-			if err != nil {
-				return fmt.Errorf("decode pointer: %w", err)
-			}
-			if len(td.TextIndexes) > 0 && td.TTLAttribute != "" {
-				raw, err := d.getNoLane(storage.KeyPrimary(td.Name, pk, sk))
-				if errors.Is(err, ErrNotFound) {
-					continue
-				}
-				if err != nil {
-					return err
-				}
-				primary, err := storage.DecodeItem(raw)
-				if err != nil {
-					return err
-				}
-				if itemExpired(td, primary, time.Now()) {
-					continue
-				}
-			}
-			var item types.Item
-			switch mode {
-			case "ALL":
-				item, err = storage.DecodeItem(projectedBytes)
-				if err != nil {
-					return fmt.Errorf("decode ALL item: %w", err)
-				}
-			case "INCLUDE":
-				item, err = storage.DecodeItem(projectedBytes)
-				if err != nil {
-					return fmt.Errorf("decode INCLUDE item: %w", err)
-				}
-			default:
-				raw, err := d.Get(storage.KeyPrimary(td.Name, pk, sk))
-				if errors.Is(err, ErrNotFound) {
-					continue
-				}
-				if err != nil {
-					return err
-				}
-				item, err = storage.DecodeItem(raw)
-				if err != nil {
-					return fmt.Errorf("decode item: %w", err)
-				}
-				// The primary row may belong to a colliding partition key.
-				if td.KeySchema.PK != "" && !storage.ItemPKMatches(item, td.KeySchema.PK, storage.AnyPKType, pk) {
-					continue
-				}
-			}
-			if match != nil && !match(pk, sk, item) {
-				continue
-			}
-			out = append(out, item)
-			_ = projection
-			if limit > 0 && len(out) >= limit {
-				break
-			}
-		}
-		return it.Error()
+	return collectRows(opts.Limit, func(visit RowVisitor) error {
+		return d.visitIndexCtx(ctx, td, lower, upper, false, nil, match, visit)
 	})
-	if err != nil {
-		return nil, err
-	}
-	return out, nil
 }
 
 // QueryByGSI iterates a GSI partition, resolves pointers, and returns
@@ -798,54 +663,9 @@ func (d *DB) QueryByGSI(td types.TableDescriptor, idxName string, gsiPKVal types
 // QueryByGSICtx iterates a GSI partition through the request's service
 // level read lane.
 func (d *DB) QueryByGSICtx(ctx context.Context, td types.TableDescriptor, idxName string, gsiPKVal types.AttributeValue, opts QueryOptions) ([]types.Item, error) {
-	descriptor, ok := findGSI(td, idxName)
-	if !ok {
-		return nil, fmt.Errorf("table %q has no GSI named %q", td.Name, idxName)
-	}
-	gsiPK, err := storage.AttrCanonicalBytes(gsiPKVal)
-	if err != nil {
-		return nil, fmt.Errorf("gsi PK: %w", err)
-	}
-	var lower, upper []byte
-	if opts.SKLow.T == types.AttrNull && opts.SKHigh.T == types.AttrNull {
-		lower, upper = storage.PrefixGSIByPK(td.Name, idxName, gsiPK)
-	} else {
-		if descriptor.KeySchema.SK == "" {
-			return nil, fmt.Errorf("gsi %q has no sort key", idxName)
-		}
-		var lo, hi []byte
-		if opts.SKLow.T != types.AttrNull {
-			lo, err = storage.AttrCanonicalBytes(opts.SKLow)
-			if err != nil {
-				return nil, fmt.Errorf("gsi SK low: %w", err)
-			}
-		}
-		if opts.SKHigh.T != types.AttrNull {
-			hi, err = storage.AttrCanonicalBytes(opts.SKHigh)
-			if err != nil {
-				return nil, fmt.Errorf("gsi SK high: %w", err)
-			}
-		}
-		lower, upper = storage.RangeGSIBySK(td.Name, idxName, gsiPK, lo, hi)
-	}
-	// The GSI bucket is hash8(gsi_pk): keep only items of this gsi_pk.
-	// An INCLUDE projection may omit the gsi_pk attribute; then the
-	// primary row decides.
-	match := func(ptrPK, ptrSK []byte, item types.Item) bool {
-		if _, ok := item[descriptor.KeySchema.PK]; ok {
-			return storage.ItemPKMatches(item, descriptor.KeySchema.PK, gsiPKVal.T, gsiPK)
-		}
-		raw, err := d.getNoLane(storage.KeyPrimary(td.Name, ptrPK, ptrSK))
-		if err != nil {
-			return false
-		}
-		primary, err := storage.DecodeItem(raw)
-		if err != nil || (td.KeySchema.PK != "" && !storage.ItemPKMatches(primary, td.KeySchema.PK, storage.AnyPKType, ptrPK)) {
-			return false
-		}
-		return storage.ItemPKMatches(primary, descriptor.KeySchema.PK, gsiPKVal.T, gsiPK)
-	}
-	return d.iterateIndexCtx(ctx, td, lower, upper, descriptor.Projection, opts.Limit, match)
+	return collectRows(opts.Limit, func(visit RowVisitor) error {
+		return d.visitGSICtx(ctx, td, idxName, gsiPKVal, KeyRange{Low: opts.SKLow, High: opts.SKHigh}, visit)
+	})
 }
 
 func findGSI(td types.TableDescriptor, name string) (types.GSIDescriptor, bool) {
@@ -874,16 +694,9 @@ func (d *DB) ScanTable(table string, limit int) ([]types.Item, error) {
 // service level read lane.
 func (d *DB) ScanTableCtx(ctx context.Context, table string, limit int) ([]types.Item, error) {
 	lower, upper := storage.PrefixPrimaryAll(table)
-	if d.memoryHasTable(table) {
-		var out []types.Item
-		err := d.runReadCtx(ctx, func() error {
-			var err error
-			out, err = d.memoryScan(table, lower, upper, limit)
-			return err
-		})
-		return out, err
-	}
-	return d.scanItemsCtx(ctx, lower, upper, limit)
+	return collectRows(limit, func(visit RowVisitor) error {
+		return d.visitRowsCtx(ctx, table, lower, upper, false, visit)
+	})
 }
 
 // ScanTableWith iterates every primary item in `table` in
@@ -903,99 +716,7 @@ func (d *DB) ScanTableWith(table string, visit func(types.Item) bool) error {
 // service level read lane.
 func (d *DB) ScanTableWithCtx(ctx context.Context, table string, visit func(types.Item) bool) error {
 	lower, upper := storage.PrefixPrimaryAll(table)
-	if d.memoryHasTable(table) {
-		return d.runReadCtx(ctx, func() error {
-			return d.memoryScanWith(table, lower, upper, visit)
-		})
-	}
-	return d.scanItemsWithCtx(ctx, lower, upper, visit)
-}
-
-func (d *DB) scanItems(lower, upper []byte, limit int) ([]types.Item, error) {
-	return d.scanItemsCtx(context.Background(), lower, upper, limit)
-}
-
-func (d *DB) scanItemsCtx(ctx context.Context, lower, upper []byte, limit int) ([]types.Item, error) {
-	var out []types.Item
-	err := d.runReadCtx(ctx, func() error {
-		var err error
-		out, err = d.scanItemsNoLane(lower, upper, limit)
-		return err
-	})
-	if err != nil {
-		return nil, err
-	}
-	return out, nil
-}
-
-func (d *DB) scanItemsNoLane(lower, upper []byte, limit int) ([]types.Item, error) {
-	td, err := d.visibilityDescriptor(tableFromPrimaryPrefix(lower))
-	if err != nil {
-		return nil, err
-	}
-	it, err := d.iterNoLane(lower, upper)
-	if err != nil {
-		return nil, err
-	}
-	defer it.Close()
-
-	var out []types.Item
-	for valid := it.First(); valid; valid = it.Next() {
-		v := it.Value()
-		cp := make([]byte, len(v))
-		copy(cp, v)
-		item, err := storage.DecodeItem(cp)
-		if err != nil {
-			return nil, fmt.Errorf("decode at key %q: %w", it.Key(), err)
-		}
-		if itemExpired(td, item, time.Now()) {
-			continue
-		}
-		out = append(out, item)
-		if limit > 0 && len(out) >= limit {
-			break
-		}
-	}
-	return out, it.Error()
-}
-
-func (d *DB) scanItemsWith(lower, upper []byte, visit func(types.Item) bool) error {
-	return d.scanItemsWithCtx(context.Background(), lower, upper, visit)
-}
-
-func (d *DB) scanItemsWithCtx(ctx context.Context, lower, upper []byte, visit func(types.Item) bool) error {
-	return d.runReadCtx(ctx, func() error {
-		return d.scanItemsWithNoLane(lower, upper, visit)
-	})
-}
-
-func (d *DB) scanItemsWithNoLane(lower, upper []byte, visit func(types.Item) bool) error {
-	td, err := d.visibilityDescriptor(tableFromPrimaryPrefix(lower))
-	if err != nil {
-		return err
-	}
-	it, err := d.iterNoLane(lower, upper)
-	if err != nil {
-		return err
-	}
-	defer it.Close()
-
-	for valid := it.First(); valid; valid = it.Next() {
-		v := it.Value()
-		cp := make([]byte, len(v))
-		copy(cp, v)
-		item, err := storage.DecodeItem(cp)
-		if err != nil {
-			return fmt.Errorf("decode at key %q: %w", it.Key(), err)
-		}
-		if itemExpired(td, item, time.Now()) {
-			continue
-		}
-		if !visit(item) {
-			return nil
-		}
-	}
-	return it.Error()
+	return d.visitRowsCtx(ctx, table, lower, upper, false, decodeRows(visit))
 }
 
 // BatchWriteItem applies N Put / Delete operations atomically: every op
