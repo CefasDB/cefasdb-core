@@ -7,6 +7,8 @@ import (
 	"strconv"
 	"strings"
 
+	"golang.org/x/sync/errgroup"
+
 	cquery "github.com/CefasDb/cefasdb/internal/core/query"
 	"github.com/CefasDb/cefasdb/internal/core/query/mmr"
 	"github.com/CefasDb/cefasdb/internal/storage"
@@ -51,7 +53,9 @@ type MutationHook func(ItemMutation) error
 type Reader interface {
 	GetItem(table string, ks types.KeySchema, key types.Item) (types.Item, error)
 	VisitPartition(table string, ks types.KeySchema, pkVal types.AttributeValue, r pebble.KeyRange, visit pebble.RowVisitor) error
-	VisitGSI(td types.TableDescriptor, idxName string, gsiPKVal types.AttributeValue, r pebble.KeyRange, visit pebble.RowVisitor) error
+	// GSIShards returns a reader for each shard that has GSI entries. An index
+	// query reads them all at the same time and merges their rows.
+	GSIShards() ([]pebble.GSIReader, error)
 	VisitTable(table string, visit pebble.RowVisitor) error
 	SpatialQueryItems(td types.TableDescriptor, idxName string, q pebble.SpatialQuery) ([]types.Item, error)
 	ScanTable(table string, limit int) ([]types.Item, error)
@@ -99,6 +103,7 @@ type CatalogMutator interface {
 type Executor struct {
 	Storage              Storage
 	Catalog              CatalogMutator
+	TableCreateHook      func(table string) error
 	TableDropHook        func(table string) error
 	DistanceResolver     func(table, field string, target types.AttributeValue) (cquery.DistanceOp, error)
 	ANNCandidateResolver func(table, field string, target types.AttributeValue, limit int) ([]cquery.TopKResult, bool, error)
@@ -226,6 +231,11 @@ func (e *Executor) execDropMaterializedView(p *PlanDropMaterializedView) (*Resul
 func (e *Executor) execCreate(p *PlanCreateTable) (*Result, error) {
 	if err := e.Catalog.Create(p.Descriptor); err != nil {
 		return nil, err
+	}
+	if e.TableCreateHook != nil {
+		if err := e.TableCreateHook(p.Descriptor.Name); err != nil {
+			return nil, err
+		}
 	}
 	return &Result{AffectedRows: 1}, nil
 }
@@ -595,12 +605,33 @@ func (e *Executor) execGet(ctx context.Context, p *PlanGetItem) (*Result, error)
 }
 
 func (e *Executor) execQuery(ctx context.Context, p *PlanQuery) (*Result, error) {
-	sink := &rowSink{ctx: ctx, where: p.PostFilter, count: p.Count, project: p.Project, limit: p.Limit}
 	r := pebble.KeyRange{Low: p.SKLow, High: p.SKHigh, Desc: p.OrderDesc}
-	if p.IndexName != "" {
-		return sink.result(e.Storage.VisitGSI(p.Descriptor, p.IndexName, p.PKValue, r, sink.visit))
+	sink := rowSink{ctx: ctx, where: p.PostFilter, count: p.Count, project: p.Project, limit: p.Limit}
+	if p.IndexName == "" {
+		return sink.result(e.Storage.VisitPartition(p.Table, p.Descriptor.KeySchema, p.PKValue, r, sink.visit))
 	}
-	return sink.result(e.Storage.VisitPartition(p.Table, p.Descriptor.KeySchema, p.PKValue, r, sink.visit))
+	shards, err := e.Storage.GSIShards()
+	if err != nil {
+		return nil, err
+	}
+	if len(shards) == 1 {
+		return sink.result(shards[0].VisitGSI(p.Descriptor, p.IndexName, p.PKValue, r, sink.visit))
+	}
+	// Any shard can have the first rows, so each one reads up to LIMIT.
+	g, ctx := errgroup.WithContext(ctx)
+	sink.ctx, sink.keepKeys = ctx, true
+	sinks := make([]*rowSink, len(shards))
+	for i, shard := range shards {
+		s := sink
+		sinks[i] = &s
+		g.Go(func() error {
+			return shard.VisitGSI(p.Descriptor, p.IndexName, p.PKValue, r, s.visit)
+		})
+	}
+	if err := g.Wait(); err != nil {
+		return nil, err
+	}
+	return mergeSinks(sinks, p.OrderDesc).result(nil)
 }
 
 func (e *Executor) execScan(ctx context.Context, p *PlanScan) (*Result, error) {

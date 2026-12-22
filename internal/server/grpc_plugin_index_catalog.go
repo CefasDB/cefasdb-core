@@ -131,11 +131,3 @@ func (s *GRPCServer) hydratePluginIndexCatalog() error {
 	s.rehydratePluginIndexLocalStates()
 	return nil
 }
-
-func (s *GRPCServer) deletePluginIndexDescriptorsForTable(table string) error {
-	if err := s.db.DeletePluginIndexDescriptorsForTable(table); err != nil {
-		return err
-	}
-	removeCachedPluginIndexDescriptorsForTable(table)
-	return nil
-}

@@ -664,7 +664,7 @@ func (d *DB) QueryByGSI(td types.TableDescriptor, idxName string, gsiPKVal types
 // level read lane.
 func (d *DB) QueryByGSICtx(ctx context.Context, td types.TableDescriptor, idxName string, gsiPKVal types.AttributeValue, opts QueryOptions) ([]types.Item, error) {
 	return collectRows(opts.Limit, func(visit RowVisitor) error {
-		return d.visitGSICtx(ctx, td, idxName, gsiPKVal, KeyRange{Low: opts.SKLow, High: opts.SKHigh}, visit)
+		return d.visitGSICtx(ctx, td, idxName, gsiPKVal, KeyRange{Low: opts.SKLow, High: opts.SKHigh}, nil, visit)
 	})
 }
 

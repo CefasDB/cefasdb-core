@@ -8,6 +8,8 @@ import (
 	"testing"
 	"time"
 
+	"google.golang.org/grpc"
+
 	"github.com/CefasDb/cefasdb/internal/catalog"
 	"github.com/CefasDb/cefasdb/internal/cluster"
 	"github.com/CefasDb/cefasdb/internal/server"
@@ -16,9 +18,24 @@ import (
 )
 
 type multiRaftServerNode struct {
-	id      string
-	manager *cluster.Manager
-	server  *server.GRPCServer
+	id       string
+	grpcAddr string
+	manager  *cluster.Manager
+	server   *server.GRPCServer
+}
+
+// serveGRPC lets the other nodes call this one, until the returned func runs.
+func (n *multiRaftServerNode) serveGRPC(t *testing.T) (stop func()) {
+	t.Helper()
+	ln, err := net.Listen("tcp", n.grpcAddr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := grpc.NewServer()
+	cefaspb.RegisterCefasServer(srv, n.server)
+	cefaspb.RegisterReplicaServer(srv, n.server)
+	go func() { _ = srv.Serve(ln) }()
+	return srv.Stop
 }
 
 func TestMultiRaftCreateTableReplicatesMetadataShard(t *testing.T) {
@@ -131,7 +148,7 @@ func startMultiRaftServerNodes(t *testing.T, nodeCount, shards, replicationFacto
 		}
 		srv := server.NewGRPCServer(shard0.Storage, cat, shard0.Raft)
 		srv.AttachManager(mgr)
-		nodes = append(nodes, &multiRaftServerNode{id: id, manager: mgr, server: srv})
+		nodes = append(nodes, &multiRaftServerNode{id: id, grpcAddr: grpcAddrs[id], manager: mgr, server: srv})
 	}
 	return nodes
 }

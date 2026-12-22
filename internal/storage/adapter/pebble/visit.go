@@ -46,8 +46,13 @@ func (r KeyRange) bytes() (low, high []byte, err error) {
 
 // VisitTable streams every row of a table in key order.
 func (d *DB) VisitTable(table string, visit RowVisitor) error {
+	return d.VisitTableCtx(context.Background(), table, visit)
+}
+
+// VisitTableCtx is VisitTable through the request's service level read lane.
+func (d *DB) VisitTableCtx(ctx context.Context, table string, visit RowVisitor) error {
 	lower, upper := storage.PrefixPrimaryAll(table)
-	return d.visitRowsCtx(context.Background(), table, lower, upper, false, visit)
+	return d.visitRowsCtx(ctx, table, lower, upper, false, visit)
 }
 
 // VisitPartition streams the rows of one partition in sort key order.
@@ -109,14 +114,38 @@ func (d *DB) visitRowsCtx(ctx context.Context, table string, lower, upper []byte
 	})
 }
 
+// GSIReader reads the GSI entries that one shard has.
+type GSIReader interface {
+	VisitGSI(td types.TableDescriptor, idxName string, gsiPKVal types.AttributeValue, r KeyRange, visit RowVisitor) error
+}
+
+// GSIShards returns the readers that together have every GSI entry: here, the
+// DB itself.
+func (d *DB) GSIShards() ([]GSIReader, error) { return []GSIReader{d}, nil }
+
+// OwnedGSI returns a reader that skips the rows whose partition key owns
+// rejects.
+func (d *DB) OwnedGSI(owns func(pk []byte) bool) GSIReader { return ownedGSI{d, owns} }
+
+type ownedGSI struct {
+	db   *DB
+	owns func(pk []byte) bool
+}
+
+func (o ownedGSI) VisitGSI(td types.TableDescriptor, idxName string, gsiPKVal types.AttributeValue, r KeyRange, visit RowVisitor) error {
+	return o.db.visitGSICtx(context.Background(), td, idxName, gsiPKVal, r, o.owns, visit)
+}
+
 // VisitGSI streams the rows of one GSI partition in index sort key order.
 // INCLUDE / ALL projections give the projected row; KEYS_ONLY costs one Get
 // of the primary row per entry.
 func (d *DB) VisitGSI(td types.TableDescriptor, idxName string, gsiPKVal types.AttributeValue, r KeyRange, visit RowVisitor) error {
-	return d.visitGSICtx(context.Background(), td, idxName, gsiPKVal, r, visit)
+	return d.visitGSICtx(context.Background(), td, idxName, gsiPKVal, r, nil, visit)
 }
 
-func (d *DB) visitGSICtx(ctx context.Context, td types.TableDescriptor, idxName string, gsiPKVal types.AttributeValue, r KeyRange, visit RowVisitor) error {
+// visitGSICtx reads only the rows whose partition key owns accepts; nil
+// accepts all.
+func (d *DB) visitGSICtx(ctx context.Context, td types.TableDescriptor, idxName string, gsiPKVal types.AttributeValue, r KeyRange, owns func(pk []byte) bool, visit RowVisitor) error {
 	descriptor, ok := findGSI(td, idxName)
 	if !ok {
 		return fmt.Errorf("table %q has no GSI named %q", td.Name, idxName)
@@ -140,6 +169,9 @@ func (d *DB) visitGSICtx(ctx context.Context, td types.TableDescriptor, idxName 
 	// An INCLUDE projection may omit the gsi_pk attribute; then the
 	// primary row decides.
 	match := func(ptrPK, ptrSK, row []byte) (bool, error) {
+		if owns != nil && !owns(ptrPK) {
+			return false, nil
+		}
 		t, pk, ok, err := storage.EncodedKeyAttr(row, descriptor.KeySchema.PK)
 		if err != nil {
 			return false, err

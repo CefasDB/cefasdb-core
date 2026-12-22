@@ -1,6 +1,7 @@
 package query
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -61,12 +62,21 @@ type Handlers struct {
 	ensureStrongRead EnsureStrongReadFunc
 	observeRange     ObserveRangeMetricFunc
 	textStrongRead   func(http.ResponseWriter, *http.Request, *pebble.DB) bool
+	runSQL           func(context.Context, cefassql.Plan) (*cefassql.Result, error)
+	writeNotLeader   func(http.ResponseWriter, *http.Request, error)
 }
 
 // AttachTextStrongRead binds native partition reads to the composition root's
 // cluster authority. A handler without this hook uses the store's replicator.
 func (h *Handlers) AttachTextStrongRead(fn func(http.ResponseWriter, *http.Request, *pebble.DB) bool) {
 	h.textStrongRead = fn
+}
+
+// AttachSQL sets how SQL statements run, for a server with several shards, and
+// how to answer when another node must take a write. A handler without it runs
+// them on its own store.
+func (h *Handlers) AttachSQL(run func(context.Context, cefassql.Plan) (*cefassql.Result, error), notLeader func(http.ResponseWriter, *http.Request, error)) {
+	h.runSQL, h.writeNotLeader = run, notLeader
 }
 
 // New constructs the handler set. observeRange may be nil — in that
@@ -369,10 +379,17 @@ func (h *Handlers) executeSQL(w http.ResponseWriter, r *http.Request, stmt cefas
 		httpx.WriteErr(w, http.StatusBadRequest, err)
 		return
 	}
-	ex := &cefassql.Executor{Storage: h.db, Catalog: h.cat}
-	res, err := ex.ExecuteContext(r.Context(), plan)
+	run := h.runSQL
+	if run == nil {
+		run = (&cefassql.Executor{Storage: h.db, Catalog: h.cat}).ExecuteContext
+	}
+	res, err := run(r.Context(), plan)
+	if errors.Is(err, pebble.ErrNotLeader) && h.writeNotLeader != nil {
+		h.writeNotLeader(w, r, err)
+		return
+	}
 	if err != nil {
-		httpx.WriteErr(w, http.StatusInternalServerError, err)
+		httpx.WriteErr(w, mapReadErr(err), err)
 		return
 	}
 	out := struct {

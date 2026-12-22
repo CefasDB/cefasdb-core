@@ -1,12 +1,21 @@
 package sql
 
 import (
+	"bytes"
 	"context"
+	"errors"
 	"fmt"
 
 	"github.com/CefasDb/cefasdb/internal/storage"
 	"github.com/CefasDb/cefasdb/pkg/types"
 )
+
+// ErrPredicate marks a WHERE that cannot be evaluated, because it calls an
+// unknown function or compares values of different types: the statement is wrong,
+// not the row.
+var ErrPredicate = errors.New("evaluate predicate")
+
+var errDecode = errors.New("decode")
 
 // rowSink runs the last steps of a SELECT, one row at a time: WHERE, then
 // COUNT or projection, then LIMIT. LIMIT therefore counts the rows returned,
@@ -21,15 +30,19 @@ type rowSink struct {
 	read int
 	kept int
 	rows []types.Item
+
+	// keepKeys keeps the index key of each row in keys, for merge.
+	keepKeys bool
+	keys     [][]byte
 }
 
 // visit takes a row as storage holds it, and decodes only the columns the
 // query uses. It is a pebble.RowVisitor.
 func (s *rowSink) visit(key, row []byte) (more bool, err error) {
-	return s.take(func(name string) (types.AttributeValue, bool, error) {
+	more, err = s.take(func(name string) (types.AttributeValue, bool, error) {
 		av, ok, err := storage.DecodeAttr(row, name)
 		if err != nil {
-			err = fmt.Errorf("decode at key %q: %w", key, err)
+			err = fmt.Errorf("%w at key %q: %w", errDecode, key, err)
 		}
 		return av, ok, err
 	}, func() (item types.Item, err error) {
@@ -39,10 +52,14 @@ func (s *rowSink) visit(key, row []byte) (more bool, err error) {
 			item, err = storage.DecodeItemAttrs(row, s.project)
 		}
 		if err != nil {
-			err = fmt.Errorf("decode at key %q: %w", key, err)
+			err = fmt.Errorf("%w at key %q: %w", errDecode, key, err)
 		}
 		return item, err
 	})
+	if s.keepKeys && len(s.rows) > len(s.keys) {
+		s.keys = append(s.keys, bytes.Clone(key))
+	}
+	return more, err
 }
 
 // add takes a decoded row.
@@ -62,7 +79,11 @@ func (s *rowSink) take(col columnFunc, output func() (types.Item, error)) (more 
 			return false, err
 		}
 	}
-	if keep, err := evalBool(s.where, col, nil); err != nil || !keep {
+	keep, err := evalBool(s.where, col, nil)
+	if err != nil && !errors.Is(err, errDecode) {
+		err = fmt.Errorf("%w: %w", ErrPredicate, err)
+	}
+	if err != nil || !keep {
 		return true, err
 	}
 	s.kept++
@@ -74,6 +95,39 @@ func (s *rowSink) take(col columnFunc, output func() (types.Item, error)) (more 
 		s.rows = append(s.rows, item)
 	}
 	return s.limit <= 0 || s.kept < s.limit, nil
+}
+
+// mergeSinks combines what the same SELECT kept on each shard. Every shard
+// gives its rows in index order, and so does the result, up to LIMIT.
+func mergeSinks(sinks []*rowSink, desc bool) *rowSink {
+	for len(sinks) > 1 {
+		half := (len(sinks) + 1) / 2
+		for i, other := range sinks[half:] {
+			sinks[i].merge(other, desc)
+		}
+		sinks = sinks[:half]
+	}
+	return sinks[0]
+}
+
+func (s *rowSink) merge(o *rowSink, desc bool) {
+	s.kept += o.kept
+	if s.limit > 0 {
+		s.kept = min(s.kept, s.limit)
+	}
+	if s.count {
+		return
+	}
+	a, b := *s, *o
+	s.rows, s.keys = make([]types.Item, 0, s.kept), make([][]byte, 0, s.kept)
+	for len(s.rows) < s.kept {
+		from := &a
+		if len(a.rows) == 0 || len(b.rows) > 0 && (bytes.Compare(b.keys[0], a.keys[0]) < 0) != desc {
+			from = &b
+		}
+		s.rows, from.rows = append(s.rows, from.rows[0]), from.rows[1:]
+		s.keys, from.keys = append(s.keys, from.keys[0]), from.keys[1:]
+	}
 }
 
 // result ends the SELECT; err is the read's.

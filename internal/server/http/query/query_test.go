@@ -2,14 +2,18 @@ package query_test
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"testing"
 
 	"github.com/CefasDb/cefasdb/internal/catalog"
+	"github.com/CefasDb/cefasdb/internal/cluster"
 	queryhttp "github.com/CefasDb/cefasdb/internal/server/http/query"
+	cefassql "github.com/CefasDb/cefasdb/internal/sql"
 	pebble "github.com/CefasDb/cefasdb/internal/storage/adapter/pebble"
 	"github.com/CefasDb/cefasdb/pkg/types"
 )
@@ -303,4 +307,24 @@ func doSQL(t *testing.T, h *queryhttp.Handlers, query string, wantStatus int) *h
 		t.Fatalf("status = %d, want %d; query=%q body=%s", rec.Code, wantStatus, query, rec.Body.String())
 	}
 	return rec
+}
+
+// TestSQLAnsweredByAnotherNode checks what a statement answers when this node
+// cannot run it.
+func TestSQLAnsweredByAnotherNode(t *testing.T) {
+	h, _, cat, cleanup := newHandlers(t)
+	defer cleanup()
+	mustCreateTable(t, cat, types.TableDescriptor{Name: "t", KeySchema: types.KeySchema{PK: "id"}})
+	var runErr error
+	h.AttachSQL(func(context.Context, cefassql.Plan) (*cefassql.Result, error) {
+		return nil, runErr
+	}, func(w http.ResponseWriter, r *http.Request, err error) {
+		w.WriteHeader(http.StatusTemporaryRedirect)
+	})
+	runErr = fmt.Errorf("put: %w", &pebble.NotLeaderError{LeaderURL: "http://n2"})
+	doSQL(t, h, "INSERT INTO t (id) VALUES ('a')", http.StatusTemporaryRedirect)
+	runErr = fmt.Errorf("read: %w", cluster.ErrNoLocalReplica)
+	doSQL(t, h, "SELECT * FROM t WHERE id = 'a'", http.StatusServiceUnavailable)
+	runErr = errors.New("disk failure")
+	doSQL(t, h, "SELECT * FROM t WHERE id = 'a'", http.StatusInternalServerError)
 }
