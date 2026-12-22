@@ -370,7 +370,7 @@ func (h *Handlers) executeSQL(w http.ResponseWriter, r *http.Request, stmt cefas
 		return
 	}
 	ex := &cefassql.Executor{Storage: h.db, Catalog: h.cat}
-	res, err := ex.Execute(plan)
+	res, err := ex.ExecuteContext(r.Context(), plan)
 	if err != nil {
 		httpx.WriteErr(w, http.StatusInternalServerError, err)
 		return

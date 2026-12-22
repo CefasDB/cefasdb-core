@@ -1325,7 +1325,7 @@ func (s *GRPCServer) Sql(ctx context.Context, req *cefaspb.SqlRequest) (*cefaspb
 			s.pluginIndexMutationHookForPlan(plan),
 			s.mvMutationHookForPlan(ctx, plan),
 		)
-		res, err = ex.Execute(plan)
+		res, err = ex.ExecuteContext(ctx, plan)
 	}
 	if err != nil {
 		if _, ok := status.FromError(err); ok {

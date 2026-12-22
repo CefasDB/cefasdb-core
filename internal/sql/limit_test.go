@@ -53,8 +53,12 @@ func TestSelectAppliesLimitLast(t *testing.T) {
 		})
 	}
 
-	res := mustExec(t, ex, cat, "SELECT COUNT(*) FROM events WHERE user_id = 'alice' AND status = 'late'")
-	if res.AffectedRows != 10 {
-		t.Fatalf("count = %d, want 10", res.AffectedRows)
+	for query, want := range map[string]int{
+		"SELECT COUNT(*) FROM events WHERE user_id = 'alice' AND status = 'late'":         10,
+		"SELECT COUNT(*) FROM events WHERE user_id = 'alice' AND status = 'late' LIMIT 3": 3,
+	} {
+		if got := mustExec(t, ex, cat, query).AffectedRows; got != want {
+			t.Errorf("%s = %d, want %d", query, got, want)
+		}
 	}
 }
