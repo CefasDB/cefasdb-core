@@ -33,6 +33,7 @@ import (
 	streamhttp "github.com/CefasDb/cefasdb/internal/server/http/stream"
 	tablehttp "github.com/CefasDb/cefasdb/internal/server/http/table"
 	"github.com/CefasDb/cefasdb/internal/server/streamcore"
+	cefassql "github.com/CefasDb/cefasdb/internal/sql"
 	"github.com/CefasDb/cefasdb/internal/storage"
 	pebble "github.com/CefasDb/cefasdb/internal/storage/adapter/pebble"
 	"github.com/CefasDb/cefasdb/pkg/types"
@@ -324,6 +325,7 @@ func (s *Server) Routes(mux *http.ServeMux) {
 		s.observeRangeMetric,
 	)
 	queryHandlers.AttachTextStrongRead(s.ensureStorageStrongRead)
+	queryHandlers.AttachSQL(s.executeSQL, writeWriteErr)
 	register("/v1/ListStreams", streamHandlers.HandleListStreams)
 	register("/v1/DescribeStream", streamHandlers.HandleDescribeStream)
 	register("/v1/GetShardIterator", streamHandlers.HandleGetShardIterator)
@@ -615,23 +617,10 @@ func (s *Server) spatialAllShards(td types.TableDescriptor, idxName string, q pe
 // fanOutCatalog mirrors the descriptor to every shard except shard 0
 // (which catalog.Create already touched). Single-shard mode is a
 // no-op.
-func (s *Server) fanOutCatalog(td types.TableDescriptor) {
-	if s.manager == nil {
-		return
-	}
-	for i, sh := range s.manager.Shards() {
-		if i == 0 {
-			continue
-		}
-		if sh == nil || sh.Storage == nil {
-			continue
-		}
-		cat, err := catalog.New(sh.Storage)
-		if err != nil {
-			continue
-		}
-		_ = cat.Create(td)
-	}
+func (s *Server) fanOutCatalog(td types.TableDescriptor) { addTableToShards(s.manager, td) }
+
+func (s *Server) executeSQL(ctx context.Context, plan cefassql.Plan) (*cefassql.Result, error) {
+	return executeSQL(ctx, &cefassql.Executor{}, s.db, s.manager, s.cat, plan)
 }
 
 // instrument wraps an http.Handler with Prometheus latency +

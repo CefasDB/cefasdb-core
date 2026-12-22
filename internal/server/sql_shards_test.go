@@ -1,0 +1,572 @@
+package server_test
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"math/rand/v2"
+	"net/http"
+	"net/http/httptest"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+
+	"github.com/CefasDb/cefasdb/internal/auth"
+	"github.com/CefasDb/cefasdb/internal/catalog"
+	"github.com/CefasDb/cefasdb/internal/cluster"
+	"github.com/CefasDb/cefasdb/internal/placement"
+	"github.com/CefasDb/cefasdb/internal/server"
+	pebble "github.com/CefasDb/cefasdb/internal/storage/adapter/pebble"
+	cefaspb "github.com/CefasDb/cefasdb/pkg/protocol"
+	"github.com/CefasDb/cefasdb/pkg/types"
+)
+
+// sqlNode is a server that takes SQL over gRPC and HTTP.
+type sqlNode struct {
+	grpc *server.GRPCServer
+	http *http.ServeMux
+	cat  *catalog.Catalog
+	mgr  *cluster.Manager // nil: one store and no cluster
+}
+
+func newSQLNode(t *testing.T, shards int, strategy string) sqlNode {
+	t.Helper()
+	var node sqlNode
+	var db *pebble.DB
+	if shards == 0 {
+		var err error
+		if db, err = pebble.Open(pebble.Options{Path: t.TempDir()}); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = db.Close() })
+	} else {
+		root := t.TempDir()
+		cat := placement.DefaultPlacement(shards, "n1", nil, nil, placement.NodeCapacity{}, strategy)
+		if err := placement.SavePlacementFile(filepath.Join(root, "placement.json"), cat); err != nil {
+			t.Fatal(err)
+		}
+		mgr, err := cluster.Open(context.Background(), cluster.Config{Root: root, Shards: shards, SelfID: "n1"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = mgr.Close() })
+		shard0, _ := mgr.Shard(0)
+		node.mgr, db = mgr, shard0.Storage
+	}
+	cat, err := catalog.New(db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	httpServer := server.New(db, cat)
+	node.cat, node.grpc, node.http = cat, server.NewGRPCServer(db, cat, nil), http.NewServeMux()
+	if node.mgr != nil {
+		node.grpc.AttachManager(node.mgr)
+		httpServer.AttachManager(node.mgr)
+	}
+	httpServer.Routes(node.http)
+	return node
+}
+
+// sqlAnswer is what a statement returned, as text: gRPC and HTTP must agree.
+type sqlAnswer struct {
+	failed   bool
+	affected int
+	rows     []string
+}
+
+func (n sqlNode) overGRPC(stmt string) (sqlAnswer, error) {
+	resp, err := n.grpc.Sql(context.Background(), &cefaspb.SqlRequest{Query: stmt})
+	if err != nil {
+		return sqlAnswer{failed: true}, err
+	}
+	out := sqlAnswer{affected: int(resp.GetAffectedRows())}
+	for _, row := range resp.GetRows() {
+		var cols []string
+		for name, av := range row.GetAttributes() {
+			cols = append(cols, name+"="+av.GetS()+av.GetN())
+		}
+		slices.Sort(cols)
+		out.rows = append(out.rows, strings.Join(cols, " "))
+	}
+	return out, nil
+}
+
+func (n sqlNode) overHTTP(t *testing.T, stmt string) (sqlAnswer, error) {
+	t.Helper()
+	body, err := json.Marshal(map[string]string{"query": stmt})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec := httptest.NewRecorder()
+	n.http.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/v1/Sql", strings.NewReader(string(body))))
+	if rec.Code != http.StatusOK {
+		return sqlAnswer{failed: true}, fmt.Errorf("status %d: %s", rec.Code, rec.Body)
+	}
+	var resp struct {
+		AffectedRows int
+		Rows         []map[string]struct{ S, N string }
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatal(err)
+	}
+	out := sqlAnswer{affected: resp.AffectedRows}
+	for _, row := range resp.Rows {
+		var cols []string
+		for name, av := range row {
+			cols = append(cols, name+"="+av.S+av.N)
+		}
+		slices.Sort(cols)
+		out.rows = append(out.rows, strings.Join(cols, " "))
+	}
+	return out, nil
+}
+
+func (n sqlNode) mustSQL(t *testing.T, stmt string) sqlAnswer {
+	t.Helper()
+	got, err := n.overGRPC(stmt)
+	if err != nil {
+		t.Fatalf("%s: %v", stmt, err)
+	}
+	return got
+}
+
+func (n sqlNode) startSplit(t *testing.T, shard uint32) placement.PlacementPlan {
+	t.Helper()
+	plan, err := n.mgr.PlanPlacement(placement.PlacementPlanRequest{Operation: placement.PlacementOperationSplit, ShardID: shard})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := n.mgr.ApplyPlacement(context.Background(), placement.PlacementApplyRequest{Plan: plan, ExpectedEpoch: plan.BeforeEpoch}); err != nil {
+		t.Fatal(err)
+	}
+	return plan
+}
+
+func (n sqlNode) finishSplit(t *testing.T, shard uint32, plan placement.PlacementPlan) {
+	t.Helper()
+	if _, err := n.mgr.FinalizeSplit(context.Background(), cluster.SplitFinalizeRequest{
+		ParentShardID: shard, ChildShardID: uint32(len(plan.After.Shards) - 1), ExpectedEpoch: plan.AfterEpoch,
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func (n sqlNode) getItem(t *testing.T, id, seq string) string {
+	t.Helper()
+	resp, err := n.grpc.GetItem(context.Background(), &cefaspb.GetItemRequest{
+		Table: "events", Key: map[string]*cefaspb.AttributeValue{"id": pbString(id), "seq": pbString(seq)},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return fmt.Sprintf("%s/%s found=%v status=%s note=%s", id, seq, resp.GetFound(), resp.GetItem()["status"].GetS(), resp.GetItem()["note"].GetS())
+}
+
+var eventsTable = types.TableDescriptor{
+	Name:         "events",
+	KeySchema:    types.KeySchema{PK: "id", SK: "seq"},
+	TTLAttribute: "expires",
+	GSIs: []types.GSIDescriptor{
+		{Name: "by_status", KeySchema: types.KeySchema{PK: "status", SK: "seq"}},
+		// The projected row does not have the table's key.
+		{Name: "by_note", KeySchema: types.KeySchema{PK: "note", SK: "seq"}, Projection: types.IndexProjection{Mode: "INCLUDE", Include: []string{"tag"}}},
+	},
+	SpatialIndexes: []types.SpatialIndexDescriptor{{Name: "by_place", Kind: pebble.SpatialKindGeohash, Attributes: []string{"lat", "lon"}, Precision: 5}},
+}
+
+// randomSQL returns a statement on eventsTable, whether it writes, and whether
+// its rows have an order.
+func randomSQL(rng *rand.Rand) (stmt string, write, ordered bool) {
+	pick := func(options ...string) string { return options[rng.IntN(len(options))] }
+	status, note := pick("open", "closed", "late"), pick("n0", "n1", "n2")
+	id, seq := fmt.Sprintf("u%d", rng.IntN(15)), fmt.Sprint(rng.IntN(8))
+	key := fmt.Sprintf("id = '%s' AND seq = '%s'", id, seq)
+	order := pick("", " ORDER BY seq", " ORDER BY seq DESC") + pick("", " LIMIT 1", " LIMIT 4", " LIMIT 9")
+	columns := pick("*", "seq, tag", "COUNT(*)")
+	switch rng.IntN(10) {
+	case 0, 1, 2:
+		return fmt.Sprintf("INSERT INTO events (id, seq, status, note, tag, lat, lon, expires) VALUES ('%s', '%s', '%s', '%s', '%s-%s', %d, %d, %s)%s",
+			id, seq, status, note, id, seq, rng.IntN(4), rng.IntN(4), pick("1", "9999999999", "9999999999", "9999999999"), pick("", " IF NOT EXISTS", " RETURNING *")), true, true
+	case 3:
+		return fmt.Sprintf("UPDATE events SET status = '%s', note = '%s' WHERE %s%s%s", status, note, key,
+			pick("", " IF status = 'open'"), pick("", " RETURNING OLD", " RETURNING NEW")), true, true
+	case 4:
+		return "DELETE FROM events WHERE " + key + pick("", " IF status = 'open'") + pick("", " RETURNING OLD"), true, true
+	case 5:
+		return "SELECT " + columns + " FROM events WHERE " + key, false, true
+	case 6:
+		return "SELECT " + columns + " FROM events WHERE id = '" + id + "'" + pick("", " AND seq >= '3'", " AND status = 'open'") + order, false, true
+	case 7:
+		return "SELECT " + columns + " FROM events USE INDEX (by_status) WHERE status = '" + status + "'" + pick("", " AND seq < '6'", " AND note = 'n1'") + order, false, true
+	case 8:
+		return "SELECT " + pick("*", "COUNT(*)") + " FROM events USE INDEX (by_note) WHERE note = '" + note + "'" + pick("", " AND seq >= '2'") + order, false, true
+	}
+	return pick(
+		"SELECT * FROM events ALLOW SCAN LIMIT 1000",
+		"SELECT COUNT(*) FROM events ALLOW SCAN WHERE status = '"+status+"'",
+		"SELECT id, seq FROM events USE INDEX (by_place) WHERE ST_Within(lat, BBox(-0.5, -0.5, 1.5, 1.5))",
+		fmt.Sprintf("SELECT COUNT(*) FROM events USE INDEX (by_place) WHERE ST_Within(lat, BBox(-0.5, -0.5, 2.5, 2.5)) LIMIT %d", 1+rng.IntN(60)),
+	), false, false
+}
+
+// TestSQLAnswersDoNotDependOnShards runs the same random statements on one store
+// without a cluster and on several clusters, over gRPC and HTTP. One of the
+// clusters splits shards meanwhile.
+func TestSQLAnswersDoNotDependOnShards(t *testing.T) {
+	want := newSQLNode(t, 0, "")
+	splitting := newSQLNode(t, 3, placement.PlacementStrategyTokenRange)
+	nodes := map[string]sqlNode{
+		"one shard":        newSQLNode(t, 1, placement.PlacementStrategyTokenRange),
+		"five shards":      newSQLNode(t, 5, placement.PlacementStrategyTokenRange),
+		"modulo placement": newSQLNode(t, 3, placement.PlacementStrategyLegacyModulo),
+		"splitting":        splitting,
+	}
+	var split placement.PlacementPlan
+	during := map[int]func(){
+		200: func() { split = splitting.startSplit(t, 1) },
+		700: func() { splitting.finishSplit(t, 1, split) },
+		// What the split leaves until it deletes it: old versions of rows that
+		// the child now owns.
+		701: func() { leaveOldRows(t, splitting, 1) },
+		800: func() { split = splitting.startSplit(t, 2) },
+		1000: func() {
+			if _, err := splitting.mgr.RollbackSplit(context.Background(), cluster.SplitRollbackRequest{ParentShardID: 2, ChildShardID: 4}); err != nil {
+				t.Fatal(err)
+			}
+		},
+	}
+	for _, node := range nodes {
+		if err := node.cat.Create(eventsTable); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := want.cat.Create(eventsTable); err != nil {
+		t.Fatal(err)
+	}
+
+	rng := rand.New(rand.NewPCG(1, 2))
+	for step := range 1200 {
+		if do := during[step]; do != nil {
+			do()
+		}
+		stmt, write, ordered := randomSQL(rng)
+		expected, wantErr := want.overGRPC(stmt)
+		if !write && wantErr != nil {
+			t.Fatalf("%s: %v", stmt, wantErr)
+		}
+		overHTTP := rng.IntN(2) == 0
+		for name, node := range nodes {
+			for _, http := range []bool{false, true} {
+				if write && http != overHTTP {
+					continue
+				}
+				var got sqlAnswer
+				var err error
+				if http {
+					got, err = node.overHTTP(t, stmt)
+				} else {
+					got, err = node.overGRPC(stmt)
+				}
+				if !ordered {
+					slices.Sort(got.rows)
+					slices.Sort(expected.rows)
+				}
+				if fmt.Sprint(got) != fmt.Sprint(expected) {
+					t.Fatalf("step %d, %s, HTTP %v: %s\n got: %v (error: %v)\nwant: %v (error: %v)", step, name, http, stmt, got, err, expected, wantErr)
+				}
+			}
+		}
+	}
+	// SQL writes are where the item API looks for them.
+	for name, node := range nodes {
+		for id := range 15 {
+			for seq := range 8 {
+				id, seq := fmt.Sprintf("u%d", id), fmt.Sprint(seq)
+				if got, expected := node.getItem(t, id, seq), want.getItem(t, id, seq); got != expected {
+					t.Errorf("%s: GetItem %s, want %s", name, got, expected)
+				}
+			}
+		}
+	}
+}
+
+// leaveOldRows stores rows on a shard that does not own them.
+func leaveOldRows(t *testing.T, node sqlNode, shard uint32) {
+	t.Helper()
+	sh, _ := node.mgr.Shard(shard)
+	left := 0
+	for id := range 15 {
+		id := types.AttributeValue{T: types.AttrS, S: fmt.Sprintf("u%d", id)}
+		if owner := node.mgr.ShardForPK([]byte(id.S)); owner.ID == shard {
+			continue
+		}
+		left++
+		for seq := range 8 {
+			num := types.AttributeValue{T: types.AttrN, N: "1"}
+			seq := types.AttributeValue{T: types.AttrS, S: fmt.Sprint(seq)}
+			if err := sh.Storage.PutItemWith(eventsTable, types.Item{
+				"id": id, "seq": seq, "lat": num, "lon": num,
+				"status": {T: types.AttrS, S: "open"}, "note": {T: types.AttrS, S: "n1"}, "tag": {T: types.AttrS, S: "old"},
+			}, pebble.PutOptions{}); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	if left == 0 {
+		t.Fatal("the shard owns every row")
+	}
+}
+
+// TestSQLWritesDuringSplit checks that a write to a row that is moving reaches
+// both shards, like the writes of the item API.
+func TestSQLWritesDuringSplit(t *testing.T) {
+	node := newSQLNode(t, 2, placement.PlacementStrategyTokenRange)
+	if err := node.cat.Create(eventsTable); err != nil {
+		t.Fatal(err)
+	}
+	split := node.startSplit(t, 1)
+	parent, _ := node.mgr.Shard(1)
+	child, _ := node.mgr.Shard(2)
+	moving := 0
+	for i := range 40 {
+		id := fmt.Sprintf("u%d", i)
+		if !child.Ranges[0].Contains(node.mgr.Router().TokenForPK([]byte(id))) {
+			continue
+		}
+		moving++
+		key := types.Item{"id": {T: types.AttrS, S: id}, "seq": {T: types.AttrS, S: "1"}}
+		for _, stmt := range []string{
+			"INSERT INTO events (id, seq, status) VALUES ('%s', '1', 'open')",
+			"UPDATE events SET status = 'closed' WHERE id = '%s' AND seq = '1'",
+			"DELETE FROM events WHERE id = '%s' AND seq = '1'",
+			"INSERT INTO events (id, seq, status) VALUES ('%s', '1', 'late') IF NOT EXISTS",
+			"DELETE FROM events WHERE id = '%s' AND seq = '1' IF status = 'late'",
+		} {
+			stmt = fmt.Sprintf(stmt, id)
+			var err error
+			if moving%2 == 0 {
+				_, err = node.overGRPC(stmt)
+			} else {
+				_, err = node.overHTTP(t, stmt)
+			}
+			if err != nil {
+				t.Fatalf("%s: %v", stmt, err)
+			}
+			want, wantErr := parent.Storage.GetItem("events", eventsTable.KeySchema, key)
+			got, err := child.Storage.GetItem("events", eventsTable.KeySchema, key)
+			if fmt.Sprint(got, err) != fmt.Sprint(want, wantErr) {
+				t.Fatalf("after %s, the new shard has %v (%v) and the old one %v (%v)", stmt, got, err, want, wantErr)
+			}
+		}
+	}
+	if moving < 2 {
+		t.Fatal("too few rows are moving")
+	}
+	node.finishSplit(t, 1, split)
+}
+
+func TestSQLPredicateThatCannotRun(t *testing.T) {
+	for _, shards := range []int{0, 3} {
+		node := newSQLNode(t, shards, placement.PlacementStrategyTokenRange)
+		if err := node.cat.Create(eventsTable); err != nil {
+			t.Fatal(err)
+		}
+		node.mustSQL(t, "INSERT INTO events (id, seq, status) VALUES ('u1', '1', 'open')")
+		for _, from := range []string{"ALLOW SCAN WHERE", "USE INDEX (by_status) WHERE status = 'open' AND", "WHERE id = 'u1' AND"} {
+			_, err := node.overGRPC("SELECT COUNT(*) FROM events " + from + " status > 5")
+			if status.Code(err) != codes.InvalidArgument {
+				t.Errorf("%d shards, %s: error %v, want InvalidArgument", shards, from, err)
+			}
+		}
+	}
+}
+
+// TestSQLScanUsesTheLaneOfTheRequest checks that a scan waits with the requests
+// of its own service level on every shard, not with the default ones.
+func TestSQLScanUsesTheLaneOfTheRequest(t *testing.T) {
+	node := newSQLNode(t, 3, placement.PlacementStrategyTokenRange)
+	if err := node.cat.Create(eventsTable); err != nil {
+		t.Fatal(err)
+	}
+	ctx := auth.WithServiceLevel(context.Background(), "batch")
+	if _, err := node.grpc.Sql(ctx, &cefaspb.SqlRequest{Query: "SELECT COUNT(*) FROM events ALLOW SCAN"}); err != nil {
+		t.Fatal(err)
+	}
+	for _, sh := range node.mgr.Shards() {
+		levels := sh.Storage.LaneStats()[0].ServiceLevels
+		if !slices.ContainsFunc(levels, func(l pebble.SLLaneSnapshot) bool { return l.Name == "batch" && l.Served > 0 }) {
+			t.Errorf("shard %d read it as %+v", sh.ID, levels)
+		}
+	}
+}
+
+// TestSQLCreateAndDropTableOnEveryShard checks that a table made by SQL is
+// complete for the placement audit, and that a drop leaves none of its rows.
+func TestSQLCreateAndDropTableOnEveryShard(t *testing.T) {
+	node := newSQLNode(t, 4, placement.PlacementStrategyTokenRange)
+	audit := func() placement.PlacementAuditReport {
+		report, err := node.mgr.AuditPlacement(context.Background(), placement.PlacementAuditRequest{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return report
+	}
+	const create = "CREATE TABLE events (id STRING, PRIMARY KEY (id))"
+	node.mustSQL(t, create)
+	for i := range 40 {
+		node.mustSQL(t, fmt.Sprintf("INSERT INTO events (id) VALUES ('u%d')", i))
+	}
+	if got := audit(); got.ScannedPrimaryKeys != 40 || len(got.Issues) > 0 {
+		t.Fatalf("the audit found %d rows, want 40, and issues %+v", got.ScannedPrimaryKeys, got.Issues)
+	}
+	if _, err := node.overHTTP(t, "DROP TABLE events"); err != nil {
+		t.Fatal(err)
+	}
+	if got := audit(); got.ScannedPrimaryKeys != 0 {
+		t.Fatalf("%d rows are left after DROP TABLE", got.ScannedPrimaryKeys)
+	}
+	node.mustSQL(t, create)
+}
+
+// TestSQLWithShardsOnOtherNodes uses a cluster where no node has every shard: a
+// statement must say so when it cannot see all the rows it asks for. It then
+// splits a shard, which only the node that runs the split hears of.
+func TestSQLWithShardsOnOtherNodes(t *testing.T) {
+	ctx := context.Background()
+	nodes := startMultiRaftServerNodes(t, 3, 4, 1)
+	stop := map[*multiRaftServerNode]func(){}
+	for _, node := range nodes {
+		defer node.manager.Close()
+		stop[node] = node.serveGRPC(t)
+		defer stop[node]()
+	}
+	for shard := range uint32(4) {
+		waitShardLeader(t, nodes, shard)
+	}
+	// Every node has shard 0, and its leader can change while the cluster
+	// starts. The other shards have one replica.
+	onLeader := func(shard uint32, do func(leader *multiRaftServerNode) error) {
+		t.Helper()
+		var err error
+		for deadline := time.Now().Add(10 * time.Second); time.Now().Before(deadline); time.Sleep(20 * time.Millisecond) {
+			if err = do(waitShardLeader(t, nodes, shard)); err == nil {
+				return
+			}
+		}
+		t.Fatal(err)
+	}
+	sql := func(node *multiRaftServerNode, stmt string) (*cefaspb.SqlResponse, error) {
+		return node.server.Sql(ctx, &cefaspb.SqlRequest{Query: stmt})
+	}
+	onLeader(0, func(leader *multiRaftServerNode) error {
+		_, err := leader.server.CreateTable(ctx, &cefaspb.CreateTableRequest{Descriptor_: &cefaspb.TableDescriptor{
+			Name:      "events",
+			KeySchema: &cefaspb.KeySchema{Pk: "id"},
+			Gsis:      []*cefaspb.GSIDescriptor{{Name: "by_status", KeySchema: &cefaspb.KeySchema{Pk: "status"}}},
+		}})
+		return err
+	})
+	for _, node := range nodes {
+		shard0, _ := node.manager.Shard(0)
+		waitCatalogTable(t, node.id, shard0.Storage, "events")
+	}
+
+	const rows = 40
+	for i := range rows {
+		key := fmt.Sprintf("u%d", i)
+		insert := fmt.Sprintf("INSERT INTO events (id, status) VALUES ('%s', 'open')", key)
+		owner := nodes[0].manager.ShardForPK([]byte(key)).ID
+		onLeader(owner, func(leader *multiRaftServerNode) error {
+			for _, node := range nodes {
+				if _, err := sql(node, insert); owner != 0 && node != leader && err == nil {
+					t.Fatalf("%s took the INSERT of %s, which belongs to shard %d on %s", node.id, key, owner, leader.id)
+				}
+			}
+			_, err := sql(leader, insert)
+			return err
+		})
+	}
+
+	// A shard can have rows it does not own, for example those that a split has
+	// not deleted yet.
+	for i := range rows {
+		key := fmt.Sprintf("u%d", i)
+		if nodes[0].manager.ShardForPK([]byte(key)).ID == 3 {
+			continue
+		}
+		onLeader(3, func(leader *multiRaftServerNode) error {
+			shard3, _ := leader.manager.Shard(3)
+			return shard3.Storage.PutItemWith(types.TableDescriptor{Name: "events", KeySchema: types.KeySchema{PK: "id"}}, types.Item{
+				"id": {T: types.AttrS, S: key}, "status": {T: types.AttrS, S: "open"},
+			}, pebble.PutOptions{})
+		})
+	}
+
+	check := func(when string) {
+		t.Helper()
+		// Followers of shard 0 apply its last writes a little later.
+		time.Sleep(200 * time.Millisecond)
+		for _, node := range nodes {
+			got, err := sql(node, "SELECT COUNT(*) FROM events ALLOW SCAN WHERE status = 'open'")
+			if err != nil || got.GetAffectedRows() != rows {
+				t.Errorf("%s, %s: a scan counts %d rows (error: %v), want %d", when, node.id, got.GetAffectedRows(), err, rows)
+			}
+			got, err = sql(node, "SELECT * FROM events ALLOW SCAN LIMIT 25")
+			if err != nil || len(got.GetRows()) != 25 {
+				t.Errorf("%s, %s: a scan returns %d rows (error: %v), want 25", when, node.id, len(got.GetRows()), err)
+			}
+			if got, err := sql(node, "SELECT COUNT(*) FROM events USE INDEX (by_status) WHERE status = 'open'"); status.Code(err) != codes.Unavailable {
+				t.Errorf("%s, %s: an index query without all the shards: %v, error %v, want Unavailable", when, node.id, got, err)
+			}
+			found, unavailable := 0, 0
+			for i := range rows {
+				switch got, err := sql(node, fmt.Sprintf("SELECT * FROM events WHERE id = 'u%d'", i)); {
+				case status.Code(err) == codes.Unavailable:
+					unavailable++
+				case err != nil || len(got.GetRows()) != 1:
+					t.Errorf("%s, %s: SELECT of u%d: %v, error %v", when, node.id, i, got, err)
+				default:
+					found++
+				}
+			}
+			if found == 0 || unavailable == 0 {
+				t.Errorf("%s, %s found %d rows and refused %d, want some of each", when, node.id, found, unavailable)
+			}
+		}
+	}
+	check("before the split")
+
+	// Shard 3 is on n0, which shard 0 also prefers as its leader: a node must
+	// lead both to split it.
+	var plan placement.PlacementPlan
+	onLeader(0, func(leader *multiRaftServerNode) (err error) {
+		if plan, err = leader.manager.PlanPlacement(placement.PlacementPlanRequest{Operation: placement.PlacementOperationSplit, ShardID: 3}); err != nil {
+			return err
+		}
+		_, err = leader.manager.ApplyPlacement(ctx, placement.PlacementApplyRequest{Plan: plan, ExpectedEpoch: plan.BeforeEpoch})
+		return err
+	})
+	onLeader(0, func(leader *multiRaftServerNode) error {
+		done, err := leader.manager.FinalizeSplit(ctx, cluster.SplitFinalizeRequest{ParentShardID: 3, ChildShardID: 4, ExpectedEpoch: plan.AfterEpoch})
+		if err == nil && done.DeletedKeys == 0 {
+			t.Fatal("the split moved no rows")
+		}
+		return err
+	})
+	check("after the split")
+
+	alone := nodes[1]
+	for _, node := range nodes {
+		if node != alone {
+			stop[node]()
+		}
+	}
+	if got, err := sql(alone, "SELECT COUNT(*) FROM events ALLOW SCAN"); status.Code(err) != codes.Unavailable {
+		t.Errorf("a scan while the other nodes do not answer: %v, error %v, want Unavailable", got, err)
+	}
+}

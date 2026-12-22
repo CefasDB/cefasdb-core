@@ -254,21 +254,7 @@ func (s *GRPCServer) CreateTable(ctx context.Context, req *cefaspb.CreateTableRe
 	if err != nil {
 		return nil, mapStorageErr(err)
 	}
-	// Fan out to every other shard so each can resolve the schema
-	// locally when a write lands on it.
-	if s.manager != nil {
-		for i, sh := range s.manager.Shards() {
-			if i == 0 {
-				continue
-			}
-			if sh == nil || sh.Storage == nil {
-				continue
-			}
-			if cat, err := catalog.New(sh.Storage); err == nil {
-				_ = cat.Create(created)
-			}
-		}
-	}
+	addTableToShards(s.manager, created)
 	return &cefaspb.CreateTableResponse{Descriptor_: tableDescriptorToPB(created)}, nil
 }
 
@@ -323,30 +309,10 @@ func (s *GRPCServer) DropTable(ctx context.Context, req *cefaspb.DropTableReques
 	if err := s.cat.Drop(req.GetName()); err != nil {
 		return nil, mapStorageErr(err)
 	}
-	if err := s.afterTableDrop(req.GetName()); err != nil {
+	if err := removeDroppedTable(s.db, s.manager, s.cat, req.GetName()); err != nil {
 		return nil, mapStorageErr(err)
 	}
 	return &cefaspb.DropTableResponse{}, nil
-}
-
-// afterTableDrop runs once the catalog dropped a table: it removes the
-// table's plugin index descriptors and, in a multi-shard deployment, the
-// table's rows on the other shards (Catalog.Drop removed shard 0's). Like
-// the descriptor updates on those shards, the row deletes are best effort.
-func (s *GRPCServer) afterTableDrop(name string) error {
-	if err := s.deletePluginIndexDescriptorsForTable(name); err != nil {
-		return err
-	}
-	if s.manager == nil || s.cat.TableRangeShared(name) {
-		return nil
-	}
-	for i, sh := range s.manager.Shards() {
-		if i == 0 || sh == nil || sh.Storage == nil {
-			continue
-		}
-		_ = sh.Storage.DeleteTableData(name)
-	}
-	return nil
 }
 
 func (s *GRPCServer) UpdateTimeToLive(ctx context.Context, req *cefaspb.UpdateTimeToLiveRequest) (*cefaspb.UpdateTimeToLiveResponse, error) {
@@ -1310,23 +1276,14 @@ func (s *GRPCServer) Sql(ctx context.Context, req *cefaspb.SqlRequest) (*cefaspb
 	if err != nil {
 		return nil, status.Error(codes.InvalidArgument, err.Error())
 	}
-	var res *cefassql.Result
-	if p, ok := plan.(*cefassql.PlanScan); ok && s.manager != nil {
-		res, err = s.executeClusterSQLScan(ctx, p)
-	} else {
-		ex := &cefassql.Executor{
-			Storage:              s.db,
-			Catalog:              s.cat,
-			TableDropHook:        s.afterTableDrop,
-			DistanceResolver:     s.sqlDistanceResolver,
-			ANNCandidateResolver: s.sqlANNCandidateResolver,
-		}
-		ex.MutationHook = combineMutationHooks(
+	res, err := executeSQL(ctx, &cefassql.Executor{
+		DistanceResolver:     s.sqlDistanceResolver,
+		ANNCandidateResolver: s.sqlANNCandidateResolver,
+		MutationHook: combineMutationHooks(
 			s.pluginIndexMutationHookForPlan(plan),
 			s.mvMutationHookForPlan(ctx, plan),
-		)
-		res, err = ex.ExecuteContext(ctx, plan)
-	}
+		),
+	}, s.db, s.manager, s.cat, plan)
 	if err != nil {
 		if _, ok := status.FromError(err); ok {
 			return nil, err
@@ -1338,95 +1295,6 @@ func (s *GRPCServer) Sql(ctx context.Context, req *cefaspb.SqlRequest) (*cefaspb
 		out.Rows = append(out.Rows, &cefaspb.Item{Attributes: itemToPB(row)})
 	}
 	return out, nil
-}
-
-func (s *GRPCServer) executeClusterSQLScan(ctx context.Context, p *cefassql.PlanScan) (*cefassql.Result, error) {
-	var (
-		rows []types.Item
-		n    int
-	)
-	seen := make(map[string]struct{})
-	visit := func(it types.Item) (bool, error) {
-		id := scanItemKeyString(it)
-		if id != "" {
-			if _, dup := seen[id]; dup {
-				return true, nil
-			}
-			seen[id] = struct{}{}
-		}
-		if p.Predicate != nil {
-			keep, err := cefassql.EvalBool(p.Predicate, it, nil)
-			if err != nil {
-				return false, status.Error(codes.InvalidArgument, fmt.Sprintf("evaluate predicate: %v", err))
-			}
-			if !keep {
-				return true, nil
-			}
-		}
-		if p.Count {
-			n++
-			return p.Limit <= 0 || n < p.Limit, nil
-		}
-		rows = append(rows, projectSQLScanRow(it, p.Project))
-		return p.Limit <= 0 || len(rows) < p.Limit, nil
-	}
-	for _, sh := range s.manager.Shards() {
-		if sh == nil {
-			continue
-		}
-		if sh.IsLocalVoter || sh.IsLocalNonVoter {
-			if sh.Storage == nil {
-				return nil, status.Errorf(codes.Unavailable, "cluster: local shard %d has no storage", sh.ID)
-			}
-			var stopErr error
-			stopped := false
-			err := sh.Storage.ScanTableWithCtx(ctx, p.Table, func(it types.Item) bool {
-				cont, err := visit(it)
-				if err != nil {
-					stopErr = err
-					return false
-				}
-				if !cont {
-					stopped = true
-					return false
-				}
-				return true
-			})
-			if stopErr != nil {
-				return nil, stopErr
-			}
-			if err != nil {
-				return nil, err
-			}
-			if stopped {
-				break
-			}
-			continue
-		}
-		if err := s.scanRemoteShard(ctx, sh.ID, p.Table, visit); err != nil {
-			return nil, err
-		}
-		if (p.Count && p.Limit > 0 && n >= p.Limit) || (!p.Count && p.Limit > 0 && len(rows) >= p.Limit) {
-			break
-		}
-	}
-	if p.Count {
-		return &cefassql.Result{AffectedRows: n}, nil
-	}
-	return &cefassql.Result{Rows: rows}, nil
-}
-
-func projectSQLScanRow(it types.Item, cols []string) types.Item {
-	if len(cols) == 0 {
-		return it
-	}
-	out := make(types.Item, len(cols))
-	for _, col := range cols {
-		if av, ok := it[col]; ok {
-			out[col] = av
-		}
-	}
-	return out
 }
 
 func (s *GRPCServer) sqlDistanceResolver(table, field string, target types.AttributeValue) (cquery.DistanceOp, error) {
@@ -2467,7 +2335,7 @@ func mapStorageErr(err error) error {
 		return status.Error(codes.AlreadyExists, err.Error())
 	case errors.Is(err, types.ErrItemNotFound):
 		return status.Error(codes.NotFound, err.Error())
-	case errors.Is(err, types.ErrMissingKey), errors.Is(err, types.ErrInvalidKeyType):
+	case errors.Is(err, types.ErrMissingKey), errors.Is(err, types.ErrInvalidKeyType), errors.Is(err, cefassql.ErrPredicate):
 		return status.Error(codes.InvalidArgument, err.Error())
 	case errors.Is(err, types.ErrInvalidAttributeDefinition):
 		return status.Error(codes.InvalidArgument, err.Error())
