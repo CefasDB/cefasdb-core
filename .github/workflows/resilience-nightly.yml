@@ -39,12 +39,13 @@ jobs:
       NAMESPACE: ${{ github.event_name == 'workflow_dispatch' && inputs.namespace || 'cefas-resilience' }}
       RELEASE: ${{ github.event_name == 'workflow_dispatch' && inputs.release || 'cefas-resilience' }}
       KUBE_CONTEXT: ${{ github.event_name == 'workflow_dispatch' && inputs.kube_context || '' }}
-      ARTIFACT_DIR: ${{ runner.temp }}/cefas-resilience/${{ github.run_id }}
     steps:
       - uses: actions/checkout@v6
       - uses: azure/setup-helm@v4
       - uses: azure/setup-kubectl@v4
       - name: Run resilience suite
+        env:
+          ARTIFACT_DIR: ${{ runner.temp }}/cefas-resilience/${{ github.run_id }}
         run: scripts/k8s_resilience_suite.sh
       - name: Upload resilience artifacts
         if: always()

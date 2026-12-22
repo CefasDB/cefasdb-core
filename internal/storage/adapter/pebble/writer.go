@@ -110,14 +110,13 @@ func (d *DB) putItemWithNoLane(td types.TableDescriptor, item types.Item, opts P
 			return err
 		}
 	}
-	mu := atomicLock(primaryKey)
-	mu.Lock()
-	defer mu.Unlock()
+	guard := d.lockPrimaryKey(primaryKey)
+	defer guard.unlock()
 	return d.putItemLocked(td, item, opts, primaryKey, pk)
 }
 
 // putItemLocked is the body of a put. The caller holds
-// atomicLock(primaryKey) and has validated item.
+// the primary-key lock and has validated item.
 func (d *DB) putItemLocked(td types.TableDescriptor, item types.Item, opts PutOptions, primaryKey, pk []byte) error {
 	// The native-stream reservation is taken immediately before the
 	// sequence allocation below and released after the commit returned.
@@ -290,14 +289,13 @@ func (d *DB) deleteItemWithNoLane(td types.TableDescriptor, keyAttrs types.Item,
 			return err
 		}
 	}
-	mu := atomicLock(primaryKey)
-	mu.Lock()
-	defer mu.Unlock()
+	guard := d.lockPrimaryKey(primaryKey)
+	defer guard.unlock()
 	return d.deleteItemLocked(td, keyAttrs, opts, primaryKey, pk)
 }
 
 // deleteItemLocked is the body of a delete. The caller holds
-// atomicLock(primaryKey).
+// the primary-key lock.
 func (d *DB) deleteItemLocked(td types.TableDescriptor, keyAttrs types.Item, opts DeleteOptions, primaryKey, pk []byte) error {
 	// The native-stream reservation is taken immediately before the
 	// sequence allocation below and released after the commit returned.
@@ -1044,7 +1042,7 @@ func (d *DB) batchWriteItemImpl(td types.TableDescriptor, ops []BatchOp, checks 
 	if err := d.checkWritePressure(); err != nil {
 		return err
 	}
-	keys := make([][]byte, 0, len(ops))
+	keys := make([][]byte, 0, len(ops)+len(checks))
 	for _, op := range ops {
 		item := op.Item
 		if op.Op == BatchOpDelete {
@@ -1069,7 +1067,7 @@ func (d *DB) batchWriteItemImpl(td types.TableDescriptor, ops []BatchOp, checks 
 			return err
 		}
 	}
-	unlock := lockPrimaryKeys(append(append([][]byte(nil), keys...), checkKeys...))
+	unlock := d.lockPrimaryKeys(append(keys, checkKeys...))
 	defer unlock()
 	// Reserved at the first sequence allocation below, released after the
 	// commit returned. Native tables never take the skip-prior path (text

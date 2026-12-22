@@ -126,6 +126,7 @@ type Config struct {
 	StreamRetention     pebble.StreamRetentionOptions
 	ChangeLogMode       string
 	AdaptiveStorageMode bool
+	StorageKeyLocks     bool
 	RaftProfile         string
 	RaftTuning          pebble.PebbleTuning
 
@@ -340,6 +341,7 @@ func (m *Manager) openShardWithPlacement(ctx context.Context, shardID uint32, me
 		StreamRetention: m.cfg.StreamRetention,
 		ChangeLogMode:   m.cfg.ChangeLogMode,
 		AdaptiveMode:    m.cfg.AdaptiveStorageMode,
+		KeyLocks:        m.cfg.StorageKeyLocks,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("storage: %w", err)

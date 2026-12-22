@@ -29,7 +29,7 @@ import (
 // sequence that was allocated but not yet committed, whatever table committed
 // a later sequence. Writers no longer serialize: they commit concurrently and
 // group-commit through commitLoop/Replicate. Registration never blocks, so the
-// primary-key lock order (ascending atomicMu shards) is the only lock order.
+// primary-key lock order (ascending stripe or key hash) is the only lock order.
 
 // ErrReadUnavailable is returned when a stream read cannot establish its
 // consistency point before the caller's context ends. It is retryable; the
