@@ -14,8 +14,6 @@ import (
 // or delete the other partition's item instead of corrupting it.
 var ErrKeyCollision = errors.New("cefas/storage: partition key hash collision")
 
-var errStopVisit = errors.New("stop visit")
-
 // AnyPKType makes ItemPKMatches compare the partition key bytes only. It is
 // for callers that hold the untyped bytes of an index pointer; the primary
 // row those bytes address was itself written through a typed check.
@@ -37,18 +35,25 @@ func ItemPKMatches(item types.Item, pkName string, pkType types.AttrType, pk []b
 // EncodedItemPKMatches is ItemPKMatches over the encoded item form, so
 // read paths that return raw bytes do not have to materialize the item.
 func EncodedItemPKMatches(data []byte, pkName string, pkType types.AttrType, pk []byte) (bool, error) {
-	match := false
-	err := VisitItem(data, func(name string, value types.AttributeValue) error {
-		if name != pkName {
-			return nil
-		}
-		match = pkValueMatches(value, pkType, pk)
-		return errStopVisit
-	})
-	if err != nil && !errors.Is(err, errStopVisit) {
-		return false, err
+	t, got, ok, err := EncodedKeyAttr(data, pkName)
+	return ok && (pkType == AnyPKType || t == pkType) && bytes.Equal(got, pk), err
+}
+
+// EncodedKeyAttr returns the type and the canonical bytes (see
+// AttrCanonicalBytes) of one attribute of an encoded item without
+// allocating. ok is false when the item does not have the attribute, or has
+// it with a type that cannot be a key. value aliases data.
+func EncodedKeyAttr(data []byte, name string) (t types.AttrType, value []byte, ok bool, err error) {
+	enc, err := findAttr(data, name)
+	if enc == nil || err != nil {
+		return t, nil, false, err
 	}
-	return match, nil
+	switch t = types.AttrType(enc[0]); t {
+	case types.AttrS, types.AttrN, types.AttrB:
+		value, _, err = readLenBytes(enc[1:])
+		return t, value, err == nil, err
+	}
+	return t, nil, false, nil
 }
 
 func pkValueMatches(av types.AttributeValue, pkType types.AttrType, pk []byte) bool {

@@ -1,9 +1,8 @@
 package pebble
 
 import (
-	"bytes"
 	"fmt"
-	"sort"
+	"slices"
 	"strings"
 
 	"github.com/CefasDb/cefasdb/internal/storage"
@@ -132,76 +131,33 @@ func (d *DB) memoryGet(table string, key []byte) ([]byte, bool) {
 	return append([]byte(nil), v...), true
 }
 
-func (d *DB) memoryScan(table string, lower, upper []byte, limit int) ([]types.Item, error) {
+// memoryVisit is visitRowsCtx over the in-memory copy of a table. Stored
+// rows are replaced, never modified, so they can be visited without a copy
+// and without holding the lock.
+func (d *DB) memoryVisit(table string, lower, upper []byte, desc bool, visit RowVisitor) error {
+	type entry struct {
+		key string
+		row []byte
+	}
+	var rows []entry
+	low, high := string(lower), string(upper)
 	d.memMu.RLock()
-	m := d.memTables[table]
-	if m == nil {
-		d.memMu.RUnlock()
-		return nil, nil
-	}
-	keys := make([]string, 0, len(m))
-	for k := range m {
-		kb := []byte(k)
-		if bytes.Compare(kb, lower) >= 0 && (upper == nil || bytes.Compare(kb, upper) < 0) {
-			keys = append(keys, k)
-		}
-	}
-	sort.Strings(keys)
-	raw := make([][]byte, 0, len(keys))
-	for _, k := range keys {
-		raw = append(raw, append([]byte(nil), m[k]...))
-		if limit > 0 && len(raw) >= limit {
-			break
+	for k, v := range d.memTables[table] {
+		if k >= low && (upper == nil || k < high) {
+			rows = append(rows, entry{k, v})
 		}
 	}
 	d.memMu.RUnlock()
 
-	out := make([]types.Item, 0, len(raw))
-	for i, v := range raw {
-		item, err := storage.DecodeItem(v)
-		if err != nil {
-			return nil, fmt.Errorf("decode memory item %d: %w", i, err)
+	slices.SortFunc(rows, func(a, b entry) int {
+		if desc {
+			a, b = b, a
 		}
-		out = append(out, item)
-	}
-	return out, nil
-}
-
-// memoryScanWith is the streaming counterpart of memoryScan used by
-// ScanTableWith. Snapshots the key set under the read lock so the
-// visit callback can run without holding it (visit may be slow:
-// filter evaluation, network sends, decoding upstream).
-func (d *DB) memoryScanWith(table string, lower, upper []byte, visit func(types.Item) bool) error {
-	d.memMu.RLock()
-	m := d.memTables[table]
-	if m == nil {
-		d.memMu.RUnlock()
-		return nil
-	}
-	keys := make([]string, 0, len(m))
-	values := make([][]byte, 0, len(m))
-	for k, v := range m {
-		kb := []byte(k)
-		if bytes.Compare(kb, lower) >= 0 && (upper == nil || bytes.Compare(kb, upper) < 0) {
-			keys = append(keys, k)
-			values = append(values, append([]byte(nil), v...))
-		}
-	}
-	d.memMu.RUnlock()
-
-	order := make([]int, len(keys))
-	for i := range order {
-		order[i] = i
-	}
-	sort.Slice(order, func(i, j int) bool { return keys[order[i]] < keys[order[j]] })
-
-	for _, idx := range order {
-		item, err := storage.DecodeItem(values[idx])
-		if err != nil {
-			return fmt.Errorf("decode memory item %q: %w", keys[idx], err)
-		}
-		if !visit(item) {
-			return nil
+		return strings.Compare(a.key, b.key)
+	})
+	for _, r := range rows {
+		if more, err := visit([]byte(r.key), r.row); err != nil || !more {
+			return err
 		}
 	}
 	return nil
