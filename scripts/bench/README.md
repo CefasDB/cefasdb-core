@@ -1,5 +1,11 @@
 # Benchmarks
 
+## Full-server RF3 writes
+
+See the [full-server matrix](full-rf3.md) for the three-node A–D comparison
+using the regular gRPC server, synchronous Raft persistence, per-key locking,
+bounded proposal windows, write timers and post-crash checks on all voters.
+
 ## 8-node matrix
 
 `scripts/bench/bench_8node_matrix.sh` is the standard local gate for the
