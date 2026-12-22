@@ -124,6 +124,16 @@ func pbToItem(in map[string]*cefaspb.AttributeValue) (types.Item, error) {
 	return out, nil
 }
 
+// pbKeyType is the type of the partition key in a request key, which the
+// storage checks along with its bytes. pbKeyBytes reports a malformed key.
+func pbKeyType(in map[string]*cefaspb.AttributeValue, ks types.KeySchema) types.AttrType {
+	v, err := pbToAttr(in[ks.PK])
+	if err != nil {
+		return storage.AnyPKType
+	}
+	return v.T
+}
+
 func pbKeyBytes(in map[string]*cefaspb.AttributeValue, ks types.KeySchema) (pk, sk []byte, err error) {
 	pkAttr, ok := in[ks.PK]
 	if !ok {

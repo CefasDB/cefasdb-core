@@ -70,7 +70,7 @@ func TestCollisionReadsDoNotCrossPartitions(t *testing.T) {
 			if _, err := db.GetItem(td.Name, td.KeySchema, attackerKey()); !errors.Is(err, types.ErrItemNotFound) {
 				t.Fatalf("GetItem(attacker) err = %v, want ErrItemNotFound", err)
 			}
-			raw, err := db.GetEncodedItemForKeyCtx(t.Context(), td.Name, td.KeySchema, []byte("attacker"), []byte("1"))
+			raw, err := db.GetEncodedItemForKeyCtx(t.Context(), td.Name, td.KeySchema, types.AttrS, []byte("attacker"), []byte("1"))
 			if !errors.Is(err, types.ErrItemNotFound) {
 				t.Fatalf("GetEncodedItemForKeyCtx(attacker) = %q, %v; want ErrItemNotFound", raw, err)
 			}
