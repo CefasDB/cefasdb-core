@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/CefasDb/cefasdb/internal/storage"
+	"github.com/CefasDb/cefasdb/internal/writestats"
 
 	pebbledb "github.com/cockroachdb/pebble"
 
@@ -110,14 +111,17 @@ func (d *DB) putItemWithNoLane(td types.TableDescriptor, item types.Item, opts P
 			return err
 		}
 	}
+	started := d.writeStats.Start()
 	guard := d.lockPrimaryKey(primaryKey)
 	defer guard.unlock()
+	d.writeStats.Since(writestats.Lock, started)
 	return d.putItemLocked(td, item, opts, primaryKey, pk)
 }
 
 // putItemLocked is the body of a put. The caller holds
 // the primary-key lock and has validated item.
 func (d *DB) putItemLocked(td types.TableDescriptor, item types.Item, opts PutOptions, primaryKey, pk []byte) error {
+	prepared := d.writeStats.Start()
 	// The native-stream reservation is taken immediately before the
 	// sequence allocation below and released after the commit returned.
 	var stream nativeStreamReservation
@@ -131,7 +135,7 @@ func (d *DB) putItemLocked(td types.TableDescriptor, item types.Item, opts PutOp
 		if err := d.checkStoredOwner(primaryKey, td.KeySchema.PK, item[td.KeySchema.PK].T, pk); err != nil {
 			return err
 		}
-		return d.putPrimaryWithoutPrior(td, primaryKey, encoded)
+		return d.putPrimaryWithoutPrior(td, primaryKey, encoded, prepared)
 	}
 
 	cond, err := storage.ParseCondition(opts.Condition)
@@ -218,6 +222,7 @@ func (d *DB) putItemLocked(td types.TableDescriptor, item types.Item, opts PutOp
 			return fmt.Errorf("change log: %w", err)
 		}
 	}
+	d.writeStats.Since(writestats.Prepare, prepared)
 	if err := d.CommitBatch(b); err != nil {
 		return err
 	}
@@ -240,12 +245,13 @@ func (d *DB) putItemCanSkipPrior(td types.TableDescriptor, condition string) boo
 	return !d.shouldAppendChangeRecord(td)
 }
 
-func (d *DB) putPrimaryWithoutPrior(td types.TableDescriptor, primaryKey, encoded []byte) error {
+func (d *DB) putPrimaryWithoutPrior(td types.TableDescriptor, primaryKey, encoded []byte, prepared time.Time) error {
 	b := d.Batch()
 	defer b.Close()
 	if err := b.Set(primaryKey, encoded, nil); err != nil {
 		return fmt.Errorf("batch set primary: %w", err)
 	}
+	d.writeStats.Since(writestats.Prepare, prepared)
 	if err := d.CommitBatch(b); err != nil {
 		return err
 	}
@@ -1067,15 +1073,18 @@ func (d *DB) batchWriteItemImpl(td types.TableDescriptor, ops []BatchOp, checks 
 			return err
 		}
 	}
+	started := d.writeStats.Start()
 	unlock := d.lockPrimaryKeys(append(keys, checkKeys...))
 	defer unlock()
+	d.writeStats.Since(writestats.Lock, started)
+	prepared := d.writeStats.Start()
 	// Reserved at the first sequence allocation below, released after the
 	// commit returned. Native tables never take the skip-prior path (text
 	// indexes disable it), so it needs no reservation.
 	var stream nativeStreamReservation
 	defer stream.done()
 	if len(checks) == 0 && d.batchPutItemsCanSkipPrior(td, ops) {
-		return d.batchPutItemsWithoutPriorImpl(td, ops, bypassRepl)
+		return d.batchPutItemsWithoutPriorImpl(td, ops, bypassRepl, prepared)
 	}
 	snap := d.db.NewSnapshot()
 	defer snap.Close()
@@ -1254,6 +1263,7 @@ func (d *DB) batchWriteItemImpl(td types.TableDescriptor, ops []BatchOp, checks 
 			return fmt.Errorf("op %d: unknown kind %d", i, op.Op)
 		}
 	}
+	d.writeStats.Since(writestats.Prepare, prepared)
 	if err := d.commitBatchMaybeLocal(b, bypassRepl); err != nil {
 		return err
 	}
@@ -1289,10 +1299,12 @@ func (d *DB) batchPutItemsCanSkipPrior(td types.TableDescriptor, ops []BatchOp) 
 }
 
 func (d *DB) batchPutItemsWithoutPrior(td types.TableDescriptor, ops []BatchOp) error {
-	return d.batchPutItemsWithoutPriorImpl(td, ops, false)
+	return d.batchPutItemsWithoutPriorImpl(td, ops, false, d.writeStats.Start())
 }
 
-func (d *DB) batchPutItemsWithoutPriorImpl(td types.TableDescriptor, ops []BatchOp, bypassRepl bool) error {
+func (d *DB) batchPutItemsWithoutPriorImpl(
+	td types.TableDescriptor, ops []BatchOp, bypassRepl bool, prepared time.Time,
+) error {
 	b := d.Batch()
 	defer b.Close()
 	type memDelta struct {
@@ -1330,13 +1342,13 @@ func (d *DB) batchPutItemsWithoutPriorImpl(td types.TableDescriptor, ops []Batch
 			memDeltas = append(memDeltas, memDelta{key: append([]byte(nil), primaryKey...), value: append([]byte(nil), enc...)})
 		}
 	}
+	d.writeStats.Since(writestats.Prepare, prepared)
 	if err := d.commitBatchMaybeLocal(b, bypassRepl); err != nil {
 		return err
 	}
-	if isMemoryTable(td) {
-		for _, delta := range memDeltas {
-			d.memorySet(td.Name, delta.key, delta.value)
-		}
+	// Only memory tables add deltas, and only a successful commit publishes them.
+	for _, delta := range memDeltas {
+		d.memorySet(td.Name, delta.key, delta.value)
 	}
 	return nil
 }

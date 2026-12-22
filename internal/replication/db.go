@@ -11,6 +11,8 @@ import (
 	pebbledb "github.com/cockroachdb/pebble"
 	"github.com/cockroachdb/pebble/vfs"
 	hraft "github.com/hashicorp/raft"
+
+	"github.com/CefasDb/cefasdb/internal/writestats"
 )
 
 // Config configures a raft.DB.
@@ -23,6 +25,8 @@ type Config struct {
 	// QuorumSync waits for the WAL on each voter before acknowledging a
 	// log, term or vote update. Zero preserves the existing storage profile.
 	QuorumSync bool
+	// WriteStats enables optional timers shared by the server's groups.
+	WriteStats *writestats.Recorder
 	// ApplyWindow above one requires synchronous Raft writes. Zero and one
 	// wait for local apply before submitting another merged proposal.
 	ApplyWindow int
@@ -163,8 +167,9 @@ type DB struct {
 }
 
 type applyReq struct {
-	repr []byte
-	done chan error
+	queued time.Time
+	repr   []byte
+	done   chan error
 }
 
 const (
@@ -226,6 +231,7 @@ func Open(ctx context.Context, cfg Config, pdb *pebbledb.DB, raftStores ...*pebb
 	}
 
 	logs, stable := newRaftStores(raftPDB, cfg.QuorumSync)
+	logs.stats = cfg.WriteStats
 	snaps, err := newSnapshotStore(cfg.Path + "/snapshots")
 	if err != nil {
 		return nil, fmt.Errorf("snapshot store: %w", err)
@@ -565,9 +571,15 @@ func (d *DB) Replicate(repr []byte) error {
 	if len(repr) == 0 {
 		return nil
 	}
+	stats := d.cfg.WriteStats
+	start := stats.Start()
+	if stats != nil {
+		defer stats.Since(writestats.Replicate, start)
+	}
 	req := &applyReq{
-		repr: repr,
-		done: make(chan error, 1),
+		queued: start,
+		repr:   repr,
+		done:   make(chan error, 1),
 	}
 	select {
 	case d.applyCh <- req:
@@ -613,7 +625,7 @@ func (d *DB) rejectQueuedApplies() {
 // local completion of earlier entries overlaps the next submission.
 func (d *DB) applyLoop() {
 	defer close(d.applyStopped)
-	window := newApplyWindow(d.cfg.ApplyWindow)
+	window, stats := newApplyWindow(d.cfg.ApplyWindow), d.cfg.WriteStats
 	defer window.close()
 	for {
 		var first *applyReq
@@ -625,6 +637,12 @@ func (d *DB) applyLoop() {
 		}
 
 		ready := drainApplyRequests(first, d.applyCh)
+		if stats != nil {
+			for _, req := range ready {
+				stats.Since(writestats.Queue, req.queued)
+			}
+		}
+		start := stats.Start()
 		repr, reqs := mergeApplyRequests(ready)
 		if len(reqs) == 0 {
 			continue
@@ -643,7 +661,10 @@ func (d *DB) applyLoop() {
 			rejectApplyRequests(reqs, fmt.Errorf("raft apply: encode payload: %w", err))
 			continue
 		}
+		stats.Since(writestats.Merge, start)
+		start = stats.Start()
 		future := d.raft.Apply(cp, d.cfg.applyTimeout())
+		stats.Since(writestats.Submit, start)
 		window.track(future, reqs)
 	}
 }

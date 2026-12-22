@@ -9,6 +9,8 @@ import (
 	pebbledb "github.com/cockroachdb/pebble"
 	codec "github.com/hashicorp/go-msgpack/v2/codec"
 	hraft "github.com/hashicorp/raft"
+
+	"github.com/CefasDb/cefasdb/internal/writestats"
 )
 
 // logStore implements hashicorp/raft.LogStore over Pebble. Entries
@@ -20,6 +22,7 @@ import (
 // no internal locking is needed; multi-write atomicity uses Pebble
 // batches.
 type logStore struct {
+	stats  *writestats.Recorder
 	pebble *pebbledb.DB
 	write  *pebbledb.WriteOptions
 }
@@ -134,6 +137,9 @@ func (s *logStore) StoreLog(log *hraft.Log) error {
 	if err != nil {
 		return err
 	}
+	if s.stats != nil {
+		defer s.stats.Since(writestats.WAL, s.stats.Start())
+	}
 	return s.pebble.Set(logKey(log.Index), enc, s.write)
 }
 
@@ -151,6 +157,9 @@ func (s *logStore) StoreLogs(logs []*hraft.Log) error {
 		if err := b.Set(logKey(log.Index), enc, nil); err != nil {
 			return err
 		}
+	}
+	if s.stats != nil {
+		defer s.stats.Since(writestats.WAL, s.stats.Start())
 	}
 	return b.Commit(s.write)
 }
