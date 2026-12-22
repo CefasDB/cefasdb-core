@@ -7,8 +7,8 @@ type Stmt interface {
 }
 
 // SelectStmt is a SELECT query. The planner inspects WHERE to pick
-// the access path (primary / GSI / spatial), then runs ORDER BY /
-// LIMIT in the executor.
+// the access path (primary / GSI / spatial). ORDER BY sets the direction
+// of that read, and LIMIT ends it.
 type SelectStmt struct {
 	Table     string
 	Columns   []string // nil → SELECT *

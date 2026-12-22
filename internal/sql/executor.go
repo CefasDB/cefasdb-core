@@ -1,6 +1,7 @@
 package sql
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"strconv"
@@ -37,18 +38,21 @@ type MutationHook func(ItemMutation) error
 // Reader is the read surface the SQL executor needs from the storage
 // engine. Six methods over the limit suggested by the project's ISP
 // audit; kept together because each one is a distinct, irreducible
-// query type the executor must dispatch (point, PK range, GSI, spatial,
+// query type the executor must dispatch (point, partition, GSI, spatial,
 // scan). Splitting further would scatter the planner-to-storage
 // vocabulary across many tiny interfaces with no consumer benefit.
+//
+// The Visit forms stream encoded rows, so a SELECT stops reading at its
+// LIMIT and decodes only the columns it uses (see rowSink).
 //
 // Justification: read-side aggregate. Every method operates on items
 // fetched from the same storage namespace; SQL's planner decides which
 // to call based on the parsed statement shape, not on caller identity.
 type Reader interface {
 	GetItem(table string, ks types.KeySchema, key types.Item) (types.Item, error)
-	QueryByPK(table string, ks types.KeySchema, pkAttr types.AttributeValue, limit int) ([]types.Item, error)
-	QueryByPKRange(table string, ks types.KeySchema, pkAttr, skLow, skHigh types.AttributeValue, limit int) ([]types.Item, error)
-	QueryByGSI(td types.TableDescriptor, idxName string, gsiPKVal types.AttributeValue, opts pebble.QueryOptions) ([]types.Item, error)
+	VisitPartition(table string, ks types.KeySchema, pkVal types.AttributeValue, r pebble.KeyRange, visit pebble.RowVisitor) error
+	VisitGSI(td types.TableDescriptor, idxName string, gsiPKVal types.AttributeValue, r pebble.KeyRange, visit pebble.RowVisitor) error
+	VisitTable(table string, visit pebble.RowVisitor) error
 	SpatialQueryItems(td types.TableDescriptor, idxName string, q pebble.SpatialQuery) ([]types.Item, error)
 	ScanTable(table string, limit int) ([]types.Item, error)
 }
@@ -101,8 +105,14 @@ type Executor struct {
 	MutationHook         MutationHook
 }
 
-// Execute dispatches to the plan-specific path.
+// Execute is ExecuteContext without a way to cancel.
 func (e *Executor) Execute(plan Plan) (*Result, error) {
+	return e.ExecuteContext(context.Background(), plan)
+}
+
+// ExecuteContext dispatches to the plan-specific path. Once ctx is done a
+// SELECT stops reading, so a client that gave up leaves no scan behind.
+func (e *Executor) ExecuteContext(ctx context.Context, plan Plan) (*Result, error) {
 	switch p := plan.(type) {
 	case *PlanCreateTable:
 		return e.execCreate(p)
@@ -115,13 +125,13 @@ func (e *Executor) Execute(plan Plan) (*Result, error) {
 	case *PlanDelete:
 		return e.execDelete(p)
 	case *PlanGetItem:
-		return e.execGet(p)
+		return e.execGet(ctx, p)
 	case *PlanQuery:
-		return e.execQuery(p)
+		return e.execQuery(ctx, p)
 	case *PlanScan:
-		return e.execScan(p)
+		return e.execScan(ctx, p)
 	case *PlanSpatial:
-		return e.execSpatial(p)
+		return e.execSpatial(ctx, p)
 	case *PlanANN:
 		return e.execANN(p)
 	case *PlanCreateMaterializedView:
@@ -567,121 +577,53 @@ func formatNumber(f float64) string {
 	return strconv.FormatFloat(f, 'g', -1, 64)
 }
 
-func (e *Executor) execGet(p *PlanGetItem) (*Result, error) {
+func (e *Executor) execGet(ctx context.Context, p *PlanGetItem) (*Result, error) {
 	td, err := e.Catalog.Describe(p.Table)
 	if err != nil {
 		return nil, err
 	}
+	sink := &rowSink{ctx: ctx, count: p.Count, project: p.Project}
 	item, err := e.Storage.GetItem(p.Table, td.KeySchema, p.Key)
+	if errors.Is(err, types.ErrItemNotFound) {
+		return sink.result(nil)
+	}
 	if err != nil {
-		if errors.Is(err, types.ErrItemNotFound) {
-			return &Result{}, nil
-		}
 		return nil, err
 	}
-	return &Result{Rows: []types.Item{item}}, nil
+	_, err = sink.add(item)
+	return sink.result(err)
 }
 
-func (e *Executor) execQuery(p *PlanQuery) (*Result, error) {
-	var (
-		items []types.Item
-		err   error
-	)
-	openLow := p.SKLow.T == types.AttrNull
-	openHigh := p.SKHigh.T == types.AttrNull
-	// LIMIT caps the rows returned, not the rows read. Storage may only
-	// apply it when no later step drops or reorders rows.
-	sourceLimit := p.Limit
-	if p.PostFilter != nil || p.OrderDesc {
-		sourceLimit = 0
+func (e *Executor) execQuery(ctx context.Context, p *PlanQuery) (*Result, error) {
+	sink := &rowSink{ctx: ctx, where: p.PostFilter, count: p.Count, project: p.Project, limit: p.Limit}
+	r := pebble.KeyRange{Low: p.SKLow, High: p.SKHigh, Desc: p.OrderDesc}
+	if p.IndexName != "" {
+		return sink.result(e.Storage.VisitGSI(p.Descriptor, p.IndexName, p.PKValue, r, sink.visit))
 	}
-
-	switch {
-	case p.IndexName != "":
-		items, err = e.Storage.QueryByGSI(p.Descriptor, p.IndexName, p.PKValue, pebble.QueryOptions{
-			SKLow:  p.SKLow,
-			SKHigh: p.SKHigh,
-			Limit:  sourceLimit,
-		})
-	case openLow && openHigh:
-		items, err = e.Storage.QueryByPK(p.Table, p.Descriptor.KeySchema, p.PKValue, sourceLimit)
-	default:
-		items, err = e.Storage.QueryByPKRange(p.Table, p.Descriptor.KeySchema, p.PKValue, p.SKLow, p.SKHigh, sourceLimit)
-	}
-	if err != nil {
-		return nil, err
-	}
-	if p.PostFilter != nil {
-		filtered := items[:0]
-		for _, it := range items {
-			keep, err := EvalBool(p.PostFilter, it, nil)
-			if err != nil {
-				return nil, err
-			}
-			if keep {
-				filtered = append(filtered, it)
-			}
-		}
-		items = filtered
-	}
-	if p.OrderDesc {
-		reverse(items)
-	}
-	if p.Limit > 0 && len(items) > p.Limit {
-		items = items[:p.Limit]
-	}
-	if p.Count {
-		return &Result{AffectedRows: len(items)}, nil
-	}
-	if len(p.Project) > 0 {
-		project(items, p.Project)
-	}
-	return &Result{Rows: items}, nil
+	return sink.result(e.Storage.VisitPartition(p.Table, p.Descriptor.KeySchema, p.PKValue, r, sink.visit))
 }
 
-func (e *Executor) execScan(p *PlanScan) (*Result, error) {
-	sourceLimit := p.Limit
-	if p.Predicate != nil || p.Count {
-		sourceLimit = 0
-	}
-	items, err := e.Storage.ScanTable(p.Table, sourceLimit)
-	if err != nil {
-		return nil, err
-	}
-	if p.Predicate != nil {
-		filtered := items[:0]
-		for _, it := range items {
-			keep, err := EvalBool(p.Predicate, it, nil)
-			if err != nil {
-				return nil, err
-			}
-			if keep {
-				filtered = append(filtered, it)
-			}
-		}
-		items = filtered
-	}
-	if p.Limit > 0 && len(items) > p.Limit {
-		items = items[:p.Limit]
-	}
-	if p.Count {
-		return &Result{AffectedRows: len(items)}, nil
-	}
-	if len(p.Project) > 0 {
-		project(items, p.Project)
-	}
-	return &Result{Rows: items}, nil
+func (e *Executor) execScan(ctx context.Context, p *PlanScan) (*Result, error) {
+	sink := &rowSink{ctx: ctx, where: p.Predicate, count: p.Count, project: p.Project, limit: p.Limit}
+	return sink.result(e.Storage.VisitTable(p.Table, sink.visit))
 }
 
-func (e *Executor) execSpatial(p *PlanSpatial) (*Result, error) {
-	items, err := e.Storage.SpatialQueryItems(p.Descriptor, p.IndexName, p.Query)
+func (e *Executor) execSpatial(ctx context.Context, p *PlanSpatial) (*Result, error) {
+	q := p.Query
+	if p.PostFilter == nil {
+		q.Limit = p.Limit
+	}
+	items, err := e.Storage.SpatialQueryItems(p.Descriptor, p.IndexName, q)
 	if err != nil {
 		return nil, err
 	}
-	if len(p.Project) > 0 {
-		project(items, p.Project)
+	sink := &rowSink{ctx: ctx, where: p.PostFilter, count: p.Count, project: p.Project, limit: p.Limit}
+	for _, item := range items {
+		if more, err := sink.add(item); err != nil || !more {
+			return sink.result(err)
+		}
 	}
-	return &Result{Rows: items}, nil
+	return sink.result(nil)
 }
 
 func (e *Executor) execANN(p *PlanANN) (*Result, error) {
@@ -847,24 +789,8 @@ func (e *Executor) finishANN(p *PlanANN, rows []cquery.TopKResult, op cquery.Dis
 	return &Result{Rows: out}, nil
 }
 
-func reverse(items []types.Item) {
-	for i, j := 0, len(items)-1; i < j; i, j = i+1, j-1 {
-		items[i], items[j] = items[j], items[i]
-	}
-}
-
 func project(items []types.Item, cols []string) {
-	keep := make(map[string]struct{}, len(cols))
-	for _, c := range cols {
-		keep[c] = struct{}{}
-	}
 	for i, it := range items {
-		out := make(types.Item, len(cols))
-		for k, v := range it {
-			if _, ok := keep[k]; ok {
-				out[k] = v
-			}
-		}
-		items[i] = out
+		items[i] = pickColumns(it, cols)
 	}
 }
