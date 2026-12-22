@@ -16,11 +16,43 @@ var ErrKeyCollision = errors.New("cefas/storage: partition key hash collision")
 
 var errStopVisit = errors.New("stop visit")
 
-// ItemPKMatches reports whether item carries partition key bytes pk
-// under attribute pkName. An item without the attribute does not match.
-func ItemPKMatches(item types.Item, pkName string, pk []byte) bool {
+// AnyPKType makes ItemPKMatches compare the partition key bytes only. It is
+// for callers that hold the untyped bytes of an index pointer; the primary
+// row those bytes address was itself written through a typed check.
+const AnyPKType = types.AttrNull
+
+// ItemPKMatches reports whether item carries partition key pk of type
+// pkType under attribute pkName. An item without the attribute does not
+// match. The type matters because the hash and the storage key are built
+// from the untyped canonical bytes: the string "1", the number 1 and the
+// binary "1" address the same storage key.
+func ItemPKMatches(item types.Item, pkName string, pkType types.AttrType, pk []byte) bool {
 	av, ok := item[pkName]
 	if !ok {
+		return false
+	}
+	return pkValueMatches(av, pkType, pk)
+}
+
+// EncodedItemPKMatches is ItemPKMatches over the encoded item form, so
+// read paths that return raw bytes do not have to materialize the item.
+func EncodedItemPKMatches(data []byte, pkName string, pkType types.AttrType, pk []byte) (bool, error) {
+	match := false
+	err := VisitItem(data, func(name string, value types.AttributeValue) error {
+		if name != pkName {
+			return nil
+		}
+		match = pkValueMatches(value, pkType, pk)
+		return errStopVisit
+	})
+	if err != nil && !errors.Is(err, errStopVisit) {
+		return false, err
+	}
+	return match, nil
+}
+
+func pkValueMatches(av types.AttributeValue, pkType types.AttrType, pk []byte) bool {
+	if pkType != AnyPKType && av.T != pkType {
 		return false
 	}
 	got, err := AttrCanonicalBytes(av)
@@ -28,22 +60,4 @@ func ItemPKMatches(item types.Item, pkName string, pk []byte) bool {
 		return false
 	}
 	return bytes.Equal(got, pk)
-}
-
-// EncodedItemPKMatches is ItemPKMatches over the encoded item form, so
-// read paths that return raw bytes do not have to materialize the item.
-func EncodedItemPKMatches(data []byte, pkName string, pk []byte) (bool, error) {
-	match := false
-	err := VisitItem(data, func(name string, value types.AttributeValue) error {
-		if name != pkName {
-			return nil
-		}
-		got, err := AttrCanonicalBytes(value)
-		match = err == nil && bytes.Equal(got, pk)
-		return errStopVisit
-	})
-	if err != nil && !errors.Is(err, errStopVisit) {
-		return false, err
-	}
-	return match, nil
 }
