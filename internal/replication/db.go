@@ -583,54 +583,23 @@ func (d *DB) applyLoop() {
 		case first = <-d.applyCh:
 		}
 
-		merged := d.pebble.NewBatch()
-		if err := merged.SetRepr(append([]byte(nil), first.repr...)); err != nil {
-			first.done <- fmt.Errorf("raft apply: setrepr first: %w", err)
-			_ = merged.Close()
+		ready := drainApplyRequests(first, d.applyCh)
+		repr, reqs := mergeApplyRequests(ready)
+		if len(reqs) == 0 {
 			continue
-		}
-		reqs := []*applyReq{first}
-
-	drain:
-		for len(reqs) < raftMergeBatch {
-			select {
-			case more := <-d.applyCh:
-				tmp := d.pebble.NewBatch()
-				if err := tmp.SetRepr(append([]byte(nil), more.repr...)); err != nil {
-					more.done <- fmt.Errorf("raft apply: setrepr merge: %w", err)
-					_ = tmp.Close()
-					break drain
-				}
-				if err := merged.Apply(tmp, nil); err != nil {
-					more.done <- fmt.Errorf("raft apply: merge: %w", err)
-					_ = tmp.Close()
-					break drain
-				}
-				_ = tmp.Close()
-				reqs = append(reqs, more)
-			default:
-				break drain
-			}
 		}
 
 		// Leadership may have shifted between the IsLeader check and
 		// here; bail out cleanly. Submitters retry against the new
 		// leader through the existing not-leader path.
 		if !d.IsLeader() {
-			_ = merged.Close()
-			for _, r := range reqs {
-				r.done <- ErrNotLeader
-			}
+			rejectApplyRequests(reqs, ErrNotLeader)
 			continue
 		}
 
-		cp, err := d.payloadEncoder.Encode(merged.Repr())
-		_ = merged.Close()
+		cp, err := d.payloadEncoder.encodeOwned(repr)
 		if err != nil {
-			err = fmt.Errorf("raft apply: encode payload: %w", err)
-			for _, r := range reqs {
-				r.done <- err
-			}
+			rejectApplyRequests(reqs, fmt.Errorf("raft apply: encode payload: %w", err))
 			continue
 		}
 		f := d.raft.Apply(cp, d.cfg.applyTimeout())

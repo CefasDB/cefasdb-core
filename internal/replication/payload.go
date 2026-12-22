@@ -80,18 +80,35 @@ func newRaftPayloadEncoder(cfg Config) (*raftPayloadEncoder, error) {
 	}, nil
 }
 
+// Encode returns a payload independent of the caller's mutable bytes.
 func (e *raftPayloadEncoder) Encode(repr []byte) ([]byte, error) {
+	return e.encode(repr, false)
+}
+
+// encodeOwned takes ownership of a freshly merged batch. The raw payload
+// can go straight to Raft even if compression is skipped or ineffective.
+func (e *raftPayloadEncoder) encodeOwned(repr []byte) ([]byte, error) {
+	return e.encode(repr, true)
+}
+
+func (e *raftPayloadEncoder) encode(repr []byte, owned bool) ([]byte, error) {
+	raw := func() []byte {
+		if owned {
+			return repr
+		}
+		return bytes.Clone(repr)
+	}
 	if e == nil {
-		return append([]byte(nil), repr...), nil
+		return raw(), nil
 	}
 	e.rawBytes.Add(uint64(len(repr)))
 	if e.mode != LogCompressionSnappy || len(repr) < e.minBytes {
-		return e.recordRaw(repr), nil
+		return e.recordRaw(raw()), nil
 	}
 
 	now := time.Now()
 	if e.skipCooldown > 0 && now.UnixNano() < e.skipUntilUnixNS.Load() {
-		return e.recordSkipped(repr), nil
+		return e.recordSkipped(raw()), nil
 	}
 
 	compressed := snappy.Encode(nil, repr)
@@ -101,7 +118,7 @@ func (e *raftPayloadEncoder) Encode(repr []byte) ([]byte, error) {
 		if e.skipCooldown > 0 {
 			e.skipUntilUnixNS.Store(now.Add(e.skipCooldown).UnixNano())
 		}
-		return e.recordRaw(repr), nil
+		return e.recordRaw(raw()), nil
 	}
 
 	out := make([]byte, 0, encodedLen)
@@ -115,13 +132,13 @@ func (e *raftPayloadEncoder) Encode(repr []byte) ([]byte, error) {
 func (e *raftPayloadEncoder) recordRaw(repr []byte) []byte {
 	e.encodedBytes.Add(uint64(len(repr)))
 	e.rawPayloads.Add(1)
-	return append([]byte(nil), repr...)
+	return repr
 }
 
 func (e *raftPayloadEncoder) recordSkipped(repr []byte) []byte {
 	e.encodedBytes.Add(uint64(len(repr)))
 	e.skippedPayloads.Add(1)
-	return append([]byte(nil), repr...)
+	return repr
 }
 
 func (e *raftPayloadEncoder) Stats() LogCompressionStats {

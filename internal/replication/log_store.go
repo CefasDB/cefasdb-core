@@ -30,6 +30,15 @@ var (
 	errLogNotFound = hraft.ErrLogNotFound
 
 	msgpackHandle = &codec.MsgpackHandle{}
+	// Large coalesced entries otherwise grow the decoder's byte slice in
+	// 256 KiB increments, copying the prefix each time. Limit the larger
+	// initial allocation to local log reads. Encoding and Raft RPCs keep
+	// their existing handles. Both handles are immutable after first use.
+	largeLogHandle = func() *codec.MsgpackHandle {
+		h := &codec.MsgpackHandle{}
+		h.MaxInitLen = 1 << 20
+		return h
+	}()
 )
 
 func newLogStore(p *pebbledb.DB) *logStore { return &logStore{pebble: p} }
@@ -62,7 +71,11 @@ func encodeLog(log *hraft.Log) ([]byte, error) {
 }
 
 func decodeLog(value []byte, out *hraft.Log) error {
-	dec := codec.NewDecoderBytes(value, msgpackHandle)
+	handle := msgpackHandle
+	if len(value) > 256<<10 {
+		handle = largeLogHandle
+	}
+	dec := codec.NewDecoderBytes(value, handle)
 	if err := dec.Decode(out); err != nil {
 		return fmt.Errorf("decode log: %w", err)
 	}
