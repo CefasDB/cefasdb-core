@@ -80,6 +80,30 @@ func TestReadShardsRequiresCompleteLocalCoverage(t *testing.T) {
 	}
 }
 
+// TestReadShardsLeavesOutShardsWithoutKeys covers a split that is running or was
+// rolled back: the new shard has no key that the others do not have.
+func TestReadShardsLeavesOutShardsWithoutKeys(t *testing.T) {
+	for _, state := range []placement.ShardState{placement.ShardStateCreating, placement.ShardStateDecommissioned} {
+		cat := placement.DefaultPlacement(3, "n1", nil, nil, placement.NodeCapacity{}, placement.PlacementStrategyTokenRange)
+		cat.Shards = append(cat.Shards, placement.ShardPlacement{ID: 3, State: state, Voters: []string{"n1"}})
+		mgr := managerForReadTest(t, cat, "n1")
+		got, err := mgr.ReadShards(0)
+		if err != nil {
+			t.Fatalf("with a %s shard: %v", state, err)
+		}
+		if len(got) != 3 || got[2].ID != 2 {
+			t.Fatalf("with a %s shard: %d shards to read, want the first 3", state, len(got))
+		}
+	}
+
+	// A modulo placement sends keys to every shard, whatever its state.
+	cat := placement.DefaultPlacement(3, "n1", nil, nil, placement.NodeCapacity{}, placement.PlacementStrategyLegacyModulo)
+	cat.Shards[1].State = placement.ShardStateDraining
+	if got, err := managerForReadTest(t, cat, "n1").ReadShards(0); err == nil {
+		t.Fatalf("read %d shards of a modulo placement with one out of service, want an error", len(got))
+	}
+}
+
 func managerForReadTest(t *testing.T, cat placement.PlacementCatalog, selfID string) *Manager {
 	t.Helper()
 	router, err := routing.NewRouterFromCatalog(cat)

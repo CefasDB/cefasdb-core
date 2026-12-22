@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/CefasDb/cefasdb/internal/placement"
@@ -159,6 +160,11 @@ type Manager struct {
 	placementPath string
 	mux           *craft.MuxAcceptor
 	shards        []*Shard
+
+	// refreshMu lets one RefreshPlacement at a time apply what it read;
+	// refreshed is the last placement one read.
+	refreshMu sync.Mutex
+	refreshed atomic.Pointer[[]byte]
 
 	// peerDialer is nil in production (falls back to dialPeerGRPC) and
 	// non-nil in tests that need to swap real gRPC for an in-process
@@ -618,19 +624,19 @@ func (m *Manager) ReadShardForPK(pkBytes []byte, epoch uint64) (*Shard, error) {
 // scatter read. If any logical shard is not replicated locally, a
 // single-node scatter would return partial results, so the call fails.
 func (m *Manager) ReadShards(epoch uint64) ([]*Shard, error) {
+	if err := m.RefreshPlacement(); err != nil {
+		return nil, err
+	}
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	if err := checkRoutingEpoch(epoch, m.cat.Epoch); err != nil {
 		return nil, err
 	}
-	out := make([]*Shard, 0, len(m.shards))
-	for _, sh := range m.shards {
-		if sh == nil {
-			return nil, fmt.Errorf("cluster: routed to missing shard")
-		}
-		if !sh.State.Routable() {
-			return nil, fmt.Errorf("cluster: routed to non-routable shard %d state=%s", sh.ID, sh.State)
-		}
+	out, err := m.ownerShards()
+	if err != nil {
+		return nil, err
+	}
+	for _, sh := range out {
 		if !m.hasLocalReplica(sh) {
 			return nil, &NoLocalReplicaError{
 				NodeID:    m.cfg.SelfID,
@@ -639,9 +645,43 @@ func (m *Manager) ReadShards(epoch uint64) ([]*Shard, error) {
 				NonVoters: append([]string(nil), sh.NonVoters...),
 			}
 		}
+	}
+	return out, nil
+}
+
+// OwnerShards returns the shards that own keys, in ID order: together they
+// have every row. Some may have no replica on this node.
+func (m *Manager) OwnerShards() ([]*Shard, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.ownerShards()
+}
+
+func (m *Manager) ownerShards() ([]*Shard, error) {
+	out := make([]*Shard, 0, len(m.shards))
+	for _, sh := range m.shards {
+		if sh == nil {
+			return nil, fmt.Errorf("cluster: routed to missing shard")
+		}
+		if !sh.State.Routable() {
+			// The routable shards cover the whole token ring (see
+			// placement.ValidatePlacement), so this one owns no key: a split
+			// is still filling it, or it was retired.
+			if m.cat.Strategy == placement.PlacementStrategyTokenRange {
+				continue
+			}
+			return nil, fmt.Errorf("cluster: routed to non-routable shard %d state=%s", sh.ID, sh.State)
+		}
 		out = append(out, sh)
 	}
 	return out, nil
+}
+
+// HasLocalReplica reports whether this node has a replica of the shard.
+func (m *Manager) HasLocalReplica(sh *Shard) bool {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.hasLocalReplica(sh)
 }
 
 func (m *Manager) hasLocalReplica(sh *Shard) bool {
@@ -762,12 +802,19 @@ func (e *StaleRouteError) Error() string {
 
 func (e *StaleRouteError) Is(target error) bool { return target == ErrStaleRoute }
 
-// RefreshPlacement loads a newer placement catalog replicated through
-// shard 0's data store, if one is present locally.
+// RefreshPlacement applies the placement that shard 0 has, which another
+// node may have published: a split or a range move updates only the node
+// that runs it. It is cheap when nothing changed, so a request can call it
+// to route by the current placement.
 func (m *Manager) RefreshPlacement() error {
 	shard0, ok := m.Shard(0)
 	if !ok || shard0 == nil || shard0.Storage == nil {
 		return nil
+	}
+	if last := m.refreshed.Load(); last != nil {
+		if same, err := shard0.Storage.HasValue(placementSystemKey, *last); err != nil || same {
+			return err
+		}
 	}
 	raw, err := shard0.Storage.Get(placementSystemKey)
 	if err == pebble.ErrNotFound {
@@ -776,20 +823,24 @@ func (m *Manager) RefreshPlacement() error {
 	if err != nil {
 		return err
 	}
+
+	m.refreshMu.Lock()
+	defer m.refreshMu.Unlock()
 	cat, err := placement.ParsePlacement(raw)
 	if err != nil {
 		return err
 	}
-	m.mu.RLock()
-	currentEpoch := m.cat.Epoch
-	m.mu.RUnlock()
-	if cat.Epoch <= currentEpoch {
-		return nil
+	// raw may be older than what another call applied meanwhile.
+	if cat.Epoch > m.RoutingEpoch() {
+		if err := m.openMissingShardsForPlacement(context.Background(), cat); err != nil {
+			return err
+		}
+		if err := m.applyPlacement(cat, true); err != nil {
+			return err
+		}
 	}
-	if err := m.openMissingShardsForPlacement(context.Background(), cat); err != nil {
-		return err
-	}
-	return m.applyPlacement(cat, true)
+	m.refreshed.Store(&raw)
+	return nil
 }
 
 // PublishPlacement writes the current catalog through shard 0. In
