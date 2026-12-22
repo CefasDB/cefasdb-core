@@ -93,7 +93,11 @@ func (f *fsm) Snapshot() (hraft.FSMSnapshot, error) {
 // Called by raft on startup or after an install_snapshot RPC.
 func (f *fsm) Restore(rc io.ReadCloser) error {
 	defer rc.Close()
-	if err := readSnapshot(rc, f.pebble); err != nil {
+	err := readSnapshot(rc, f.pebble)
+	if r, ok := f.applier.(interface{ ReloadMemoryTables() }); ok {
+		r.ReloadMemoryTables()
+	}
+	if err != nil {
 		return fmt.Errorf("fsm restore: %w", err)
 	}
 	// The snapshot repopulated the store underneath the applier. Raise its

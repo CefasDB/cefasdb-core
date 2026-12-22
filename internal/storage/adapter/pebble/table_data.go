@@ -29,11 +29,7 @@ func (d *DB) DeleteTableData(table string) error {
 	if err := b.DeleteRange(lower, upper, nil); err != nil {
 		return fmt.Errorf("delete table data: %w", err)
 	}
-	if err := d.CommitBatch(b); err != nil {
-		return err
-	}
-	d.memoryDropTable(table)
-	return nil
+	return d.CommitBatch(b)
 }
 
 // TableHasData reports whether any key is stored under the table.
@@ -46,11 +42,4 @@ func (d *DB) TableHasData(table string) (bool, error) {
 	defer it.Close()
 	found := it.First()
 	return found, it.Error()
-}
-
-func (d *DB) memoryDropTable(table string) {
-	d.memMu.Lock()
-	defer d.memMu.Unlock()
-	delete(d.memTables, table)
-	delete(d.memLoaded, table)
 }

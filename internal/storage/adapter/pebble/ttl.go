@@ -313,7 +313,7 @@ type ttlChunk struct {
 	b        *pebbledb.Batch
 	records  []ChangeRecord
 	recBytes int
-	deleted  [][]byte
+	deleted  uint64
 	stale    uint64
 }
 
@@ -368,7 +368,7 @@ func (sw *ttlSweep) group(ctx context.Context, victims []ttlVictim, keys [][]byt
 			chunk.recBytes += recBytes
 		}
 		if deleted {
-			chunk.deleted = append(chunk.deleted, keys[i])
+			chunk.deleted++
 		} else {
 			chunk.stale++
 		}
@@ -480,19 +480,14 @@ func (sw *ttlSweep) commit(ctx context.Context, chunk *ttlChunk) error {
 	if err != nil {
 		return err
 	}
-	if isMemoryTable(td) {
-		for _, key := range chunk.deleted {
-			db.memoryDelete(td.Name, key)
-		}
-	}
 	db.ttlMu.Lock()
-	db.ttlStatus.Deleted += uint64(len(chunk.deleted))
+	db.ttlStatus.Deleted += chunk.deleted
 	db.ttlStatus.StalePointers += chunk.stale
 	db.ttlMu.Unlock()
 	chunk.b.Reset()
 	chunk.records = chunk.records[:0]
 	chunk.recBytes = 0
-	chunk.deleted = nil
+	chunk.deleted = 0
 	chunk.stale = 0
 	return nil
 }

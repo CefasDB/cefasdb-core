@@ -142,6 +142,7 @@ func (d *DB) AtomicUpdate(td types.TableDescriptor, keyAttrs types.Item, opts At
 		return AtomicResult{}, fmt.Errorf("condition: %w", err)
 	}
 
+	d.memoryKeep(td)
 	guard := d.lockPrimaryKey(primaryKey)
 	defer guard.unlock()
 	// Reserved immediately before the sequence allocation below and
@@ -298,9 +299,6 @@ func (d *DB) AtomicUpdate(td types.TableDescriptor, keyAttrs types.Item, opts At
 	}
 	if err := d.CommitBatch(b); err != nil {
 		return AtomicResult{}, err
-	}
-	if isMemoryTable(td) {
-		d.memorySet(td.Name, primaryKey, encoded)
 	}
 	res := AtomicResult{Item: newItem, OldItem: priorItem, Returned: returned, Created: created}
 	if dedupKey != "" {
