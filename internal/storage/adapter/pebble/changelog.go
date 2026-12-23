@@ -89,6 +89,9 @@ func (d *DB) shouldAppendChangeRecord(td types.TableDescriptor) bool {
 	}
 }
 
+// LogsStreams reports whether the change log has the changes of the tables with a stream.
+func (d *DB) LogsStreams() bool { return d.changeLogMode != ChangeLogModeOff }
+
 func (d *DB) appendChangeRecord(b *pebbledb.Batch, rec ChangeRecord) (ChangeRecord, error) {
 	if rec.Table == "" {
 		return rec, fmt.Errorf("change record table required")

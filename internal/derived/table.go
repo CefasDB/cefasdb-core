@@ -335,6 +335,13 @@ func (t *Table) BasePK(key types.Item) (types.AttributeValue, bool) {
 	return v, ok && v.T != types.AttrN && (t.Keys.PK == t.base.PK || t.Keys.SK == t.base.PK)
 }
 
+// KeysOfBase reports whether the key of a base row tells which row it gives, whatever its
+// other attributes are.
+func (t *Table) KeysOfBase() bool {
+	of := func(name string) bool { return name == "" || name == t.base.PK || name == t.base.SK }
+	return of(t.Keys.PK) && of(t.Keys.SK)
+}
+
 // Bounds returns the bounds of the keys of a partition in a range of sort keys. Within must
 // still accept each row.
 func (t *Table) Bounds(pk types.AttributeValue, r storage.KeyRange) (lower, upper []byte, err error) {
