@@ -179,7 +179,8 @@ func CompareNumbers(a, b string) (int, error) {
 	return order, nil
 }
 
-// shortInteger reads what most numbers are.
+// shortInteger reads what most numbers are: at most 18 digits, so that a few of them add up
+// to an int64.
 func shortInteger(s string) (n int64, ok bool) {
 	digits := s
 	if s != "" && s[0] == '-' {

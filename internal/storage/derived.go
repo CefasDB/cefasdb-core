@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"math/big"
+	"strconv"
 
 	"github.com/CefasDb/cefasdb/pkg/types"
 )
@@ -150,6 +151,18 @@ func ParseNumber(s string) (*big.Rat, error) {
 // AddNumbers returns a + b - c, where an absent number is zero. It is exact, unless one of
 // them is no number, which counts as zero.
 func AddNumbers(a, b, c types.AttributeValue) types.AttributeValue {
+	short := func(v types.AttributeValue) (int64, bool) {
+		if v.T != types.AttrN {
+			return 0, true
+		}
+		return shortInteger(v.N)
+	}
+	x, ok1 := short(a)
+	y, ok2 := short(b)
+	z, ok3 := short(c)
+	if ok1 && ok2 && ok3 {
+		return types.AttributeValue{T: types.AttrN, N: strconv.FormatInt(x+y-z, 10)}
+	}
 	sum := new(big.Rat)
 	for _, term := range []struct {
 		v   types.AttributeValue

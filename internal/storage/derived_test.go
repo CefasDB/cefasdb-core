@@ -2,6 +2,8 @@ package storage
 
 import (
 	"bytes"
+	"math/big"
+	"math/rand/v2"
 	"reflect"
 	"testing"
 
@@ -106,5 +108,44 @@ func TestAddNumbers(t *testing.T) {
 		if got := AddNumbers(c.a, c.b, c.c); !reflect.DeepEqual(got, num(c.want)) {
 			t.Errorf("%v + %v - %v = %v, want %s", c.a, c.b, c.c, got, c.want)
 		}
+	}
+
+	// Integers of any length, however they are written.
+	rng := rand.New(rand.NewPCG(1, 1))
+	integer := func() string {
+		out := []string{"", "", "-", "+"}[rng.IntN(4)]
+		if rng.IntN(4) == 0 {
+			out += "00"
+		}
+		for range 1 + rng.IntN(20) {
+			out += string(rune([]int{'9', '0', '0' + rng.IntN(10)}[rng.IntN(3)]))
+		}
+		return out
+	}
+	value := func(s string) *big.Int {
+		n, ok := new(big.Int).SetString(s, 10)
+		if !ok {
+			t.Fatal(s)
+		}
+		return n
+	}
+	for range 20000 {
+		a, b, c := integer(), integer(), integer()
+		want := value(a)
+		want.Add(want, value(b)).Sub(want, value(c))
+		if got := AddNumbers(num(a), num(b), num(c)); got.T != types.AttrN || got.N != want.String() {
+			t.Fatalf("%s + %s - %s = %v, want %s", a, b, c, got, want)
+		}
+	}
+}
+
+func BenchmarkAddNumbers(b *testing.B) {
+	for _, n := range []string{"12", "0.5"} {
+		b.Run(n, func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				AddNumbers(num("7"), num(n), types.AttributeValue{})
+			}
+		})
 	}
 }
