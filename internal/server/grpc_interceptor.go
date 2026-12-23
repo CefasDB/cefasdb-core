@@ -12,6 +12,7 @@ import (
 	"google.golang.org/grpc/status"
 
 	"github.com/CefasDb/cefasdb/internal/auth"
+	cefaspb "github.com/CefasDb/cefasdb/pkg/protocol"
 )
 
 // AuthInterceptor returns gRPC unary and stream interceptors that
@@ -23,7 +24,10 @@ import (
 // On successful authentication the request context carries the same
 // *identitymw.Claims the HTTP middleware uses, so the gRPC handlers
 // call the shared auth.RequireAnyScope path with no special casing.
-func AuthInterceptor(v *auth.Validator, skipMethods map[string]bool) (grpc.UnaryServerInterceptor, grpc.StreamServerInterceptor) {
+//
+// The methods of the service Replica are for the other nodes, and check no
+// scopes. If the nodes share a token, only a call with that can use them.
+func AuthInterceptor(v *auth.Validator, peers auth.PeerToken, skipMethods map[string]bool) (grpc.UnaryServerInterceptor, grpc.StreamServerInterceptor) {
 	if v == nil {
 		// Dev mode: identity routines short-circuit. Returning nil
 		// interceptors lets the gRPC server skip the middleware
@@ -37,6 +41,12 @@ func AuthInterceptor(v *auth.Validator, skipMethods map[string]bool) (grpc.Unary
 		md, ok := metadata.FromIncomingContext(ctx)
 		if !ok {
 			return nil, status.Error(codes.Unauthenticated, "missing metadata")
+		}
+		if peers != "" && strings.HasPrefix(method, "/"+cefaspb.Replica_ServiceDesc.ServiceName+"/") {
+			if peers.In(md) {
+				return ctx, nil
+			}
+			return nil, status.Error(codes.Unauthenticated, "this method is for the nodes of the cluster, with the same identity.peerToken")
 		}
 		token, err := extractBearerFromMD(md)
 		if err != nil {

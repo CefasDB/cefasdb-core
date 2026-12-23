@@ -115,6 +115,9 @@ type Config struct {
 		Issuer    string        `yaml:"issuer"`
 		Audience  string        `yaml:"audience"`
 		ClockSkew time.Duration `yaml:"clockSkew"`
+		// PeerToken is a secret that all nodes share. With identity on, a node
+		// takes calls of the others only if they send it.
+		PeerToken string `yaml:"peerToken"`
 	} `yaml:"identity"`
 	Tracing struct {
 		Endpoint   string  `yaml:"endpoint"`
@@ -382,6 +385,7 @@ func ApplyEnv(cfg *Config) error {
 	cfg.Identity.Issuer = str("IDENTITY_ISSUER", cfg.Identity.Issuer)
 	cfg.Identity.Audience = str("IDENTITY_AUDIENCE", cfg.Identity.Audience)
 	cfg.Identity.ClockSkew = dur("IDENTITY_CLOCK_SKEW", cfg.Identity.ClockSkew)
+	cfg.Identity.PeerToken = str("IDENTITY_PEER_TOKEN", cfg.Identity.PeerToken)
 
 	cfg.Tracing.Endpoint = str("TRACING_ENDPOINT", cfg.Tracing.Endpoint)
 	cfg.Tracing.Insecure = boolean("TRACING_INSECURE", cfg.Tracing.Insecure)

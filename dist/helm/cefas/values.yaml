@@ -180,6 +180,12 @@ identity:
   jwksUrl: ""
   issuer: ""
   audience: ""
+  # A Secret with a random value that the database pods send when they call each
+  # other. With jwksUrl and several pods it is needed: without it the pods refuse
+  # each other, so they cannot build views and global indexes, nor read the
+  # shards that they do not have.
+  peerTokenSecretName: ""
+  peerTokenSecretKey: token
 
 # Optional OTLP/gRPC tracing collector.
 tracing:

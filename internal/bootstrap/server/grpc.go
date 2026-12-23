@@ -12,6 +12,7 @@ import (
 
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials"
+	"google.golang.org/grpc/credentials/insecure"
 
 	"github.com/CefasDb/cefasdb/internal/auth"
 	apiserver "github.com/CefasDb/cefasdb/internal/server"
@@ -21,31 +22,16 @@ import (
 // interceptors (if a validator is configured) + TLS / mTLS credentials
 // when cert paths are supplied. quota may be nil — when non-nil it
 // is wired into the chain after ServiceLevelInterceptor so per-SL
-// caps (#499) can short-circuit before handlers run.
-func BuildGRPCOpts(v *auth.Validator, certPath, keyPath, caBundle string, quota *apiserver.SLQuotaController) ([]grpc.ServerOption, error) {
+// caps (#499) can short-circuit before handlers run. peers is the
+// token that the other nodes send, if they have one.
+func BuildGRPCOpts(v *auth.Validator, peers auth.PeerToken, certPath, keyPath, caBundle string, quota *apiserver.SLQuotaController) ([]grpc.ServerOption, error) {
 	var opts []grpc.ServerOption
 
-	if certPath != "" || keyPath != "" {
-		if certPath == "" || keyPath == "" {
-			return nil, fmt.Errorf("both -tls-cert and -tls-key must be set together")
-		}
-		cert, err := tls.LoadX509KeyPair(certPath, keyPath)
-		if err != nil {
-			return nil, fmt.Errorf("load tls cert: %w", err)
-		}
-		tlsCfg := &tls.Config{Certificates: []tls.Certificate{cert}}
-		if caBundle != "" {
-			caPEM, err := os.ReadFile(caBundle)
-			if err != nil {
-				return nil, fmt.Errorf("read mtls ca: %w", err)
-			}
-			pool := x509.NewCertPool()
-			if !pool.AppendCertsFromPEM(caPEM) {
-				return nil, fmt.Errorf("mtls ca bundle has no PEM certs")
-			}
-			tlsCfg.ClientCAs = pool
-			tlsCfg.ClientAuth = tls.RequireAndVerifyClientCert
-		}
+	tlsCfg, err := tlsConfig(certPath, keyPath, caBundle)
+	if err != nil {
+		return nil, err
+	}
+	if tlsCfg != nil {
 		opts = append(opts, grpc.Creds(credentials.NewTLS(tlsCfg)))
 	}
 
@@ -70,7 +56,7 @@ func BuildGRPCOpts(v *auth.Validator, certPath, keyPath, caBundle string, quota 
 			"/grpc.reflection.v1alpha.ServerReflection/ServerReflectionInfo": true,
 			"/cefas.v1.Cefas/ClusterStatus":                                  true,
 		}
-		authUnary, authStream := apiserver.AuthInterceptor(v, skip)
+		authUnary, authStream := apiserver.AuthInterceptor(v, peers, skip)
 		if authUnary != nil {
 			unaryChain = append(unaryChain, authUnary)
 		}
@@ -82,4 +68,52 @@ func BuildGRPCOpts(v *auth.Validator, certPath, keyPath, caBundle string, quota 
 	opts = append(opts, grpc.ChainUnaryInterceptor(unaryChain...))
 	opts = append(opts, grpc.ChainStreamInterceptor(streamChain...))
 	return opts, nil
+}
+
+// PeerDialOptions returns the options for calls to the other nodes. Their
+// gRPC ports have the same settings as the one of this node: without a CA
+// bundle, the CA of their certificates must be one of the system.
+func PeerDialOptions(peers auth.PeerToken, certPath, keyPath, caBundle string) ([]grpc.DialOption, error) {
+	tlsCfg, err := tlsConfig(certPath, keyPath, caBundle)
+	if err != nil {
+		return nil, err
+	}
+	creds := insecure.NewCredentials()
+	if tlsCfg != nil {
+		creds = credentials.NewTLS(tlsCfg)
+	}
+	opts := []grpc.DialOption{grpc.WithTransportCredentials(creds)}
+	if peers != "" {
+		opts = append(opts, grpc.WithPerRPCCredentials(peers))
+	}
+	return opts, nil
+}
+
+// tlsConfig returns nil without a certificate. With a CA bundle, both sides
+// of a connection need a certificate of one of its CAs.
+func tlsConfig(certPath, keyPath, caBundle string) (*tls.Config, error) {
+	if certPath == "" && keyPath == "" {
+		return nil, nil
+	}
+	if certPath == "" || keyPath == "" {
+		return nil, fmt.Errorf("both -tls-cert and -tls-key must be set together")
+	}
+	cert, err := tls.LoadX509KeyPair(certPath, keyPath)
+	if err != nil {
+		return nil, fmt.Errorf("load tls cert: %w", err)
+	}
+	cfg := &tls.Config{Certificates: []tls.Certificate{cert}}
+	if caBundle != "" {
+		caPEM, err := os.ReadFile(caBundle)
+		if err != nil {
+			return nil, fmt.Errorf("read mtls ca: %w", err)
+		}
+		pool := x509.NewCertPool()
+		if !pool.AppendCertsFromPEM(caPEM) {
+			return nil, fmt.Errorf("mtls ca bundle has no PEM certs")
+		}
+		cfg.ClientCAs, cfg.RootCAs = pool, pool
+		cfg.ClientAuth = tls.RequireAndVerifyClientCert
+	}
+	return cfg, nil
 }

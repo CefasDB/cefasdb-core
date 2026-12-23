@@ -13,6 +13,8 @@ import (
 	"sync/atomic"
 	"time"
 
+	"google.golang.org/grpc"
+
 	"github.com/CefasDb/cefasdb/internal/placement"
 	craft "github.com/CefasDb/cefasdb/internal/replication"
 	"github.com/CefasDb/cefasdb/internal/routing"
@@ -145,6 +147,9 @@ type Config struct {
 	// when cross-shard fan-in is not configured.
 	PeerGRPCAddrs map[string]string
 
+	// PeerDialOptions are those for calls to PeerGRPCAddrs. nil: neither TLS nor a token.
+	PeerDialOptions []grpc.DialOption
+
 	// NodeCapacity is advisory metadata recorded in the placement
 	// catalog for this node. Zero values default to weight=1.
 	NodeCapacity placement.NodeCapacity
@@ -212,9 +217,8 @@ type Manager struct {
 	closeOnce  sync.Once
 	closeErr   error
 
-	// peerDialer is nil in production (falls back to dialPeerGRPC) and
-	// non-nil in tests that need to swap real gRPC for an in-process
-	// connection.
+	// peerDialer is nil in production and non-nil in tests that need to
+	// swap real gRPC for an in-process connection.
 	peerDialer peerDialer
 
 	// peerWriters caches one *grpc.ClientConn per peer SelfID for the

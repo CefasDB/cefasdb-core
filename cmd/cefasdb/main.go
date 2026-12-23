@@ -348,6 +348,15 @@ func main() {
 	)
 
 	if cfg.Cluster.Shards > 0 {
+		peerOpts, err := bootstrapserver.PeerDialOptions(auth.PeerToken(cfg.Identity.PeerToken), cfg.GRPC.TLSCertPath, cfg.GRPC.TLSKeyPath, cfg.GRPC.MTLSCAPath)
+		if err != nil {
+			logger.Error("grpc options for peers", "err", err)
+			os.Exit(1)
+		}
+		if cfg.Identity.JwksURL != "" && cfg.Identity.PeerToken == "" && len(cfg.Cluster.GRPCPeers) > 1 {
+			logger.Warn("the nodes refuse each other's calls: identity auth is on, and identity.peerToken (CEFAS_IDENTITY_PEER_TOKEN) is not set. " +
+				"Views and global indexes cannot be built, and shards on other nodes cannot be read")
+		}
 		mgr, err = cluster.Open(context.Background(), cluster.Config{
 			QuorumSync:                    *raftQuorumSync,
 			ApplyWindow:                   *raftWindow,
@@ -360,6 +369,7 @@ func main() {
 			Peers:                         cfg.Cluster.Peers,
 			PeerHTTPAddrs:                 cfg.Cluster.HTTPPeers,
 			PeerGRPCAddrs:                 cfg.Cluster.GRPCPeers,
+			PeerDialOptions:               peerOpts,
 			Bootstrap:                     cfg.Cluster.Bootstrap,
 			FsyncOnCommit:                 cfg.Storage.FsyncOnCommit,
 			StorageProfile:                cfg.Storage.Profile,
@@ -624,7 +634,7 @@ func main() {
 		// effect on the next request.
 		slQuota := server.NewSLQuotaController(cat, nil)
 		cat.OnServiceLevelChanged(slQuota.Invalidate)
-		opts, err := bootstrapserver.BuildGRPCOpts(validator, cfg.GRPC.TLSCertPath, cfg.GRPC.TLSKeyPath, cfg.GRPC.MTLSCAPath, slQuota)
+		opts, err := bootstrapserver.BuildGRPCOpts(validator, auth.PeerToken(cfg.Identity.PeerToken), cfg.GRPC.TLSCertPath, cfg.GRPC.TLSKeyPath, cfg.GRPC.MTLSCAPath, slQuota)
 		if err != nil {
 			logger.Error("grpc opts", "err", err)
 			os.Exit(1)

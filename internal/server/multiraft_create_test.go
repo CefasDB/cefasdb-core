@@ -6,6 +6,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -33,6 +34,7 @@ type multiRaftServerNode struct {
 	server   *server.GRPCServer
 	http     *http.ServeMux
 	log      *recentLog
+	guards   []grpc.ServerOption // of the gRPC port
 
 	// See peerStream. One that is older does not know ChangePart either.
 	older   atomic.Bool
@@ -140,14 +142,14 @@ func (n *multiRaftServerNode) serveGRPC(t *testing.T) (stop func()) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	srv := grpc.NewServer(grpc.StreamInterceptor(func(srv any, stream grpc.ServerStream, _ *grpc.StreamServerInfo, handler grpc.StreamHandler) error {
+	srv := grpc.NewServer(append(slices.Clone(n.guards), grpc.StreamInterceptor(func(srv any, stream grpc.ServerStream, _ *grpc.StreamServerInfo, handler grpc.StreamHandler) error {
 		return handler(srv, &peerStream{ServerStream: stream, node: n})
 	}), grpc.UnaryInterceptor(func(ctx context.Context, req any, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {
 		if n.older.Load() && info.FullMethod == cefaspb.Replica_ChangePart_FullMethodName {
 			return nil, status.Error(codes.Unimplemented, "unknown method ChangePart")
 		}
 		return handler(ctx, req)
-	}))
+	}))...)
 	cefaspb.RegisterCefasServer(srv, n.server)
 	cefaspb.RegisterReplicaServer(srv, n.server)
 	go func() { _ = srv.Serve(ln) }()

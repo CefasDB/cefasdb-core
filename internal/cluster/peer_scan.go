@@ -19,14 +19,8 @@ import (
 )
 
 // peerDialer is overridable so tests can swap real gRPC dials for an
-// in-process bufconn or a fake. Production uses dialPeerGRPC.
+// in-process bufconn or a fake.
 type peerDialer func(ctx context.Context, addr string) (*grpc.ClientConn, error)
-
-func dialPeerGRPC(ctx context.Context, addr string) (*grpc.ClientConn, error) {
-	return grpc.NewClient(addr,
-		grpc.WithTransportCredentials(insecure.NewCredentials()),
-	)
-}
 
 // partHeader is the gRPC header that asks a peer for a part of a shard. A peer of
 // an older version ignores it and sends all the rows it has.
@@ -192,5 +186,9 @@ func (m *Manager) dialer() peerDialer {
 	if m.peerDialer != nil {
 		return m.peerDialer
 	}
-	return dialPeerGRPC
+	opts := m.cfg.PeerDialOptions
+	if opts == nil {
+		opts = []grpc.DialOption{grpc.WithTransportCredentials(insecure.NewCredentials())}
+	}
+	return func(_ context.Context, addr string) (*grpc.ClientConn, error) { return grpc.NewClient(addr, opts...) }
 }

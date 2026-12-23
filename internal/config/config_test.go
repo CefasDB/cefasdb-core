@@ -118,6 +118,7 @@ raftIdentity:
 identity:
   jwksUrl: https://tikti.example.com/jwks.json
   clockSkew: 45s
+  peerToken: from-the-file
 metrics:
   hotspotBuckets: 16
   hotspotWriteThreshold: 42
@@ -153,8 +154,12 @@ backupScheduler:
 	if cfg.Cluster.Peers["n2"] != "10.0.0.2:9100" {
 		t.Fatalf("peer map lost: %+v", cfg.Cluster.Peers)
 	}
-	if cfg.Identity.ClockSkew != 45*time.Second {
-		t.Fatalf("clock skew = %v", cfg.Identity.ClockSkew)
+	if cfg.Identity.ClockSkew != 45*time.Second || cfg.Identity.PeerToken != "from-the-file" {
+		t.Fatalf("identity config not loaded: %+v", cfg.Identity)
+	}
+	t.Setenv("CEFAS_IDENTITY_PEER_TOKEN", "from-the-environment")
+	if err := config.ApplyEnv(&cfg); err != nil || cfg.Identity.PeerToken != "from-the-environment" {
+		t.Fatalf("the token of the environment is not used: %+v, %v", cfg.Identity, err)
 	}
 	if cfg.Lifecycle.ShutdownGracePeriod != 20*time.Second || cfg.Lifecycle.DrainDelay != 1500*time.Millisecond || cfg.Lifecycle.LeadershipTransferTimeout != 4*time.Second {
 		t.Fatalf("lifecycle config not loaded: %+v", cfg.Lifecycle)

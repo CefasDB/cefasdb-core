@@ -1,17 +1,29 @@
 package server
 
 import (
+	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/pem"
+	"io"
 	"math/big"
+	"net"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"testing"
 	"time"
+
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+
+	"github.com/CefasDb/cefasdb/internal/auth"
+	cefaspb "github.com/CefasDb/cefasdb/pkg/protocol"
 )
 
 // TestBuildGRPCOpts_NoTLS_NoValidator verifies the happy "plaintext,
@@ -19,7 +31,7 @@ import (
 // level interceptor still gets wired (always-on for #489), so we
 // expect the two interceptor-chain options.
 func TestBuildGRPCOpts_NoTLS_NoValidator(t *testing.T) {
-	opts, err := BuildGRPCOpts(nil, "", "", "", nil)
+	opts, err := BuildGRPCOpts(nil, "", "", "", "", nil)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -30,10 +42,10 @@ func TestBuildGRPCOpts_NoTLS_NoValidator(t *testing.T) {
 
 // TestBuildGRPCOpts_TLSMissingKey rejects half-configured TLS.
 func TestBuildGRPCOpts_TLSMissingKey(t *testing.T) {
-	if _, err := BuildGRPCOpts(nil, "cert.pem", "", "", nil); err == nil {
+	if _, err := BuildGRPCOpts(nil, "", "cert.pem", "", "", nil); err == nil {
 		t.Fatalf("expected error when key path is empty")
 	}
-	if _, err := BuildGRPCOpts(nil, "", "key.pem", "", nil); err == nil {
+	if _, err := BuildGRPCOpts(nil, "", "", "key.pem", "", nil); err == nil {
 		t.Fatalf("expected error when cert path is empty")
 	}
 }
@@ -43,7 +55,7 @@ func TestBuildGRPCOpts_TLSMissingKey(t *testing.T) {
 func TestBuildGRPCOpts_InvalidCertPath(t *testing.T) {
 	dir := t.TempDir()
 	bogus := filepath.Join(dir, "missing.pem")
-	if _, err := BuildGRPCOpts(nil, bogus, bogus, "", nil); err == nil {
+	if _, err := BuildGRPCOpts(nil, "", bogus, bogus, "", nil); err == nil {
 		t.Fatalf("expected error for missing cert/key files")
 	}
 }
@@ -53,7 +65,7 @@ func TestBuildGRPCOpts_InvalidCertPath(t *testing.T) {
 // the cert-loading / option-assembly section.
 func TestBuildGRPCOpts_TLS(t *testing.T) {
 	certPath, keyPath := writeSelfSignedCert(t)
-	opts, err := BuildGRPCOpts(nil, certPath, keyPath, "", nil)
+	opts, err := BuildGRPCOpts(nil, "", certPath, keyPath, "", nil)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -66,7 +78,7 @@ func TestBuildGRPCOpts_TLS(t *testing.T) {
 // cert as the client CA bundle to keep the test hermetic.
 func TestBuildGRPCOpts_MTLS(t *testing.T) {
 	certPath, keyPath := writeSelfSignedCert(t)
-	opts, err := BuildGRPCOpts(nil, certPath, keyPath, certPath, nil)
+	opts, err := BuildGRPCOpts(nil, "", certPath, keyPath, certPath, nil)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -83,8 +95,73 @@ func TestBuildGRPCOpts_MTLS_BadCABundle(t *testing.T) {
 	if err := os.WriteFile(bad, []byte("not a pem block"), 0o600); err != nil {
 		t.Fatalf("write bad ca: %v", err)
 	}
-	if _, err := BuildGRPCOpts(nil, certPath, keyPath, bad, nil); err == nil {
+	if _, err := BuildGRPCOpts(nil, "", certPath, keyPath, bad, nil); err == nil {
 		t.Fatalf("expected error for non-PEM ca bundle")
+	}
+}
+
+// TestPeerDialOptions calls a node as another one with the same settings does.
+func TestPeerDialOptions(t *testing.T) {
+	cert, key := writeSelfSignedCert(t)
+	otherCert, otherKey := writeSelfSignedCert(t)
+	type settings struct {
+		peers         auth.PeerToken
+		cert, key, ca string
+	}
+	for name, c := range map[string]struct {
+		node, caller settings
+		want         codes.Code
+	}{
+		"neither TLS nor a token": {settings{}, settings{}, codes.Unimplemented},
+		"a token":                 {settings{peers: "secret"}, settings{peers: "secret"}, codes.Unimplemented},
+		"TLS on both sides":       {settings{"secret", cert, key, cert}, settings{"secret", cert, key, cert}, codes.Unimplemented},
+		"no token":                {settings{"secret", cert, key, cert}, settings{"", cert, key, cert}, codes.Unauthenticated},
+		"no TLS":                  {settings{"secret", cert, key, cert}, settings{peers: "secret"}, codes.Unavailable},
+		"a node of others":        {settings{"secret", cert, key, cert}, settings{"secret", otherCert, otherKey, cert}, codes.Unavailable},
+		"calls to others":         {settings{"secret", cert, key, cert}, settings{"secret", cert, key, otherCert}, codes.Unavailable},
+		"a CA nobody knows":       {settings{"secret", cert, key, ""}, settings{"secret", cert, key, ""}, codes.Unavailable},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var validator *auth.Validator
+			if c.node.peers != "" {
+				keys := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { _, _ = io.WriteString(w, `{"keys":[]}`) }))
+				defer keys.Close()
+				var err error
+				if validator, err = auth.NewValidator(auth.Config{JwksURL: keys.URL, Issuer: "i", Audience: "a"}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			opts, err := BuildGRPCOpts(validator, c.node.peers, c.node.cert, c.node.key, c.node.ca, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			srv := grpc.NewServer(opts...)
+			cefaspb.RegisterReplicaServer(srv, cefaspb.UnimplementedReplicaServer{})
+			ln, err := net.Listen("tcp", "127.0.0.1:0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			go func() { _ = srv.Serve(ln) }()
+			defer srv.Stop()
+
+			dial, err := PeerDialOptions(c.caller.peers, c.caller.cert, c.caller.key, c.caller.ca)
+			if err != nil {
+				t.Fatal(err)
+			}
+			conn, err := grpc.NewClient(ln.Addr().String(), dial...)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer conn.Close()
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			if _, err := cefaspb.NewReplicaClient(conn).ReadPart(ctx, &cefaspb.ReadPartRequest{}); status.Code(err) != c.want {
+				t.Errorf("the call ends with %v, want %v", err, c.want)
+			}
+		})
+	}
+	if _, err := PeerDialOptions("", cert, "", ""); err == nil {
+		t.Error("a certificate without a key is accepted")
 	}
 }
 
@@ -105,6 +182,7 @@ func writeSelfSignedCert(t *testing.T) (string, string) {
 		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth, x509.ExtKeyUsageClientAuth},
 		BasicConstraintsValid: true,
 		IsCA:                  true,
+		IPAddresses:           []net.IP{net.IPv4(127, 0, 0, 1)},
 	}
 	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &priv.PublicKey, priv)
 	if err != nil {
