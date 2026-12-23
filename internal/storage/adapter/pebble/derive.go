@@ -431,7 +431,7 @@ func (r *derivedRows) addTo(b *pebbledb.Batch) (err error) {
 // no bound, in key order or backwards. visit is like a RowVisitor.
 func (r PartReader) VisitDerived(ctx context.Context, t *derived.Table, lower, upper []byte, desc bool, visit func(key []byte, row storage.Derived) (more bool, err error)) error {
 	prefix, end := storage.PrefixDerived(t.Name)
-	s := scan{lower: prefix, upper: end, desc: desc, gets: len(t.Sums) > 0}
+	s := scan{lower: prefix, upper: end, desc: desc, gets: len(t.Sums) > 0, between: r.between}
 	if lower != nil {
 		s.lower = storage.KeyDerived(t.Name, lower)
 	}
@@ -462,6 +462,9 @@ func (r PartReader) VisitDerived(ctx context.Context, t *derived.Table, lower, u
 	})
 	if err == nil {
 		_, err = merge.End()
+	}
+	if err == nil && r.between != nil {
+		err = r.between()
 	}
 	return err
 }

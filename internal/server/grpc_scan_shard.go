@@ -31,9 +31,14 @@ func (s *GRPCServer) ScanShard(req *cefaspb.ScanShardRequest, stream cefaspb.Rep
 		return err
 	}
 	var failed error
-	err = partOf(sh.Storage, part).ScanTableWithCtx(ctx, req.GetTable(), func(item types.Item) bool {
-		failed = stream.Send(&cefaspb.Item{Attributes: itemToPB(item)})
-		return failed == nil
+	out := sender{stream: stream}
+	send := func() error {
+		failed = out.send()
+		return failed
+	}
+	err = partOf(sh.Storage, part).Between(send).ScanTableWithCtx(ctx, req.GetTable(), func(item types.Item) bool {
+		out.add(item)
+		return true
 	})
 	if failed != nil {
 		return failed

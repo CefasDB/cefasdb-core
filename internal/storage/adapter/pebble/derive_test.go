@@ -1206,3 +1206,53 @@ func TestSweepAfterAnotherTTL(t *testing.T) {
 		}
 	}
 }
+
+// TestBetween reads for a visitor that keeps the rows until they are taken. When a read ends,
+// no row may be left with it, whether the visitor wanted them all or not. The read ends with
+// what the one that takes them says.
+func TestBetween(t *testing.T) {
+	db, cat := openDeriving(t)
+	tables := testDerived(types.Derivation{Created: 1, Generation: 1, Built: 1}, true)
+	cat.set(1, tables...)
+	inMemory := types.TableDescriptor{Name: "memory", KeySchema: eventsTable.KeySchema, StorageClass: types.StorageClassMemory}
+	for i := range 40 {
+		item := event(fmt.Sprintf("%02d", i), fmt.Sprintf("%02d", i%20), "1")
+		putEvents(t, db, item)
+		if err := db.PutItemWith(inMemory, item, PutOptions{}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	type read func(r PartReader, visit func() (more bool)) error
+	table := func(name string) read {
+		return func(r PartReader, visit func() bool) error {
+			return r.VisitTableCtx(context.Background(), name, func(_, _ []byte) (bool, error) { return visit(), nil })
+		}
+	}
+	rows := map[string]int{"events": 40, "memory": 40, "all": 40, "newest": 20, "totals": 20, "owners": 40}
+	reads := map[string]read{"events": table("events"), "memory": table("memory")}
+	for _, d := range tables {
+		reads[d.Name] = func(r PartReader, visit func() bool) error {
+			return r.VisitDerived(context.Background(), d, nil, nil, false, func([]byte, storage.Derived) (bool, error) { return visit(), nil })
+		}
+	}
+	for name, read := range reads {
+		for _, want := range []int{1, 7, rows[name]} {
+			kept, taken := 0, 0
+			err := read(db.Owned().Between(func() error {
+				taken += kept
+				kept = 0
+				return nil
+			}), func() bool {
+				kept++
+				return taken+kept < want
+			})
+			if err != nil || taken != want || kept != 0 {
+				t.Errorf("%s: %d rows are taken and %d left, want %d; %v", name, taken, kept, want, err)
+			}
+		}
+		full := errors.New("no more room")
+		if err := read(db.Owned().Between(func() error { return full }), func() bool { return true }); !errors.Is(err, full) {
+			t.Errorf("%s: the read ends with %v, want %v", name, err, full)
+		}
+	}
+}

@@ -25,8 +25,9 @@ import (
 
 // ordered is a read of rows in the order of their keys.
 type ordered struct {
-	desc   bool
-	within placement.TokenRange // of the base rows
+	desc    bool
+	within  placement.TokenRange // of the base rows
+	between func() error         // or nil: see pebble.PartReader.Between; not always after the last row
 
 	// A materialized view or a global index, and the bounds of the keys, or nil.
 	table        *derived.Table
@@ -121,7 +122,7 @@ func (q ordered) firstPage(part pebble.Part, parts, limit int) int {
 // about how many rows visit takes: it reads few more. A strong read has every earlier write.
 func (c *core) visitInOrder(ctx context.Context, q ordered, limit int, strong bool, visit partVisitor) error {
 	if c.manager == nil {
-		return q.visit(ctx, c.db.Owned(), visit) // the handler has seen to a strong read
+		return q.visit(ctx, c.db.Owned().Between(q.between), visit) // the handler has seen to a strong read
 	}
 	size := firstPageRows
 	page := func(pebble.Part) int { return size }
@@ -172,6 +173,11 @@ func (c *core) visitInOrder(ctx context.Context, q ordered, limit int, strong bo
 		}
 		if more, err = end(); err != nil || !more || last == nil {
 			return err
+		}
+		if q.between != nil {
+			if err := q.between(); err != nil {
+				return err
+			}
 		}
 		q = q.after(last)
 		n := min(limit-visited, maxPageRows) // one part can have them all

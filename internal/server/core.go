@@ -146,18 +146,28 @@ func (c *core) visitTable(ctx context.Context, table string, visit pebble.RowVis
 			return false, err
 		}
 		return visit(nil, row)
-	})
+	}, func() error { return nil })
 }
 
 // scanTable is visitTable for decoded rows.
 func (c *core) scanTable(ctx context.Context, table string, visit func(types.Item) (more bool, err error)) error {
-	return c.eachRow(ctx, table, func(key, row []byte) (bool, error) {
+	return c.sendTable(ctx, table, visit, func() error { return nil })
+}
+
+// sendTable is scanTable for a visitor that keeps the rows until send takes them to somebody
+// who can be slow: see pebble.PartReader.Between.
+func (c *core) sendTable(ctx context.Context, table string, visit func(types.Item) (more bool, err error), send func() error) error {
+	err := c.eachRow(ctx, table, func(key, row []byte) (bool, error) {
 		item, err := storage.DecodeItem(row)
 		if err != nil {
 			return false, fmt.Errorf("decode at key %q: %w", key, err)
 		}
 		return visit(item)
-	}, visit)
+	}, visit, send)
+	if err != nil {
+		return err
+	}
+	return send()
 }
 
 // allItems returns every item of a table.
@@ -173,9 +183,9 @@ func (c *core) allItems(ctx context.Context, table string) (out []types.Item, er
 // visitor itself could look like one of the read, which would then run again.
 var errStopped = errors.New("the visitor failed")
 
-func (c *core) eachRow(ctx context.Context, table string, stored pebble.RowVisitor, decoded func(types.Item) (bool, error)) error {
+func (c *core) eachRow(ctx context.Context, table string, stored pebble.RowVisitor, decoded func(types.Item) (bool, error), between func() error) error {
 	if t, ok := c.view(table); ok {
-		return c.visitDerived(ctx, t, nil, ordered{}, 0, false, func(key []byte, row storage.Derived) (bool, error) { return stored(key, row.Row) })
+		return c.visitDerived(ctx, t, nil, ordered{between: between}, 0, false, func(key []byte, row storage.Derived) (bool, error) { return stored(key, row.Row) })
 	}
 	var failed error
 	done := false
@@ -187,6 +197,10 @@ func (c *core) eachRow(ctx context.Context, table string, stored pebble.RowVisit
 		return more, err
 	}
 	local := func(ctx context.Context, r pebble.PartReader) error {
+		r = r.Between(func() error {
+			_, err := take(!done, between())
+			return err
+		})
 		return r.VisitTableCtx(ctx, table, func(key, row []byte) (bool, error) { return take(stored(key, row)) })
 	}
 	var err error
@@ -217,7 +231,11 @@ func (c *core) eachRow(ctx context.Context, table string, stored pebble.RowVisit
 				if !part.Has(storage.TokenForPK(pk)) {
 					return true, nil
 				}
-				return take(decoded(item))
+				more, err := take(decoded(item))
+				if err != nil {
+					return false, err
+				}
+				return take(more, between())
 			})
 			if err != nil && failed == nil && !cluster.Moving(err) && ctx.Err() == nil {
 				err = status.Errorf(codes.Unavailable, "peer scan shard %d: %v", sh.ID, err)

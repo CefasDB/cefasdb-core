@@ -662,8 +662,9 @@ func (s *GRPCServer) Scan(req *cefaspb.ScanRequest, stream cefaspb.Cefas_ScanSer
 	}
 	limit := int(req.GetLimit())
 
-	sent := 0
-	err = s.scanTable(ctx, req.GetTable(), func(it types.Item) (bool, error) {
+	found := 0
+	out := sender{stream: stream}
+	err = s.sendTable(ctx, req.GetTable(), func(it types.Item) (bool, error) {
 		if !cond.IsZero() {
 			ok, err := cond.Evaluate(it, binds)
 			if err != nil {
@@ -673,13 +674,31 @@ func (s *GRPCServer) Scan(req *cefaspb.ScanRequest, stream cefaspb.Cefas_ScanSer
 				return true, nil
 			}
 		}
-		if err := stream.Send(&cefaspb.Item{Attributes: itemToPB(it)}); err != nil {
-			return false, err
-		}
-		sent++
-		return limit <= 0 || sent < limit, nil
-	})
+		out.add(it)
+		found++
+		return limit <= 0 || found < limit, nil
+	}, out.send)
 	return mapWriteMutationErr(err)
+}
+
+// sender keeps rows for a client or a peer. A visitor must not send them itself: see
+// pebble.PartReader.Between.
+type sender struct {
+	stream interface{ Send(*cefaspb.Item) error }
+	rows   []types.Item
+}
+
+func (s *sender) add(row types.Item) { s.rows = append(s.rows, row) }
+
+func (s *sender) send() error {
+	for _, row := range s.rows {
+		if err := s.stream.Send(&cefaspb.Item{Attributes: itemToPB(row)}); err != nil {
+			return err
+		}
+	}
+	clear(s.rows)
+	s.rows = s.rows[:0]
+	return nil
 }
 
 func (s *GRPCServer) SpatialQuery(req *cefaspb.SpatialQueryRequest, stream cefaspb.Cefas_SpatialQueryServer) error {

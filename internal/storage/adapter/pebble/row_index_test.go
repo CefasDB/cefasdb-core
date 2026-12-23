@@ -695,7 +695,7 @@ func TestIndexOfAPart(t *testing.T) {
 				requireLockTestSuccess(t, db.PutItemWith(td, movableRow(idIn(true, i), 0, 1), PutOptions{}))
 			}
 			made := &testIndexes{t: t}
-			reader := PartReader{db, part}
+			reader := PartReader{db: db, part: part}
 			expect := func(what string, want []string, wantErr error) {
 				t.Helper()
 				if got, err := made.query(reader, desc); !errors.Is(err, wantErr) || err == nil && !slices.Equal(got, want) {

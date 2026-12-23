@@ -34,24 +34,36 @@ func (d *DB) VisitTableCtx(ctx context.Context, table string, visit RowVisitor) 
 // PartReader reads some partitions of a store. A read fails with ErrNotOwner or
 // ErrLoading, before it visits any row, if the store does not have them all.
 type PartReader struct {
-	db   *DB
-	part *Part // nil: those that the store owns
+	db      *DB
+	part    *Part        // nil: those that the store owns
+	between func() error // see Between
 }
 
 // Part returns a reader of some partitions.
-func (d *DB) Part(part Part) PartReader { return PartReader{d, &part} }
+func (d *DB) Part(part Part) PartReader { return PartReader{db: d, part: &part} }
 
 // Owned returns a reader of all the partitions that the store owns.
 func (d *DB) Owned() PartReader { return PartReader{db: d} }
+
+// Between returns a reader of tables and views for a visitor that keeps rows, as to send them
+// to a client, and do, which takes them. do can wait for the client: it runs when the read
+// holds no worker of the read lane. A visitor that waited itself would keep a worker, so some
+// clients that stop reading would stop every other read. do runs again after the last row.
+func (r PartReader) Between(do func() error) PartReader {
+	r.between = do
+	return r
+}
 
 // VisitTableCtx streams the rows of a table in key order.
 func (r PartReader) VisitTableCtx(ctx context.Context, table string, visit RowVisitor) error {
 	lower, upper := storage.PrefixPrimaryAll(table)
 	var mine *Part
-	return r.db.visitRowsCtx(ctx, table, lower, upper, false, func(before owned) (err error) {
+	s := scan{lower: lower, upper: upper, between: r.between}
+	s.owner = func(before owned) (err error) {
 		mine, err = r.db.checkPart(before, r.part)
 		return err
-	}, func(key, row []byte) (bool, error) {
+	}
+	return r.db.visitRowsCtx(ctx, table, s, func(key, row []byte) (bool, error) {
 		if mine != nil {
 			if token, ok := storage.PrimaryTokenFromKey(key); !ok || !mine.Has(token) {
 				return true, nil
@@ -84,7 +96,7 @@ func (d *DB) visitPartitionCtx(ctx context.Context, table string, ks types.KeySc
 		return fmt.Errorf("SK %q: %w", ks.SK, err)
 	}
 	owner := func(before owned) error { return d.checkOwner(before, lower) }
-	return d.visitRowsCtx(ctx, table, lower, upper, r.Desc, owner, func(key, row []byte) (bool, error) {
+	return d.visitRowsCtx(ctx, table, scan{lower: lower, upper: upper, desc: r.Desc, owner: owner}, func(key, row []byte) (bool, error) {
 		// The bucket is pk_hash8, which a colliding partition key shares.
 		if ks.PK != "" {
 			ok, err := storage.EncodedItemPKMatches(row, ks.PK, pkVal.T, pk)
@@ -99,29 +111,16 @@ func (d *DB) visitPartitionCtx(ctx context.Context, table string, ks types.KeySc
 	})
 }
 
-// visitRowsCtx streams the visible primary rows in [lower, upper), from the
-// last key to the first when desc is set. owner is that of a scan.
-func (d *DB) visitRowsCtx(ctx context.Context, table string, lower, upper []byte, desc bool, owner func(owned) error, visit RowVisitor) error {
+// visitRowsCtx streams the visible primary rows of a scan.
+func (d *DB) visitRowsCtx(ctx context.Context, table string, s scan, visit RowVisitor) error {
 	if d.memoryHasTable(table) {
-		return d.runReadCtx(ctx, func() error {
-			before := d.own()
-			rows := d.memorySorted(table, lower, upper, desc)
-			if err := owner(before); err != nil {
-				return err
-			}
-			for _, r := range rows {
-				if more, err := visit([]byte(r.key), r.row); err != nil || !more {
-					return err
-				}
-			}
-			return nil
-		})
+		return d.iterateMemory(ctx, table, s, visit)
 	}
 	td, err := d.visibilityDescriptor(table)
 	if err != nil {
 		return err
 	}
-	return d.iterate(ctx, scan{lower: lower, upper: upper, desc: desc, owner: owner}, func(_ pebbledb.Reader, key, row []byte) (bool, error) {
+	return d.iterate(ctx, s, func(_ pebbledb.Reader, key, row []byte) (bool, error) {
 		if td.TTLAttribute != "" {
 			item, err := storage.DecodeItemAttrs(row, []string{td.TTLAttribute})
 			if err != nil {
@@ -298,7 +297,8 @@ type scan struct {
 	gets         bool // the visitor reads other keys too
 	// owner says whether the store had the rows of the scan. It runs once the
 	// scan has its snapshot, and before the first visit.
-	owner func(before owned) error
+	owner   func(before owned) error
+	between func() error // see PartReader.Between
 }
 
 // iterate calls visit for each key of a scan. It takes turns in the read lane,
@@ -311,10 +311,9 @@ func (d *DB) iterate(ctx context.Context, s scan, visit func(snap pebbledb.Reade
 		return s.owner(d.own()) // a client can ask for that, but Pebble does not take it
 	}
 	var (
-		snap  pebbledb.Reader = d.db
-		it    *pebbledb.Iterator
-		next  func() bool
-		valid bool
+		snap pebbledb.Reader = d.db
+		it   *pebbledb.Iterator
+		next func() bool
 	)
 	defer func() {
 		if it != nil {
@@ -324,7 +323,58 @@ func (d *DB) iterate(ctx context.Context, s scan, visit func(snap pebbledb.Reade
 			snap.Close()
 		}
 	}()
-	for done := false; !done; {
+	return d.inTurns(ctx, s.between, func() (more bool, err error) {
+		if it == nil {
+			before := d.own()
+			if s.gets {
+				snap = d.db.NewSnapshot()
+			}
+			if it, err = snap.NewIter(&pebbledb.IterOptions{LowerBound: s.lower, UpperBound: s.upper}); err != nil {
+				return false, err
+			}
+			if err := s.owner(before); err != nil {
+				return false, err
+			}
+			if s.desc {
+				next, more = it.Prev, it.Last()
+			} else {
+				next, more = it.Next, it.First()
+			}
+		} else {
+			more = next()
+		}
+		if !more {
+			return false, it.Error()
+		}
+		return visit(snap, it.Key(), it.Value())
+	})
+}
+
+// iterateMemory is iterate for the rows of a table that is in memory.
+func (d *DB) iterateMemory(ctx context.Context, table string, s scan, visit RowVisitor) error {
+	var rows []memRow
+	begun := false
+	return d.inTurns(ctx, s.between, func() (more bool, err error) {
+		if !begun {
+			begun = true
+			before := d.own()
+			rows = d.memorySorted(table, s.lower, s.upper, s.desc)
+			if err := s.owner(before); err != nil {
+				return false, err
+			}
+		}
+		if len(rows) == 0 {
+			return false, nil
+		}
+		row := rows[0]
+		rows = rows[1:]
+		return visit([]byte(row.key), row.row)
+	})
+}
+
+// inTurns calls step in the read lane until it wants no more, and between after each turn.
+func (d *DB) inTurns(ctx context.Context, between func() error, step func() (more bool, err error)) error {
+	for more := true; more; {
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
@@ -333,38 +383,20 @@ func (d *DB) iterate(ctx context.Context, s scan, visit func(snap pebbledb.Reade
 		default:
 		}
 		err := d.runReadCtx(ctx, func() (err error) {
-			if it == nil {
-				before := d.own()
-				if s.gets {
-					snap = d.db.NewSnapshot()
-				}
-				if it, err = snap.NewIter(&pebbledb.IterOptions{LowerBound: s.lower, UpperBound: s.upper}); err != nil {
-					return err
-				}
-				if err := s.owner(before); err != nil {
-					return err
-				}
-				if s.desc {
-					next, valid = it.Prev, it.Last()
-				} else {
-					next, valid = it.Next, it.First()
-				}
-			}
 			start := time.Now()
-			for n := 1; valid; n++ {
-				if more, err := visit(snap, it.Key(), it.Value()); err != nil || !more {
-					done = true
+			for n := 1; ; n++ {
+				if more, err = step(); err != nil || !more {
 					return err
 				}
-				valid = next()
 				if n%16 == 0 && time.Since(start) > readTurn {
 					runtime.Gosched()
 					return nil
 				}
 			}
-			done = true
-			return it.Error()
 		})
+		if err == nil && between != nil {
+			err = between()
+		}
 		if err != nil {
 			return err
 		}
