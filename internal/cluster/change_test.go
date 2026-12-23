@@ -229,3 +229,27 @@ func TestVoterChangesKeepTheEpochsInStep(t *testing.T) {
 		t.Error("added a voter to a shard that does not exist")
 	}
 }
+
+// TestCloseWaitsForBackgroundWork: the refresh of a view is work of the store of shard 0
+// that also reads the others. None may close under it.
+func TestCloseWaitsForBackgroundWork(t *testing.T) {
+	m := openShards(t, 4)
+	shards := m.Shards()
+	ended := shards[0].Storage.Go(func(ctx context.Context) {
+		<-ctx.Done()
+		time.Sleep(50 * time.Millisecond) // the end of a page
+		for _, sh := range shards {
+			if _, err := sh.Storage.ScanTable("events", 0); err != nil {
+				t.Errorf("shard %d: %v", sh.ID, err)
+			}
+		}
+	})
+	if err := m.Close(); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-ended:
+	default:
+		t.Error("the work goes on after the close")
+	}
+}

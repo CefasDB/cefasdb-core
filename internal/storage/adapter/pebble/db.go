@@ -369,7 +369,9 @@ func (d *DB) Go(work func(ctx context.Context)) (ended <-chan struct{}) {
 	return done
 }
 
-func (d *DB) endBackground() {
+// EndBackground ends the work of Go, as Close does. Work that also uses other stores
+// must end before any of those closes.
+func (d *DB) EndBackground() {
 	d.background.mu.Lock()
 	d.background.end()
 	d.background.mu.Unlock()
@@ -380,7 +382,7 @@ func (d *DB) Close() error {
 	if d == nil || d.db == nil {
 		return nil
 	}
-	d.endBackground()
+	d.EndBackground()
 	close(d.stopCh)
 	<-d.stopped
 	d.stopRetentionLoop()

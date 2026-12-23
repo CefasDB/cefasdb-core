@@ -643,6 +643,13 @@ func (m *Manager) Close() error {
 		m.background.Wait()
 		m.changing <- struct{}{} // wait for the change that is running, and let no other start
 		shards := m.Shards()
+		var working sync.WaitGroup
+		for _, sh := range shards {
+			if sh.Storage != nil { // its work may use the other shards
+				working.Go(sh.Storage.EndBackground)
+			}
+		}
+		working.Wait()
 		errs := make([]error, len(shards))
 		var closing sync.WaitGroup
 		for i, sh := range shards {
