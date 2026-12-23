@@ -154,7 +154,7 @@ type DB struct {
 	raftPebble     *pebbledb.DB
 	raft           *hraft.Raft
 	fsm            *fsm
-	trans          hraft.Transport
+	trans          *transport
 	cfg            Config
 	publisher      *Publisher
 	snapshotStore  hraft.SnapshotStore
@@ -253,18 +253,18 @@ func Open(ctx context.Context, cfg Config, pdb *pebbledb.DB, raftStores ...*pebb
 	d.fsm = newFSM(pdb, cfg.CommittedApplier)
 	d.snapshotStore = snaps
 
-	var t hraft.Transport
+	t := &transport{}
 	if cfg.StreamLayer != nil {
 		// Multi-Raft: a shared MuxAcceptor provided this shard's
 		// StreamLayer. NewNetworkTransport drives raft's wire
 		// protocol on top.
-		t = transport{hraft.NewNetworkTransport(cfg.StreamLayer, 3, 10*time.Second, asWriter(logOutput))}
+		t.NetworkTransport = hraft.NewNetworkTransport(cfg.StreamLayer, 3, 10*time.Second, asWriter(logOutput))
 	} else {
 		tcp, err := hraft.NewTCPTransport(cfg.BindAddr, nil, 3, 10*time.Second, asWriter(logOutput))
 		if err != nil {
 			return nil, fmt.Errorf("tcp transport: %w", err)
 		}
-		t = transport{tcp}
+		t.NetworkTransport = tcp
 	}
 	d.trans = t
 
@@ -363,7 +363,7 @@ func (d *DB) Close() error {
 			return fmt.Errorf("raft shutdown: %w", err)
 		}
 	}
-	if closer, ok := d.trans.(interface{ Close() error }); ok {
+	if closer := d.trans; closer != nil {
 		_ = closer.Close()
 	}
 	<-d.applyStopped
@@ -533,8 +533,35 @@ func (d *DB) RemoveServer(id string, timeout time.Duration) error {
 	return f.Error()
 }
 
+// ErrFollowerBehind means that a node cannot take over the lead now. The leader goes
+// on, without any effect of the attempt.
+var ErrFollowerBehind = errors.New("cefas/raft: the node does not answer, or lacks too much of the log to lead")
+
+// ErrTransferFailed means that a node did not take over the lead, which it should have.
+var ErrTransferFailed = errors.New("cefas/raft: the node did not take over the lead")
+
+// maxTransferLag is how many log entries a follower may lack to get the lead.
+const maxTransferLag = 1024
+
+// CanLead returns nil if a follower has told this leader that it has nearly all of the
+// log, so that it could take over now, or an ErrFollowerBehind.
+func (d *DB) CanLead(id string) error {
+	f, last := d.trans.follower(hraft.ServerID(id)), d.raft.LastIndex()
+	if f.term == d.Term() && !f.fails && f.has+maxTransferLag >= last {
+		return nil
+	}
+	return fmt.Errorf("%w: %s confirmed entry %d of %d in term %d", ErrFollowerBehind, id, f.has, last, f.term)
+}
+
 // TransferLeadership asks the local leader to hand leadership to the
 // supplied voter. It is a no-op when the requested target is this node.
+//
+// Meanwhile the leader refuses writes and strong reads. If the other node does not
+// take over, an ErrTransferFailed, that should end after the election timeout. But
+// hashicorp/raft (1.7.3) can go on for as long as it pauses after failures of the
+// replication to that node, 10 s and more, or sends it a snapshot. So the transfer begins
+// only once the node CanLead, which the leader may hear a moment after an election or
+// after the node has started. Until then the leader goes on as usual.
 func (d *DB) TransferLeadership(id, addr string, timeout time.Duration) error {
 	if d == nil || d.raft == nil {
 		return fmt.Errorf("raft: not initialised")
@@ -548,9 +575,29 @@ func (d *DB) TransferLeadership(id, addr string, timeout time.Duration) error {
 	if !d.IsLeader() {
 		return ErrNotLeader
 	}
+	wait := timeout
+	if timeout <= 0 {
+		wait = d.cfg.election()
+	}
+	until := time.Now().Add(wait)
+	for err := d.CanLead(id); err != nil; err = d.CanLead(id) {
+		if !d.IsLeader() {
+			return ErrNotLeader
+		}
+		if time.Now().After(until) {
+			return err
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
 	done := make(chan error, 1)
 	go func() {
-		done <- d.raft.LeadershipTransferToServer(hraft.ServerID(id), hraft.ServerAddress(addr)).Error()
+		err := d.raft.LeadershipTransferToServer(hraft.ServerID(id), hraft.ServerAddress(addr)).Error()
+		if err != nil {
+			err = fmt.Errorf("%w: %s: %v", ErrTransferFailed, id, err)
+			// It must confirm something before the next attempt.
+			d.trans.setFollower(hraft.ServerID(id), follower{term: d.Term(), fails: true})
+		}
+		done <- err
 	}()
 	if timeout <= 0 {
 		return <-done
@@ -558,8 +605,8 @@ func (d *DB) TransferLeadership(id, addr string, timeout time.Duration) error {
 	select {
 	case err := <-done:
 		return err
-	case <-time.After(timeout):
-		return fmt.Errorf("raft: leadership transfer to %s timed out after %s", id, timeout)
+	case <-time.After(time.Until(until)):
+		return fmt.Errorf("%w: %s, after %s", ErrTransferFailed, id, timeout)
 	}
 }
 

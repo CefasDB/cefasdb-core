@@ -8,38 +8,35 @@ import (
 	"time"
 
 	"github.com/CefasDb/cefasdb/internal/placement"
+	craft "github.com/CefasDb/cefasdb/internal/replication"
 )
 
 const (
 	leaderHintReconcileWindow   = 30 * time.Second
 	leaderHintReconcileInterval = 250 * time.Millisecond
 	leaderHintTransferTimeout   = 5 * time.Second
-	// A shard refuses writes while its leader tries to hand over the lead, for the
-	// election timeout if the other node is down. So there are only a few attempts
-	// to give the leads back after a handover.
-	leaderHintReturnWindow = 3 * time.Second
 )
 
 // startLeaderHintReconciliation applies the leader hints of some shards, all of
 // them if there are none, until each has its hinted leader or the window ends.
-func (m *Manager) startLeaderHintReconciliation(window time.Duration, shards ...uint32) {
+func (m *Manager) startLeaderHintReconciliation(shards ...uint32) {
 	if len(m.hintedShards(shards)) == 0 {
 		return
 	}
 	m.background.Go(func() {
-		ctx, cancel := context.WithTimeout(m.ctx, window)
+		ctx, cancel := context.WithTimeout(m.ctx, leaderHintReconcileWindow)
 		defer cancel()
-		ticker := time.NewTicker(leaderHintReconcileInterval)
-		defer ticker.Stop()
-		for {
-			_ = m.applyLeaderHints(ctx, shards)
+		for pause := leaderHintReconcileInterval; ; {
+			if err := m.applyLeaderHints(ctx, shards); errors.Is(err, craft.ErrTransferFailed) {
+				pause *= 2 // the shard took no writes for as long as the attempt
+			}
 			if m.leaderHintsSatisfied(shards) {
 				return
 			}
 			select {
 			case <-ctx.Done():
 				return
-			case <-ticker.C:
+			case <-time.After(pause):
 			}
 		}
 	})
@@ -73,11 +70,24 @@ func (m *Manager) applyLeaderHints(ctx context.Context, shards []uint32) error {
 			errs = append(errs, fmt.Errorf("shard %d: leader hint %q has no raft address", sh.ID, sh.LeaderHint))
 			continue
 		}
-		if err := sh.Raft.TransferLeadership(sh.LeaderHint, addr, leaderHintTransferTimeout); err != nil {
-			errs = append(errs, fmt.Errorf("shard %d: transfer leadership to %q: %w", sh.ID, sh.LeaderHint, err))
+		if err := giveLead(sh, sh.LeaderHint, addr); err != nil {
+			errs = append(errs, err)
 		}
 	}
 	return errors.Join(errs...)
+}
+
+// giveLead transfers the lead of a shard, unless the other node cannot take it now. The
+// callers try again later: other shards need not wait.
+func giveLead(sh *Shard, to, addr string) error {
+	err := sh.Raft.CanLead(to)
+	if err == nil {
+		err = sh.Raft.TransferLeadership(to, addr, leaderHintTransferTimeout)
+	}
+	if err != nil {
+		return fmt.Errorf("shard %d: transfer leadership to %q: %w", sh.ID, to, err)
+	}
+	return nil
 }
 
 // hintedShards returns those of some shards, or of all if there are none, that have
@@ -113,9 +123,9 @@ func (m *Manager) gatherLeads(n *int) (moving []uint32) {
 		if sh.Raft == nil || !sh.Raft.IsLeader() || to == m.cfg.SelfID {
 			return
 		}
-		if err := sh.Raft.TransferLeadership(to, leaderHintRaftAddr(v.cat, to), leaderHintTransferTimeout); err != nil {
+		if err := giveLead(sh, to, leaderHintRaftAddr(v.cat, to)); err != nil {
 			*n++
-			fmt.Fprintf(m.cfg.LogOutput, "cluster: shard %d: transfer leadership to %q: %v\n", sh.ID, to, err)
+			fmt.Fprintf(m.cfg.LogOutput, "cluster: %v\n", err)
 		}
 	}
 	leader := leaderOf(shard0)

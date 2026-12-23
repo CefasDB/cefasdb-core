@@ -159,7 +159,7 @@ func (m *Manager) followShard0(ctx context.Context) {
 		if now := m.gatherLeads(&attempts); now != nil {
 			moving, again = now, time.After(followRetry<<min(attempts, 4))
 		} else if moving != nil {
-			m.startLeaderHintReconciliation(leaderHintReturnWindow, moving...)
+			m.startLeaderHintReconciliation(moving...)
 			moving, attempts = nil, 0
 		}
 		select {

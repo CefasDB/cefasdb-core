@@ -25,7 +25,7 @@ func TestPipelineWithoutAReader(t *testing.T) {
 			rpc.Respond(&hraft.AppendEntriesResponse{Success: false}, nil)
 		}
 	}()
-	p, err := transport{leader}.AppendEntriesPipeline("follower", follower.LocalAddr())
+	p, err := (&transport{NetworkTransport: leader}).AppendEntriesPipeline("follower", follower.LocalAddr())
 	if err != nil {
 		t.Fatal(err)
 	}

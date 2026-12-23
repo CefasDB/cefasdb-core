@@ -1,0 +1,113 @@
+package replication
+
+import (
+	"io"
+	"sync"
+
+	hraft "github.com/hashicorp/raft"
+)
+
+// transport is a network transport that remembers what the followers have, and whose
+// pipelines do not get stuck.
+type transport struct {
+	*hraft.NetworkTransport
+
+	mu        sync.Mutex
+	followers map[hraft.ServerID]follower
+}
+
+// follower is what a follower last told the leader of a term.
+type follower struct {
+	term  uint64
+	has   uint64 // the last log entry that it confirmed
+	fails bool   // it did not answer, or refused, or needs a snapshot
+}
+
+func (t *transport) follower(id hraft.ServerID) follower {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.followers[id]
+}
+
+func (t *transport) setFollower(id hraft.ServerID, f follower) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.followers == nil {
+		t.followers = make(map[hraft.ServerID]follower)
+	}
+	t.followers[id] = f
+}
+
+func (t *transport) answered(id hraft.ServerID, req *hraft.AppendEntriesRequest, ok bool) {
+	f := follower{term: req.Term, has: req.PrevLogEntry, fails: !ok}
+	if n := len(req.Entries); n > 0 {
+		f.has = req.Entries[n-1].Index
+	}
+	if ok && f.has == 0 {
+		return // a heartbeat: it does not say what the follower has
+	}
+	t.setFollower(id, f)
+}
+
+func (t *transport) AppendEntries(id hraft.ServerID, target hraft.ServerAddress, req *hraft.AppendEntriesRequest, resp *hraft.AppendEntriesResponse) error {
+	err := t.NetworkTransport.AppendEntries(id, target, req, resp)
+	t.answered(id, req, err == nil && resp.Success)
+	return err
+}
+
+func (t *transport) InstallSnapshot(id hraft.ServerID, target hraft.ServerAddress, req *hraft.InstallSnapshotRequest, resp *hraft.InstallSnapshotResponse, data io.Reader) error {
+	t.setFollower(id, follower{term: req.Term, fails: true})
+	return t.NetworkTransport.InstallSnapshot(id, target, req, resp, data)
+}
+
+func (t *transport) AppendEntriesPipeline(id hraft.ServerID, target hraft.ServerAddress) (hraft.AppendPipeline, error) {
+	p, err := t.NetworkTransport.AppendEntriesPipeline(id, target)
+	if err != nil {
+		return nil, err
+	}
+	out := &pipeline{AppendPipeline: p, responses: make(chan hraft.AppendFuture), closed: make(chan struct{})}
+	go out.pass(p.Consumer(), func(f hraft.AppendFuture) { t.answered(id, f.Request(), f.Response().Success) })
+	return out, nil
+}
+
+// pipeline reads the responses of another one as soon as they are there, and keeps
+// them until raft wants them.
+//
+// When a follower refuses entries, or knows a newer term, raft stops reading the
+// responses, even while it sends more entries. A netPipeline of hashicorp/raft (1.7.3,
+// 1.8.0) then waits for somebody to read a response, and the sender waits for the
+// netPipeline. If the node still leads, that follower gets nothing any more, and in
+// any case Raft.Shutdown never ends.
+type pipeline struct {
+	hraft.AppendPipeline
+	responses chan hraft.AppendFuture
+	closed    chan struct{}
+	close     sync.Once
+}
+
+func (p *pipeline) Consumer() <-chan hraft.AppendFuture { return p.responses }
+
+func (p *pipeline) Close() error {
+	p.close.Do(func() { close(p.closed) })
+	return p.AppendPipeline.Close()
+}
+
+func (p *pipeline) pass(in <-chan hraft.AppendFuture, note func(hraft.AppendFuture)) {
+	var waiting []hraft.AppendFuture
+	for {
+		var out chan hraft.AppendFuture // nil: nothing to pass on
+		var first hraft.AppendFuture
+		if len(waiting) > 0 {
+			out, first = p.responses, waiting[0]
+		}
+		select {
+		case response := <-in:
+			note(response)
+			waiting = append(waiting, response)
+		case out <- first:
+			waiting = waiting[1:]
+		case <-p.closed:
+			return
+		}
+	}
+}

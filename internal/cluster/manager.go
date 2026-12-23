@@ -305,7 +305,7 @@ func Open(ctx context.Context, cfg Config) (*Manager, error) {
 		fmt.Fprintf(cfg.LogOutput, "cluster: placement refresh skipped: %v\n", err)
 	}
 	mgr.background.Go(func() { mgr.followShard0(mgr.ctx) })
-	mgr.startLeaderHintReconciliation(leaderHintReconcileWindow)
+	mgr.startLeaderHintReconciliation()
 	return mgr, nil
 }
 

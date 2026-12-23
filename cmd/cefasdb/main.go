@@ -10,10 +10,12 @@ import (
 	"flag"
 	"fmt"
 	"log/slog"
+	"maps"
 	"net"
 	"net/http"
 	"os"
 	"os/signal"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -751,11 +753,7 @@ func transferLeadershipOnShutdown(ctx context.Context, raftDB *craft.DB, mgr *cl
 		if raftDB == nil || !raftDB.IsLeader() {
 			return nil
 		}
-		targetID, targetAddr := firstPeerTarget(selfID, peers, nil)
-		if targetID == "" {
-			return nil
-		}
-		return raftDB.TransferLeadership(targetID, targetAddr, timeout)
+		return transferToAny(ctx, raftDB, otherNodes(selfID, slices.Sorted(maps.Keys(peers)), peers), peers, timeout)
 	}
 	var errs []error
 	for _, sh := range mgr.Shards() {
@@ -765,33 +763,52 @@ func transferLeadershipOnShutdown(ctx context.Context, raftDB *craft.DB, mgr *cl
 		if sh.Raft == nil || !sh.Raft.IsLeader() {
 			continue
 		}
-		targetID, targetAddr := firstPeerTarget(selfID, peers, sh.Voters)
-		if targetID == "" {
-			continue
+		ids := sh.Voters
+		if len(ids) == 0 {
+			ids = slices.Sorted(maps.Keys(peers))
 		}
-		if err := sh.Raft.TransferLeadership(targetID, targetAddr, timeout); err != nil {
+		if err := transferToAny(ctx, sh.Raft, otherNodes(selfID, ids, peers), peers, timeout); err != nil {
 			errs = append(errs, fmt.Errorf("shard %d: %w", sh.ID, err))
 		}
 	}
 	return errors.Join(errs...)
 }
 
-func firstPeerTarget(selfID string, peers map[string]string, voters []string) (string, string) {
-	if len(voters) > 0 {
-		for _, id := range voters {
-			if id == "" || id == selfID {
-				continue
+// otherNodes returns those of the nodes that have an address, without this one.
+func otherNodes(selfID string, ids []string, peers map[string]string) []string {
+	return slices.DeleteFunc(slices.Clone(ids), func(id string) bool { return id == "" || id == selfID || peers[id] == "" })
+}
+
+// leaderOfShard is a craft.DB.
+type leaderOfShard interface {
+	IsLeader() bool
+	CanLead(id string) error
+	TransferLeadership(id, addr string, timeout time.Duration) error
+}
+
+// transferToAny gives the lead to the first node that can take it. A node that lacks too
+// much of the log may be able to do so a moment later: there are no more writes.
+func transferToAny(ctx context.Context, raft leaderOfShard, ids []string, peers map[string]string, timeout time.Duration) error {
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	for len(ids) > 0 {
+		var errs []error
+		for _, id := range ids {
+			err := raft.CanLead(id)
+			if err == nil {
+				until, _ := ctx.Deadline()
+				err = raft.TransferLeadership(id, peers[id], max(time.Until(until), time.Millisecond))
 			}
-			if addr := peers[id]; addr != "" {
-				return id, addr
+			if err == nil || !raft.IsLeader() {
+				return nil
 			}
+			errs = append(errs, err)
 		}
-		return "", ""
-	}
-	for id, addr := range peers {
-		if id != "" && id != selfID && addr != "" {
-			return id, addr
+		select {
+		case <-ctx.Done():
+			return errors.Join(errs...)
+		case <-time.After(20 * time.Millisecond):
 		}
 	}
-	return "", ""
+	return nil
 }
