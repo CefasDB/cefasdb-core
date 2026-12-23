@@ -257,13 +257,13 @@ func Open(ctx context.Context, cfg Config, pdb *pebbledb.DB, raftStores ...*pebb
 		// Multi-Raft: a shared MuxAcceptor provided this shard's
 		// StreamLayer. NewNetworkTransport drives raft's wire
 		// protocol on top.
-		t = hraft.NewNetworkTransport(cfg.StreamLayer, 3, 10*time.Second, asWriter(logOutput))
+		t = transport{hraft.NewNetworkTransport(cfg.StreamLayer, 3, 10*time.Second, asWriter(logOutput))}
 	} else {
 		tcp, err := hraft.NewTCPTransport(cfg.BindAddr, nil, 3, 10*time.Second, asWriter(logOutput))
 		if err != nil {
 			return nil, fmt.Errorf("tcp transport: %w", err)
 		}
-		t = tcp
+		t = transport{tcp}
 	}
 	d.trans = t
 
