@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -463,16 +464,12 @@ func listAppend(item types.Item, args []Expr, prepend bool) (types.AttributeValu
 	if base.T != types.AttrL && base.T != types.AttrNull {
 		return types.AttributeValue{}, fmt.Errorf("list_append target must be a list (or absent)")
 	}
-	var listOut []types.AttributeValue
-	if base.T == types.AttrL {
-		listOut = base.L
-	}
+	// A new list: another attribute, or the old row, can have the one of base.
+	one := []types.AttributeValue{add}
 	if prepend {
-		listOut = append([]types.AttributeValue{add}, listOut...)
-	} else {
-		listOut = append(listOut, add)
+		return types.AttributeValue{T: types.AttrL, L: slices.Concat(one, base.L)}, nil
 	}
-	return types.AttributeValue{T: types.AttrL, L: listOut}, nil
+	return types.AttributeValue{T: types.AttrL, L: slices.Concat(base.L, one)}, nil
 }
 
 func numericIncrement(item types.Item, col string, delta types.AttributeValue) error {
@@ -506,25 +503,18 @@ func setMemberRemove(item types.Item, col string, val types.AttributeValue) erro
 	}
 	switch cur.T {
 	case types.AttrSS:
-		filtered := cur.SS[:0]
-		for _, s := range cur.SS {
-			if s != val.S {
-				filtered = append(filtered, s)
-			}
-		}
-		item[col] = types.AttributeValue{T: types.AttrSS, SS: filtered}
+		item[col] = types.AttributeValue{T: types.AttrSS, SS: without(cur.SS, val.S)}
 		return nil
 	case types.AttrNS:
-		filtered := cur.NS[:0]
-		for _, s := range cur.NS {
-			if s != val.N {
-				filtered = append(filtered, s)
-			}
-		}
-		item[col] = types.AttributeValue{T: types.AttrNS, NS: filtered}
+		item[col] = types.AttributeValue{T: types.AttrNS, NS: without(cur.NS, val.N)}
 		return nil
 	}
 	return fmt.Errorf("DELETE target must be a set")
+}
+
+// without returns a new set: the old row still has the one that it gets.
+func without(set []string, member string) []string {
+	return slices.DeleteFunc(slices.Clone(set), func(s string) bool { return s == member })
 }
 
 func parseNumber(s string) (float64, error) {
