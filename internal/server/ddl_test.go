@@ -4,7 +4,10 @@ import (
 	"context"
 	"fmt"
 	"maps"
+	"net/http"
+	"net/http/httptest"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -12,6 +15,8 @@ import (
 	"google.golang.org/grpc/status"
 
 	"github.com/CefasDb/cefasdb/internal/server"
+	"github.com/CefasDb/cefasdb/internal/storage"
+	pebble "github.com/CefasDb/cefasdb/internal/storage/adapter/pebble"
 	cefaspb "github.com/CefasDb/cefasdb/pkg/protocol"
 )
 
@@ -227,4 +232,176 @@ func TestEveryNodeKnowsEachChange(t *testing.T) {
 	run(0, ddlStep{name: "look at the new table", subject: "names", do: create("last", "id"), check: names("events", "last")})
 	c.put(t, pbItem{"owner": pbString("new")})
 	run(1, ddlStep{name: "set a TTL on the new table", subject: "table", do: liveFor("exp", true), check: table("owner", "new")})
+}
+
+// TestTablesOfAnUpgrade creates tables while a node runs an earlier version, while it is down
+// and after its upgrade. Until every node has said that it knows them, the keys of a new table
+// are not in the order of the values: the node of the earlier version would not find them.
+func TestTablesOfAnUpgrade(t *testing.T) {
+	ctx := context.Background()
+	c := newTestCluster(t, 3, 2, 3, false)
+	catalogStore := func() *pebble.DB {
+		sh, _ := waitShardLeader(t, c.nodes, 0).manager.Shard(0)
+		return sh.Storage
+	}
+	learns := func(what string) {
+		t.Helper()
+		for deadline := time.Now().Add(15 * time.Second); time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
+			if known, err := catalogStore().Has(storage.KeyUpgraded()); known && err == nil {
+				return
+			}
+		}
+		t.Fatalf("%s does not learn that every node is upgraded", what)
+	}
+	forget := func() { // like a cluster whose tables an earlier version made
+		t.Helper()
+		if err := catalogStore().Delete(storage.KeyUpgraded()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// create returns whether the keys of a new table are ordered. Every node says the same, and
+	// reads its rows in that order.
+	create := func(name string) bool {
+		t.Helper()
+		desc := &cefaspb.TableDescriptor{Name: name, KeySchema: &cefaspb.KeySchema{Pk: "id", Sk: "at", Ordered: true}, // what a client says does not count
+			Lsis: []*cefaspb.LSIDescriptor{{Name: "by_n", Sk: "n"}}}
+		c.anywhere(t, "create "+name, func(n *multiRaftServerNode) error {
+			_, err := n.server.CreateTable(ctx, &cefaspb.CreateTableRequest{Descriptor_: desc})
+			return err
+		})
+		c.anywhere(t, "set a TTL on "+name, func(n *multiRaftServerNode) error { // no change of a table changes its keys
+			_, err := n.server.UpdateTimeToLive(ctx, &cefaspb.UpdateTimeToLiveRequest{TableName: name, TimeToLiveSpecification: &cefaspb.TimeToLiveSpecification{Enabled: true, AttributeName: "exp"}})
+			return err
+		})
+		for _, at := range []string{"9", "10", "-1", "-2"} {
+			item := pbItem{"id": pbString("a"), "at": attrPB(num(at)), "n": attrPB(num(at))}
+			c.anywhere(t, "put "+at, func(n *multiRaftServerNode) error {
+				_, err := n.server.PutItem(ctx, &cefaspb.PutItemRequest{Table: name, Item: item})
+				return err
+			})
+		}
+		ordered := false
+		for i, node := range c.nodes {
+			if c.stops[node] == nil {
+				continue
+			}
+			got, err := node.server.DescribeTable(ctx, &cefaspb.DescribeTableRequest{Name: name})
+			for deadline := time.Now().Add(10 * time.Second); err != nil; time.Sleep(5 * time.Millisecond) {
+				if !notYet(err) || time.Now().After(deadline) {
+					t.Fatal(err)
+				}
+				got, err = node.server.DescribeTable(ctx, &cefaspb.DescribeTableRequest{Name: name})
+			}
+			if says := got.GetDescriptor_().GetKeySchema().GetOrdered(); i > 0 && says != ordered {
+				t.Fatalf("%s says that %s is ordered: %v, but another node: %v", node.id, name, says, ordered)
+			} else {
+				ordered = says
+			}
+			rec := httptest.NewRecorder()
+			node.http.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/v1/tables/"+name, nil))
+			if says := strings.Contains(rec.Body.String(), `"ordered":true`); rec.Code != http.StatusOK || says != ordered {
+				t.Errorf("over HTTP, %s describes %s as %s", node.id, name, rec.Body)
+			}
+			want := "-1 -2 10 9"
+			if ordered {
+				want = "-2 -1 9 10"
+			}
+			for _, index := range []string{"", "by_n"} {
+				var rows string
+				for deadline := time.Now().Add(10 * time.Second); rows != want && time.Now().Before(deadline); time.Sleep(5 * time.Millisecond) {
+					items, err := node.query(modelQuery{table: name, index: index, pk: str("a")}, cefaspb.Consistency_CONSISTENCY_EVENTUAL)
+					var all []string
+					for _, item := range items {
+						all = append(all, item["at"].N)
+					}
+					if rows = strings.Join(all, " "); err != nil {
+						rows = err.Error()
+					}
+				}
+				if rows != want {
+					t.Errorf("%s has the rows %s in %s, index %q, want %s", node.id, rows, name, index, want)
+				}
+			}
+		}
+		return ordered
+	}
+
+	learns("a new cluster")
+	node := c.nodes[1]
+	if waitShardLeader(t, c.nodes, 0) == node {
+		c.lead(t, 0, c.nodes[0])
+	}
+	c.stop(node)
+	forget()
+	if !create("first") { // no node can have made another table
+		t.Errorf("the keys of the first table are not ordered while %s is not up yet", node.id)
+	}
+	c.start(t, node)
+	if waitShardLeader(t, c.nodes, 0) == node {
+		c.lead(t, 0, c.nodes[0])
+	}
+	node.older.Store(true)
+	forget()
+	if create("during") {
+		t.Errorf("the keys of a table are ordered, but %s runs an earlier version", node.id)
+	}
+	view := &cefaspb.MaterializedViewDescriptor{Name: "sorted", BaseTable: "during", KeySchema: &cefaspb.KeySchema{Pk: "id", Sk: "at"}, RefreshPolicy: &cefaspb.RefreshPolicy{Mode: cefaspb.RefreshPolicy_EAGER}}
+	c.anywhere(t, "create a view", func(n *multiRaftServerNode) error {
+		_, err := n.server.CreateMaterializedView(ctx, &cefaspb.CreateMaterializedViewRequest{Descriptor_: view})
+		return err
+	})
+	refresh := func() error {
+		_, err := waitShardLeader(t, c.nodes, 0).server.RefreshMaterializedView(ctx, &cefaspb.RefreshMaterializedViewRequest{Name: "sorted"})
+		return err
+	}
+	refused := func(why string) {
+		t.Helper()
+		for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(20 * time.Millisecond) { // the leader has to connect to the node again
+			err := refresh()
+			if err == nil {
+				t.Fatalf("a view was built, but node %s%s", node.id, why)
+			}
+			if status.Code(err) == codes.FailedPrecondition && strings.Contains(err.Error(), "node "+node.id+why) {
+				return
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("a refresh says %v, want that node %s%s", err, node.id, why)
+			}
+		}
+	}
+	refused(" runs an earlier version")
+	c.stop(node)
+	refused(" does not answer")
+	node.older.Store(false)
+	if create("without_a_node") {
+		t.Errorf("the keys of a table are ordered, but nobody knows what version %s runs", node.id)
+	}
+	c.start(t, node)
+	for i := 0; !create(fmt.Sprintf("after_%d", i)); i++ {
+		if i == 50 {
+			t.Fatal("after the upgrade the keys of new tables are still not ordered")
+		}
+		time.Sleep(100 * time.Millisecond) // until the leader has a connection to the node again
+	}
+
+	// The way out for a table that keeps its keys: a view that has the rows in the right order.
+	c.anywhere(t, "build the view", func(*multiRaftServerNode) error { return refresh() })
+	for name, want := range map[string]string{"during": "9", "sorted": "9 10"} {
+		var rows []string
+		items, err := c.nodes[0].query(modelQuery{table: name, pk: str("a"), in: storage.KeyRange{Low: num("5")}}, cefaspb.Consistency_CONSISTENCY_EVENTUAL)
+		for _, item := range items {
+			rows = append(rows, item["at"].N)
+		}
+		if got := strings.Join(rows, " "); got != want || err != nil {
+			t.Errorf("the rows from 5 on are %s in %s, %v, want %s", got, name, err, want)
+		}
+	}
+
+	forget()
+	c.lead(t, 0, c.nodes[2]) // a new leader looks soon, one that stays does each 30 s
+	learns("a cluster after its upgrade")
+	c.stop(node)
+	if !create("last") {
+		t.Errorf("the keys of a table are not ordered while %s is down, but it said before that it knows them", node.id)
+	}
 }

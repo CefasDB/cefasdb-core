@@ -8,7 +8,6 @@ import (
 	"sync/atomic"
 	"time"
 
-	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
@@ -132,8 +131,10 @@ func (s *GRPCServer) rebuild(ctx context.Context, name string) (rows int64, err 
 var errLaterRebuild = errors.New("a later rebuild began")
 
 func (s *GRPCServer) runRebuild(ctx context.Context, name string) (generation uint64, rows int64, err error) {
-	if err := s.peersKnowChangePart(ctx); err != nil {
+	if but, err := s.upgraded(ctx); err != nil {
 		return 0, 0, err
+	} else if but != "" {
+		return 0, 0, status.Errorf(codes.FailedPrecondition, "%s: the writes there would not change %s", but, name)
 	}
 	unlock := s.lockTables()
 	t, err := s.cat.StartRebuild(name)
@@ -331,28 +332,6 @@ func (c *core) once(ctx context.Context, known func() bool) error {
 			return ctx.Err()
 		case <-time.After(5 * time.Millisecond):
 		}
-	}
-	return nil
-}
-
-// peersKnowChangePart returns an error if a node runs a version whose writes do not change
-// the derived tables: a rebuild would not stay complete. It is tried again later.
-func (c *core) peersKnowChangePart(ctx context.Context) error {
-	if c.manager == nil {
-		return nil
-	}
-	var old atomic.Pointer[string]
-	_ = c.manager.EachPeer(ctx, func(ctx context.Context, id string, peer *grpc.ClientConn) error {
-		ctx, cancel := context.WithTimeout(ctx, time.Second)
-		defer cancel()
-		_, err := cefaspb.NewReplicaClient(peer).ChangePart(ctx, &cefaspb.ChangePartRequest{})
-		if status.Code(err) == codes.Unimplemented {
-			old.Store(&id)
-		}
-		return err
-	}) // a node that does not answer is no reason
-	if id := old.Load(); id != nil {
-		return status.Errorf(codes.FailedPrecondition, "node %s runs a version that does not keep materialized views and global indexes like this one", *id)
 	}
 	return nil
 }

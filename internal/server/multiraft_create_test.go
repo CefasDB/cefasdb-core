@@ -32,7 +32,7 @@ type multiRaftServerNode struct {
 	http     *http.ServeMux
 	log      *recentLog
 
-	// See peerStream.
+	// See peerStream. One that is older does not know ChangePart either.
 	older   atomic.Bool
 	breaks  atomic.Bool
 	unnamed atomic.Int32
@@ -140,6 +140,11 @@ func (n *multiRaftServerNode) serveGRPC(t *testing.T) (stop func()) {
 	}
 	srv := grpc.NewServer(grpc.StreamInterceptor(func(srv any, stream grpc.ServerStream, _ *grpc.StreamServerInfo, handler grpc.StreamHandler) error {
 		return handler(srv, &peerStream{ServerStream: stream, node: n})
+	}), grpc.UnaryInterceptor(func(ctx context.Context, req any, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {
+		if n.older.Load() && info.FullMethod == cefaspb.Replica_ChangePart_FullMethodName {
+			return nil, status.Error(codes.Unimplemented, "unknown method ChangePart")
+		}
+		return handler(ctx, req)
 	}))
 	cefaspb.RegisterCefasServer(srv, n.server)
 	cefaspb.RegisterReplicaServer(srv, n.server)

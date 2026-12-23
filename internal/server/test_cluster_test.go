@@ -122,6 +122,9 @@ func (c *testCluster) anywhere(t *testing.T, what string, do func(n *multiRaftSe
 	var err error
 	for deadline := time.Now().Add(20 * time.Second); time.Now().Before(deadline); time.Sleep(5 * time.Millisecond) {
 		for _, node := range c.nodes {
+			if c.stops[node] == nil {
+				continue
+			}
 			if err = do(node); err == nil {
 				return
 			}
