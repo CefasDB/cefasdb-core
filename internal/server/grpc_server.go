@@ -1832,7 +1832,7 @@ func mapStorageErr(err error) error {
 		return status.Error(codes.InvalidArgument, err.Error())
 	case errors.Is(err, cluster.ErrStaleRoute):
 		return status.Error(codes.FailedPrecondition, err.Error())
-	case errors.Is(err, cluster.ErrNoLocalReplica), cluster.Moving(err):
+	case errors.Is(err, cluster.ErrNoLocalReplica), cluster.Moving(err), errors.Is(err, cluster.ErrLeadsApart):
 		return status.Error(codes.Unavailable, err.Error())
 	case errors.Is(err, types.ErrSpatialNotFound):
 		return status.Error(codes.NotFound, err.Error())

@@ -75,14 +75,19 @@ func movers() []mover {
 
 func (mv mover) start(t *testing.T, m *Manager, shard uint32) (plan placement.PlacementPlan, to uint32) {
 	t.Helper()
-	plan, err := m.PlanPlacement(mv.plan(shard))
+	plan, to, err := mv.tryStart(m, shard)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := m.ApplyPlacement(context.Background(), placement.PlacementApplyRequest{Plan: plan, ExpectedEpoch: plan.BeforeEpoch}); err != nil {
-		t.Fatal(err)
+	return plan, to
+}
+
+func (mv mover) tryStart(m *Manager, shard uint32) (plan placement.PlacementPlan, to uint32, err error) {
+	if plan, err = m.PlanPlacement(mv.plan(shard)); err != nil {
+		return plan, 0, err
 	}
-	return plan, uint32(len(plan.After.Shards) - 1)
+	_, err = m.ApplyPlacement(context.Background(), placement.PlacementApplyRequest{Plan: plan, ExpectedEpoch: plan.BeforeEpoch})
+	return plan, uint32(len(plan.After.Shards) - 1), err
 }
 
 // testRows is a table with indexes, and the version of each row that a client has

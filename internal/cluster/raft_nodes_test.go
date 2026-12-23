@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/CefasDb/cefasdb/internal/placement"
+	craft "github.com/CefasDb/cefasdb/internal/replication"
 	"github.com/CefasDb/cefasdb/internal/storage"
 	pebble "github.com/CefasDb/cefasdb/internal/storage/adapter/pebble"
 )
@@ -161,6 +162,24 @@ func (c *raftNodes) onLeader(t *testing.T, what string, do func(m *Manager) erro
 	})
 }
 
+// startChange starts to move rows from a shard on the first node, which leads both that
+// shard and shard 0. On a busy machine it can lose a lead at any time.
+func (c *raftNodes) startChange(t *testing.T, mv mover, from uint32) (to uint32) {
+	t.Helper()
+	m := c.nodes[0]
+	shards := len(m.Placement().Shards)
+	eventually(t, "start", func() (err error) {
+		c.lead(t, 0, 0, from)
+		if now := len(m.Placement().Shards); now > shards { // an attempt that failed all the same
+			to = uint32(now - 1)
+			return nil
+		}
+		_, to, err = mv.tryStart(m, from)
+		return err
+	})
+	return to
+}
+
 // TestMoveOnACluster moves rows between shards that start with different leaders.
 // Nobody transfers a lead by hand.
 func TestMoveOnACluster(t *testing.T) {
@@ -176,9 +195,9 @@ func TestMoveOnACluster(t *testing.T) {
 			rows.change(t, 1)
 			var from, to uint32 = 1, 0
 			runTraffic(t, rows, func() {
-				c.onLeader(t, "start", func(m *Manager) error {
-					_, to = mv.start(t, m, from)
-					return nil
+				c.onLeader(t, "start", func(m *Manager) (err error) {
+					_, to, err = mv.tryStart(m, from)
+					return err
 				})
 				var result moverResult
 				c.onLeader(t, "finalize", func(m *Manager) (err error) {
@@ -298,10 +317,15 @@ func TestLeadersGatherWithoutAVoteEverywhere(t *testing.T) {
 		t.Fatal(err)
 	}
 	var to uint32
-	c.onLeader(t, "start", func(m *Manager) error {
-		_, to = movers()[0].start(t, m, 1)
-		return nil
+	c.onLeader(t, "start", func(m *Manager) (err error) {
+		_, to, err = movers()[0].tryStart(m, 1)
+		return err
 	})
+	// The node that has no replica may still lead shard 0 now.
+	_, err := movers()[0].finalize(c.nodes[outside], 1, to, 0)
+	if !errors.Is(err, pebble.ErrNotLeader) && !errors.Is(err, craft.ErrNotLeader) && !errors.Is(err, ErrLeadsApart) {
+		t.Errorf("the client cannot know that another node will do it: %v", err)
+	}
 	c.onLeader(t, "finalize", func(m *Manager) error {
 		_, err := movers()[0].finalize(m, 1, to, 0)
 		return err
@@ -379,7 +403,7 @@ func TestHandoverLosesALead(t *testing.T) {
 					c.lead(t, 0, 0, 1)
 					rows := newTestRows(t, "events", c.nodes...)
 					runTraffic(t, rows, func() {
-						_, to := mv.start(t, c.nodes[0], 1)
+						to := c.startChange(t, mv, 1)
 						c.waitEpoch(t, c.nodes[0].RoutingEpoch())
 						c.lead(t, 0, to)
 						c.nodes[0].testStep = func(at string) error {
@@ -418,7 +442,7 @@ func TestHandoverNodeDies(t *testing.T) {
 			c.lead(t, 0, 0, 1)
 			rows := newTestRows(t, "events", c.nodes...)
 			rows.change(t, 1)
-			_, to := mv.start(t, c.nodes[0], 1)
+			to := c.startChange(t, mv, 1)
 			c.lead(t, 0, to)
 			c.nodes[0].testStep = func(at string) error {
 				if at == step {
@@ -463,7 +487,7 @@ func TestShard0Behind(t *testing.T) {
 			if err := shard0.Raft.Close(); err != nil {
 				t.Fatal(err)
 			}
-			_, to := mv.start(t, c.nodes[0], 1)
+			to := c.startChange(t, mv, 1)
 			if _, err := mv.finalize(c.nodes[0], 1, to, 0); err != nil {
 				t.Fatal(err)
 			}

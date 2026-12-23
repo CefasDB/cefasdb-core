@@ -415,7 +415,7 @@ func mapWriteErr(err error) int {
 	if errors.Is(err, types.ErrTableNotFound) || errors.Is(err, types.ErrSpatialNotFound) {
 		return http.StatusNotFound
 	}
-	if cluster.Moving(err) || errors.Is(err, cluster.ErrNoLocalReplica) || errors.Is(err, pebble.ErrReadUnavailable) {
+	if cluster.Moving(err) || errors.Is(err, cluster.ErrNoLocalReplica) || errors.Is(err, cluster.ErrLeadsApart) || errors.Is(err, pebble.ErrReadUnavailable) {
 		return http.StatusServiceUnavailable
 	}
 	if errors.Is(err, types.ErrTableAlreadyExists) {

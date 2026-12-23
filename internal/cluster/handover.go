@@ -110,7 +110,7 @@ func (h *handover) lead(ctx context.Context) error {
 	}{{h.fromID, &h.from, &h.fromTerm}, {h.toID, &h.to, &h.toTerm}} {
 		sh, ok := h.m.Shard(one.id)
 		if !ok || sh.Storage == nil {
-			return placement.InvalidPlan("shard %d is not open on this node", one.id)
+			return h.passOn(ctx, one.id, until)
 		}
 		*one.sh = sh
 		for {
@@ -131,11 +131,27 @@ func (h *handover) lead(ctx context.Context) error {
 	return nil
 }
 
+// passOn waits until another node leads shard 0, since this one has no replica of a
+// shard, and returns the error that sends the client there.
+func (h *handover) passOn(ctx context.Context, shard uint32, until time.Time) error {
+	for time.Now().Before(until) && ctx.Err() == nil {
+		if err := h.c.stillLeads(ctx, h.timeout); err != nil {
+			return err
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	return placement.InvalidPlan("shard %d is not open on this node", shard)
+}
+
+// ErrLeadsApart means that no node led the shards 0, the old and the new one long
+// enough to move the rows. Another attempt goes on from there.
+var ErrLeadsApart = errors.New("cluster: one node must lead all the shards of a split or a range move: try again")
+
 // leadError hides that err may be a pebble.NotLeaderError: a client that goes to
 // the leader of this shard may find that another node leads shard 0.
 func (h *handover) leadError(sh *Shard, err error) error {
-	return fmt.Errorf("cluster: one node must lead the shards 0, %d and %d; this one is %q, and shard %d has the leader %q (%v)",
-		h.fromID, h.toID, h.m.cfg.SelfID, sh.ID, leaderOf(sh), err)
+	return fmt.Errorf("%w: the shards are 0, %d and %d; this node is %q, and shard %d has the leader %q (%v)",
+		ErrLeadsApart, h.fromID, h.toID, h.m.cfg.SelfID, sh.ID, leaderOf(sh), err)
 }
 
 // sealed reports whether an earlier attempt got past the turning point.
@@ -289,7 +305,7 @@ func (h *handover) stillLeads(ctx context.Context) error {
 
 // leaderChanged hides what err is, like leadError.
 func leaderChanged(sh *Shard, err error) error {
-	return fmt.Errorf("cluster: the leader of shard %d changed (%v)", sh.ID, err)
+	return fmt.Errorf("%w: the leader of shard %d changed (%v)", ErrLeadsApart, sh.ID, err)
 }
 
 // fewRows can be copied while the writes wait: they are a single Raft entry.
