@@ -129,6 +129,11 @@ The Helm chart includes an RF=3 resilience profile for StatefulSet
 placement, PVC-backed storage, disruption control, and database resource
 policy. See [`docs/helm-resilience.md`](docs/helm-resilience.md).
 
+### Upgrading
+
+Read [`docs/upgrading.md`](docs/upgrading.md) before you upgrade a server from
+0.9.4 or earlier.
+
 ## APIs
 
 CefasDB exposes the same surface on three transports:
