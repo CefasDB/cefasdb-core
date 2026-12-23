@@ -3281,10 +3281,10 @@ type ReplicaClient interface {
 	// that shard. Returns UNAVAILABLE when the receiving node does not
 	// host the shard, so the caller can try a different peer.
 	ScanShard(ctx context.Context, in *ScanShardRequest, opts ...grpc.CallOption) (grpc.ServerStreamingClient[Item], error)
-	// QueryIndex runs a plugin-backed secondary index query against
-	// the local slice on the receiving node and streams candidates
-	// back. Coordinators fan QueryIndex out across every node hosting
-	// a replica of the table to build the full result set.
+	// QueryIndex streams what a plugin index finds in the rows of one shard,
+	// the best first, for a node that does not have a replica of it. Returns
+	// UNAVAILABLE when the receiving node has none either, or does not know the
+	// index yet.
 	QueryIndex(ctx context.Context, in *QueryIndexRequest, opts ...grpc.CallOption) (grpc.ServerStreamingClient[IndexCandidate], error)
 	// BatchWriteMV, AtomicUpdateMV and BatchWriteGI have no effect: a node of an
 	// older version calls them to keep the rows of materialized views and global
@@ -3413,10 +3413,10 @@ type ReplicaServer interface {
 	// that shard. Returns UNAVAILABLE when the receiving node does not
 	// host the shard, so the caller can try a different peer.
 	ScanShard(*ScanShardRequest, grpc.ServerStreamingServer[Item]) error
-	// QueryIndex runs a plugin-backed secondary index query against
-	// the local slice on the receiving node and streams candidates
-	// back. Coordinators fan QueryIndex out across every node hosting
-	// a replica of the table to build the full result set.
+	// QueryIndex streams what a plugin index finds in the rows of one shard,
+	// the best first, for a node that does not have a replica of it. Returns
+	// UNAVAILABLE when the receiving node has none either, or does not know the
+	// index yet.
 	QueryIndex(*QueryIndexRequest, grpc.ServerStreamingServer[IndexCandidate]) error
 	// BatchWriteMV, AtomicUpdateMV and BatchWriteGI have no effect: a node of an
 	// older version calls them to keep the rows of materialized views and global

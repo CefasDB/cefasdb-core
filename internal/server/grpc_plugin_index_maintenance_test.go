@@ -2,10 +2,11 @@ package server
 
 import (
 	"context"
-	"errors"
+	"slices"
 	"sync"
 	"testing"
 
+	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
@@ -17,6 +18,8 @@ import (
 	cefaspb "github.com/CefasDb/cefasdb/pkg/protocol"
 )
 
+// TestPluginIndexMaintenanceCallsPluginForWritePaths makes a query after each write: at the
+// latest then, the plugin gets the old and the new row.
 func TestPluginIndexMaintenanceCallsPluginForWritePaths(t *testing.T) {
 	rec := &recordingMaintenanceIndexPlugin{}
 	reg := plugin.NewRegistry()
@@ -28,6 +31,12 @@ func TestPluginIndexMaintenanceCallsPluginForWritePaths(t *testing.T) {
 	ctx := context.Background()
 	createMaintenanceTable(t, ctx, srv, "MaintDocs", false)
 	createMaintenanceIndex(t, ctx, srv, "MaintDocs", rec.Manifest().Name)
+	query := func() {
+		t.Helper()
+		if err := srv.QueryIndex(&cefaspb.QueryIndexRequest{Table: "MaintDocs", IndexName: "maint_idx"}, candidateStream{ctx: ctx}); err != nil {
+			t.Fatalf("query: %v", err)
+		}
+	}
 
 	if _, err := srv.PutItem(ctx, &cefaspb.PutItemRequest{
 		Table: "MaintDocs",
@@ -38,6 +47,7 @@ func TestPluginIndexMaintenanceCallsPluginForWritePaths(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("put: %v", err)
 	}
+	query()
 	if _, err := srv.UpdateItem(ctx, &cefaspb.UpdateItemRequest{
 		Table: "MaintDocs",
 		Key: map[string]*cefaspb.AttributeValue{
@@ -50,6 +60,7 @@ func TestPluginIndexMaintenanceCallsPluginForWritePaths(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("update: %v", err)
 	}
+	query()
 	if _, err := srv.DeleteItem(ctx, &cefaspb.DeleteItemRequest{
 		Table: "MaintDocs",
 		Key: map[string]*cefaspb.AttributeValue{
@@ -58,6 +69,7 @@ func TestPluginIndexMaintenanceCallsPluginForWritePaths(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("delete: %v", err)
 	}
+	query()
 	if _, err := srv.BatchWriteItem(ctx, &cefaspb.BatchWriteItemRequest{
 		Table: "MaintDocs",
 		Ops: []*cefaspb.BatchWriteOp{
@@ -79,6 +91,7 @@ func TestPluginIndexMaintenanceCallsPluginForWritePaths(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("batch: %v", err)
 	}
+	query()
 	if _, err := srv.TransactWriteItems(ctx, &cefaspb.TransactWriteItemsRequest{
 		Ops: []*cefaspb.TransactWriteOp{
 			{Op: &cefaspb.TransactWriteOp_Put_{Put: &cefaspb.TransactWriteOp_Put{
@@ -98,6 +111,7 @@ func TestPluginIndexMaintenanceCallsPluginForWritePaths(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("transact: %v", err)
 	}
+	query()
 	atomic := NewAtomicServer(srv)
 	if _, err := atomic.AtomicUpdate(ctx, &cefaspb.AtomicUpdateRequest{
 		Table: "MaintDocs",
@@ -112,21 +126,25 @@ func TestPluginIndexMaintenanceCallsPluginForWritePaths(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("atomic: %v", err)
 	}
+	query()
 	if _, err := srv.Sql(ctx, &cefaspb.SqlRequest{
 		Query: "INSERT INTO MaintDocs (id, v) VALUES ('e', 'sql-insert')",
 	}); err != nil {
 		t.Fatalf("sql insert: %v", err)
 	}
+	query()
 	if _, err := srv.Sql(ctx, &cefaspb.SqlRequest{
 		Query: "UPDATE MaintDocs SET v = 'sql-update' WHERE id = 'e'",
 	}); err != nil {
 		t.Fatalf("sql update: %v", err)
 	}
+	query()
 	if _, err := srv.Sql(ctx, &cefaspb.SqlRequest{
 		Query: "DELETE FROM MaintDocs WHERE id = 'e'",
 	}); err != nil {
 		t.Fatalf("sql delete: %v", err)
 	}
+	query()
 
 	updates, deletes := rec.snapshot()
 	if len(updates) != 8 {
@@ -152,59 +170,72 @@ func TestPluginIndexMaintenanceCallsPluginForWritePaths(t *testing.T) {
 	}
 }
 
-func TestPluginIndexMaintenanceDiscoversPersistedDescriptorOnWrite(t *testing.T) {
-	rec := &recordingMaintenanceIndexPlugin{}
-	reg := plugin.NewRegistry()
-	if err := reg.Register(rec); err != nil {
-		t.Fatalf("register recorder: %v", err)
-	}
-	srv, cleanup := newPluginIndexMaintenanceServer(t, reg)
+// TestPluginIndexWithoutARow writes a row that the plugin does not take. It is stored, and
+// so the write must not fail. The others stay in the index.
+func TestPluginIndexWithoutARow(t *testing.T) {
+	srv, cleanup := newPluginIndexMaintenanceServer(t, testANNRegistry(t))
 	defer cleanup()
 	ctx := context.Background()
-	createMaintenanceTable(t, ctx, srv, "MaintDocsPersisted", false)
-	createMaintenanceIndex(t, ctx, srv, "MaintDocsPersisted", rec.Manifest().Name)
-
-	clearPluginIndexBookForTest()
-
-	if _, err := srv.PutItem(ctx, &cefaspb.PutItemRequest{
-		Table: "MaintDocsPersisted",
-		Item: map[string]*cefaspb.AttributeValue{
-			"id": {Value: &cefaspb.AttributeValue_S{S: "a"}},
-			"v":  {Value: &cefaspb.AttributeValue_S{S: "one"}},
-		},
-	}); err != nil {
-		t.Fatalf("put: %v", err)
+	table := "OtherDims"
+	createMaintenanceTable(t, ctx, srv, table, false) // it does not say how long the vectors are
+	createMaintenanceANNIndex(t, ctx, srv, table)
+	put := func(id string, vector ...float64) {
+		t.Helper()
+		if _, err := srv.PutItem(ctx, &cefaspb.PutItemRequest{Table: table, Item: map[string]*cefaspb.AttributeValue{
+			"id": {Value: &cefaspb.AttributeValue_S{S: id}}, "emb": testPBVec(vector...),
+		}}); err != nil {
+			t.Fatalf("put %s: %v", id, err)
+		}
 	}
-	updates, _ := rec.snapshot()
-	if len(updates) != 1 {
-		t.Fatalf("updates = %d, want 1", len(updates))
+	rebuilt := func(want int64) {
+		t.Helper()
+		got, err := srv.RebuildIndex(ctx, &cefaspb.RebuildIndexRequest{Table: table, Name: "emb_ann"})
+		if err != nil || got.GetItemsIndexed() != want {
+			t.Fatalf("the index has %d rows (%v), want %d", got.GetItemsIndexed(), err, want)
+		}
 	}
-	if got := updates[0].newItem["id"].S; got != "a" {
-		t.Fatalf("updated id = %q, want a", got)
+	put("a", 1, 0, 0)
+	put("b", 1, 0.01, 0)
+	assertTopKIDs(t, ctx, srv, table, testPBVec(1, 0, 0), "a", "b")
+	put("a", 1, 0)
+	assertTopKIDs(t, ctx, srv, table, testPBVec(1, 0, 0), "b")
+	got, err := srv.GetItem(ctx, &cefaspb.GetItemRequest{Table: table, Key: map[string]*cefaspb.AttributeValue{"id": {Value: &cefaspb.AttributeValue_S{S: "a"}}}})
+	if err != nil || len(got.GetItem()["emb"].GetV().GetValues()) != 2 {
+		t.Fatalf("the row is %v (%v)", got.GetItem(), err)
+	}
+	rebuilt(1)
+	assertTopKIDs(t, ctx, srv, table, testPBVec(1, 0, 0), "b")
+	put("a", 1, 0, 0)
+	assertTopKIDs(t, ctx, srv, table, testPBVec(1, 0, 0), "a", "b")
+	rebuilt(2)
+
+	// A new index must be able to take all rows.
+	put("c", 1)
+	desc := annDescriptorPB(table)
+	desc.Name = "another"
+	if _, err := srv.CreateIndex(ctx, &cefaspb.CreateIndexRequest{Descriptor_: desc}); status.Code(err) != codes.Internal {
+		t.Fatalf("an index that cannot have the row c: %v", err)
+	}
+	if _, err := srv.DescribeIndex(ctx, &cefaspb.DescribeIndexRequest{Table: table, Name: "another"}); status.Code(err) != codes.NotFound {
+		t.Fatalf("the index is there: %v", err)
+	}
+	put("c", 0, 1, 0)
+	if _, err := srv.CreateIndex(ctx, &cefaspb.CreateIndexRequest{Descriptor_: desc}); err != nil {
+		t.Fatalf("the index can have all rows now: %v", err)
 	}
 }
 
-func TestPluginIndexMaintenanceStrictFailureReturnsError(t *testing.T) {
-	reg := plugin.NewRegistry()
-	if err := reg.Register(&recordingMaintenanceIndexPlugin{updateErr: errors.New("update failed")}); err != nil {
-		t.Fatalf("register failing recorder: %v", err)
-	}
-	srv, cleanup := newPluginIndexMaintenanceServer(t, reg)
-	defer cleanup()
-	ctx := context.Background()
-	createMaintenanceTable(t, ctx, srv, "FailMaintDocs", false)
-	createMaintenanceIndex(t, ctx, srv, "FailMaintDocs", "recordmaint")
+// candidateStream is a query of a peer.
+type candidateStream struct {
+	grpc.ServerStream
+	ctx context.Context
+	got *[]*cefaspb.IndexCandidate
+}
 
-	_, err := srv.PutItem(ctx, &cefaspb.PutItemRequest{
-		Table: "FailMaintDocs",
-		Item: map[string]*cefaspb.AttributeValue{
-			"id": {Value: &cefaspb.AttributeValue_S{S: "a"}},
-			"v":  {Value: &cefaspb.AttributeValue_S{S: "one"}},
-		},
-	})
-	if status.Code(err) != codes.Internal {
-		t.Fatalf("status = %v, want Internal; err=%v", status.Code(err), err)
-	}
+func (s candidateStream) Context() context.Context { return s.ctx }
+func (s candidateStream) Send(c *cefaspb.IndexCandidate) error {
+	*s.got = append(*s.got, c)
+	return nil
 }
 
 func TestANNPluginIndexMaintenanceForGRPCAndBatch(t *testing.T) {
@@ -310,11 +341,9 @@ type recordedMaintenanceUpdate struct {
 }
 
 type recordingMaintenanceIndexPlugin struct {
-	mu        sync.Mutex
-	updates   []recordedMaintenanceUpdate
-	deletes   []model.Item
-	updateErr error
-	deleteErr error
+	mu      sync.Mutex
+	updates []recordedMaintenanceUpdate
+	deletes []model.Item
 }
 
 func (p *recordingMaintenanceIndexPlugin) Manifest() plugin.Manifest {
@@ -326,25 +355,19 @@ func (p *recordingMaintenanceIndexPlugin) Build(index.Descriptor, func(func(mode
 }
 
 func (p *recordingMaintenanceIndexPlugin) Update(_ index.Descriptor, oldItem, newItem model.Item) error {
-	if p.updateErr != nil {
-		return p.updateErr
-	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.updates = append(p.updates, recordedMaintenanceUpdate{
-		oldItem: clonePluginIndexItem(oldItem),
-		newItem: clonePluginIndexItem(newItem),
+		oldItem: oldItem,
+		newItem: newItem,
 	})
 	return nil
 }
 
 func (p *recordingMaintenanceIndexPlugin) Delete(_ index.Descriptor, key model.Item) error {
-	if p.deleteErr != nil {
-		return p.deleteErr
-	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	p.deletes = append(p.deletes, clonePluginIndexItem(key))
+	p.deletes = append(p.deletes, key)
 	return nil
 }
 
@@ -359,18 +382,7 @@ func (p *recordingMaintenanceIndexPlugin) Estimate(index.Descriptor, plugin.Inde
 func (p *recordingMaintenanceIndexPlugin) snapshot() ([]recordedMaintenanceUpdate, []model.Item) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	updates := make([]recordedMaintenanceUpdate, len(p.updates))
-	for i, u := range p.updates {
-		updates[i] = recordedMaintenanceUpdate{
-			oldItem: clonePluginIndexItem(u.oldItem),
-			newItem: clonePluginIndexItem(u.newItem),
-		}
-	}
-	deletes := make([]model.Item, len(p.deletes))
-	for i, d := range p.deletes {
-		deletes[i] = clonePluginIndexItem(d)
-	}
-	return updates, deletes
+	return slices.Clone(p.updates), slices.Clone(p.deletes)
 }
 
 type emptyMaintenanceCandidateSet struct{}
@@ -381,7 +393,6 @@ func (emptyMaintenanceCandidateSet) Close() error                   { return nil
 
 func newPluginIndexMaintenanceServer(t *testing.T, reg *plugin.Registry) (*GRPCServer, func()) {
 	t.Helper()
-	clearPluginIndexBookForTest()
 	db, err := pebble.Open(pebble.Options{Path: t.TempDir()})
 	if err != nil {
 		t.Fatalf("storage: %v", err)
@@ -393,7 +404,6 @@ func newPluginIndexMaintenanceServer(t *testing.T, reg *plugin.Registry) (*GRPCS
 	srv := NewGRPCServer(db, cat, nil)
 	srv.AttachPluginRegistry(reg)
 	return srv, func() {
-		clearPluginIndexBookForTest()
 		_ = db.Close()
 	}
 }

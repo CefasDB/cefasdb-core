@@ -22,20 +22,6 @@ type Result struct {
 	AffectedRows int
 }
 
-// ItemMutation describes one row-level DML change after the storage
-// mutation has succeeded. NewItem is nil for deletes; DeleteKey carries
-// the caller-supplied key even when the row did not previously exist.
-type ItemMutation struct {
-	Table     string
-	OldItem   types.Item
-	NewItem   types.Item
-	DeleteKey types.Item
-}
-
-// MutationHook lets API layers attach secondary maintenance to SQL DML
-// without teaching the SQL package about plugin registries.
-type MutationHook func(ItemMutation) error
-
 // Reader is the read surface the SQL executor needs from the storage
 // engine. Six methods over the limit suggested by the project's ISP
 // audit; kept together because each one is a distinct, irreducible
@@ -104,8 +90,7 @@ type Executor struct {
 	Storage              Storage
 	Catalog              CatalogMutator
 	DistanceResolver     func(table, field string, target types.AttributeValue) (cquery.DistanceOp, error)
-	ANNCandidateResolver func(table, field string, target types.AttributeValue, limit int) ([]cquery.TopKResult, bool, error)
-	MutationHook         MutationHook
+	ANNCandidateResolver func(ctx context.Context, table, field string, target types.AttributeValue, limit int) ([]cquery.TopKResult, bool, error)
 }
 
 // Execute is ExecuteContext without a way to cancel.
@@ -136,7 +121,7 @@ func (e *Executor) ExecuteContext(ctx context.Context, plan Plan) (*Result, erro
 	case *PlanSpatial:
 		return e.execSpatial(ctx, p)
 	case *PlanANN:
-		return e.execANN(p)
+		return e.execANN(ctx, p)
 	case *PlanCreateMaterializedView:
 		return e.execCreateMaterializedView(p)
 	case *PlanDropMaterializedView:
@@ -241,16 +226,11 @@ func (e *Executor) execDrop(p *PlanDropTable) (*Result, error) {
 }
 
 func (e *Executor) execInsert(p *PlanPutItem) (*Result, error) {
-	var prior types.Item
-	if p.If != nil || e.MutationHook != nil {
+	if p.If != nil {
 		// The condition is evaluated under the item's key lock, on the item
 		// the put replaces: a separate read let several concurrent
 		// INSERT ... IF NOT EXISTS succeed.
-		var err error
-		prior, err = e.Storage.PutItemFunc(p.Descriptor, p.Item, pebble.PutOptions{}, func(cur types.Item) error {
-			if p.If == nil {
-				return nil
-			}
+		_, err := e.Storage.PutItemFunc(p.Descriptor, p.Item, pebble.PutOptions{}, func(cur types.Item) error {
 			ok, evalErr := EvalBool(p.If, cur, nil)
 			if evalErr != nil {
 				return evalErr
@@ -265,11 +245,6 @@ func (e *Executor) execInsert(p *PlanPutItem) (*Result, error) {
 		}
 	} else if err := e.Storage.PutItemWith(p.Descriptor, p.Item, pebble.PutOptions{}); err != nil {
 		return nil, err
-	}
-	if e.MutationHook != nil {
-		if err := e.MutationHook(ItemMutation{Table: p.Table, OldItem: cloneItem(prior), NewItem: cloneItem(p.Item)}); err != nil {
-			return nil, err
-		}
 	}
 	res := &Result{AffectedRows: 1}
 	switch p.Returning {
@@ -314,11 +289,6 @@ func (e *Executor) execUpdate(p *PlanUpdate) (*Result, error) {
 	if next == nil {
 		return &Result{AffectedRows: 0}, nil
 	}
-	if e.MutationHook != nil {
-		if err := e.MutationHook(ItemMutation{Table: p.Table, OldItem: cloneItem(oldImage), NewItem: cloneItem(next)}); err != nil {
-			return nil, err
-		}
-	}
 	res := &Result{AffectedRows: 1}
 	switch p.Returning {
 	case ReturningNew, ReturningAll:
@@ -331,7 +301,7 @@ func (e *Executor) execUpdate(p *PlanUpdate) (*Result, error) {
 
 func (e *Executor) execDelete(p *PlanDelete) (*Result, error) {
 	var oldImage types.Item
-	if p.If != nil || p.Returning != ReturningNone || e.MutationHook != nil {
+	if p.If != nil || p.Returning != ReturningNone {
 		// The condition and the old image come from the same locked read
 		// as the delete, so a concurrent write cannot slip in between.
 		prior, err := e.Storage.DeleteItemFunc(p.Descriptor, p.Key, func(prior types.Item) error {
@@ -353,11 +323,6 @@ func (e *Executor) execDelete(p *PlanDelete) (*Result, error) {
 		oldImage = prior
 	} else if err := e.Storage.DeleteItemWith(p.Descriptor, p.Key, pebble.DeleteOptions{}); err != nil {
 		return nil, err
-	}
-	if e.MutationHook != nil {
-		if err := e.MutationHook(ItemMutation{Table: p.Table, OldItem: cloneItem(oldImage), DeleteKey: cloneItem(p.Key)}); err != nil {
-			return nil, err
-		}
 	}
 	res := &Result{AffectedRows: 1}
 	if (p.Returning == ReturningOld || p.Returning == ReturningAll) && oldImage != nil {
@@ -642,7 +607,7 @@ func (e *Executor) execSpatial(ctx context.Context, p *PlanSpatial) (*Result, er
 	return sink.result(nil)
 }
 
-func (e *Executor) execANN(p *PlanANN) (*Result, error) {
+func (e *Executor) execANN(ctx context.Context, p *PlanANN) (*Result, error) {
 	if e.DistanceResolver == nil {
 		return nil, fmt.Errorf("ANN distance resolver not configured")
 	}
@@ -659,7 +624,7 @@ func (e *Executor) execANN(p *PlanANN) (*Result, error) {
 			}
 			fanout = p.Limit * overscan
 		}
-		rows, ok, err := e.ANNCandidateResolver(p.Table, p.Field, p.Target, fanout)
+		rows, ok, err := e.ANNCandidateResolver(ctx, p.Table, p.Field, p.Target, fanout)
 		if err != nil {
 			return nil, err
 		}

@@ -4,15 +4,15 @@
 package pkid
 
 import (
-	"fmt"
 	"strings"
 
 	"github.com/CefasDb/cefasdb/internal/core/model"
 )
 
 // Of returns the string id of `item` under ks. Combines PK with SK
-// when SK is configured. Returns ("", true) when the item is missing
-// a key attribute; callers usually skip such items.
+// when SK is configured, in such a way that no two keys have the same
+// id. Returns ("", false) when the item is missing a key attribute;
+// callers usually skip such items.
 func Of(item model.Item, ks model.KeySchema) (string, bool) {
 	pk, ok := encode(item, ks.PK)
 	if !ok {
@@ -25,7 +25,7 @@ func Of(item model.Item, ks model.KeySchema) (string, bool) {
 	if !ok {
 		return "", false
 	}
-	return pk + "|" + sk, true
+	return strings.ReplaceAll(pk, "\x00", "\x00\xff") + "\x00\x01" + sk, true
 }
 
 // FieldString returns item[field] as a plain string when the
@@ -47,31 +47,16 @@ func FieldString(item model.Item, field string) (string, bool) {
 	return "", false
 }
 
+// encode is FieldString with the type, as a string and a number can look the same.
 func encode(item model.Item, field string) (string, bool) {
-	if field == "" {
+	v, ok := FieldString(item, field)
+	switch {
+	case !ok:
 		return "", false
+	case item[field].T == model.AttrN:
+		return "n" + v, true
+	case item[field].T == model.AttrB:
+		return "b" + v, true
 	}
-	v, ok := item[field]
-	if !ok {
-		return "", false
-	}
-	switch v.T {
-	case model.AttrS:
-		return v.S, true
-	case model.AttrN:
-		return v.N, true
-	case model.AttrB:
-		return fmt.Sprintf("b%x", v.B), true
-	}
-	return "", false
-}
-
-// SplitPK splits the (PK, SK) bundle Of returned. Useful when a
-// plugin stored ids via Of and now needs to reconstruct keys.
-func SplitPK(id string) (pk, sk string) {
-	i := strings.IndexByte(id, '|')
-	if i < 0 {
-		return id, ""
-	}
-	return id[:i], id[i+1:]
+	return "s" + v, true
 }

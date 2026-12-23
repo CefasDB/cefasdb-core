@@ -3,7 +3,6 @@ package server
 import (
 	"context"
 	"fmt"
-	"sort"
 	"strings"
 
 	"google.golang.org/grpc/codes"
@@ -19,11 +18,6 @@ import (
 
 const annVectorBind = ":vector"
 
-type annIndexRef struct {
-	build index.Descriptor
-	cfg   annConfig
-}
-
 type annTopKResult struct {
 	rows           []cquery.TopKResult
 	candidateCount int
@@ -32,19 +26,14 @@ type annTopKResult struct {
 var exactTopKScanFallbackHook func(table, field, explicit string)
 
 func (s *GRPCServer) findANNDescriptor(table, field string, target model.AttributeValue) (index.Descriptor, annConfig, bool, error) {
-	descs, err := s.pluginIndexDescriptorsForTable(table)
+	descs, err := s.db.PluginIndexDescriptorsOf(table)
 	if err != nil {
 		return index.Descriptor{}, annConfig{}, false, err
 	}
-	matches := make([]index.Descriptor, 0, len(descs))
 	for _, desc := range descs {
-		if desc.Table == table && strings.EqualFold(desc.PluginName, "ann") {
-			matches = append(matches, desc)
+		if !strings.EqualFold(desc.PluginName, "ann") {
+			continue
 		}
-	}
-	sort.Slice(matches, func(i, j int) bool { return matches[i].Name < matches[j].Name })
-
-	for _, desc := range matches {
 		cfg, err := parseANNConfig(desc.PluginConfig)
 		if err != nil {
 			return index.Descriptor{}, annConfig{}, false, err
@@ -65,85 +54,46 @@ func (s *GRPCServer) findANNDescriptor(table, field string, target model.Attribu
 	return index.Descriptor{}, annConfig{}, false, nil
 }
 
-func (s *GRPCServer) findANNIndex(table, field string, target model.AttributeValue) (annIndexRef, bool, error) {
-	stored, cfg, ok, err := s.findANNDescriptor(table, field, target)
-	if err != nil || !ok {
-		return annIndexRef{}, ok, err
-	}
-	td, err := s.cat.Describe(table)
-	if err != nil {
-		return annIndexRef{}, false, mapStorageErr(err)
-	}
-	_, build, err := normalizePluginIndexDescriptor(stored, td)
-	if err != nil {
-		return annIndexRef{}, false, err
-	}
-	return annIndexRef{build: build, cfg: cfg}, true, nil
-}
-
-func (s *GRPCServer) indexedANNTopK(table, field string, target model.AttributeValue, limit int, explicitMetric string) (annTopKResult, bool, error) {
+func (s *GRPCServer) indexedANNTopK(ctx context.Context, table, field string, target model.AttributeValue, limit int, explicitMetric string) (annTopKResult, bool, error) {
 	if limit <= 0 {
 		return annTopKResult{}, false, status.Error(codes.InvalidArgument, "ann limit must be > 0")
 	}
-	ref, ok, err := s.findANNIndex(table, field, target)
+	stored, cfg, ok, err := s.findANNDescriptor(table, field, target)
 	if err != nil || !ok {
 		return annTopKResult{}, ok, err
 	}
-	if explicit := strings.TrimSpace(explicitMetric); explicit != "" && !strings.EqualFold(explicit, ref.cfg.Metric) {
+	if explicit := strings.TrimSpace(explicitMetric); explicit != "" && !strings.EqualFold(explicit, cfg.Metric) {
 		return annTopKResult{}, true, status.Errorf(codes.InvalidArgument,
-			"distance_operator %q does not match ann index metric %q", explicit, ref.cfg.Metric)
+			"distance_operator %q does not match ann index metric %q", explicit, cfg.Metric)
 	}
-
-	idxPlug, ok := s.pluginRegistry().Lookup(ref.build.PluginName)
-	if !ok {
-		return annTopKResult{}, true, status.Errorf(codes.FailedPrecondition, "plugin %q not registered", ref.build.PluginName)
+	x, err := s.pluginIndexOf(stored)
+	if err != nil {
+		return annTopKResult{}, true, err
 	}
-	idx, ok := idxPlug.(plugin.IndexPlugin)
+	distPlug, ok := s.pluginRegistry().Lookup(cfg.Metric)
 	if !ok {
-		return annTopKResult{}, true, status.Errorf(codes.InvalidArgument, "plugin %q is not an IndexPlugin", ref.build.PluginName)
-	}
-	distPlug, ok := s.pluginRegistry().Lookup(ref.cfg.Metric)
-	if !ok {
-		return annTopKResult{}, true, status.Errorf(codes.NotFound, "distance plugin %q not registered", ref.cfg.Metric)
+		return annTopKResult{}, true, status.Errorf(codes.NotFound, "distance plugin %q not registered", cfg.Metric)
 	}
 	dist, ok := distPlug.(plugin.DistancePlugin)
 	if !ok {
-		return annTopKResult{}, true, status.Errorf(codes.InvalidArgument, "plugin %q is not a DistancePlugin", ref.cfg.Metric)
+		return annTopKResult{}, true, status.Errorf(codes.InvalidArgument, "plugin %q is not a DistancePlugin", cfg.Metric)
 	}
-
-	cs, err := idx.Query(ref.build, plugin.IndexQuery{
-		Binds: map[string]model.AttributeValue{
-			annVectorBind: target,
-		},
-		Limit: limit,
-	})
-	if err != nil {
-		return annTopKResult{}, true, status.Errorf(codes.Internal, "ann query: %v", err)
-	}
-	defer cs.Close()
-
 	eng, err := cquery.NewTopK(dist, field, target, limit)
 	if err != nil {
 		return annTopKResult{}, true, status.Error(codes.InvalidArgument, err.Error())
 	}
-	count := 0
-	for {
-		cand, ok := cs.Next()
-		if !ok {
-			break
-		}
-		count++
-		if err := eng.Observe(cand.Key); err != nil {
+	found, err := s.queryPluginIndex(ctx, x, pluginQuery{
+		binds: map[string]model.AttributeValue{annVectorBind: target}, limit: limit, first: limit,
+	})
+	if err != nil {
+		return annTopKResult{}, true, err
+	}
+	for _, c := range found {
+		if err := eng.Observe(c.Key); err != nil {
 			return annTopKResult{}, true, status.Errorf(codes.InvalidArgument, "observe: %v", err)
 		}
 	}
-	if err := cs.Err(); err != nil {
-		return annTopKResult{}, true, status.Errorf(codes.Internal, "ann candidates: %v", err)
-	}
-	return annTopKResult{
-		rows:           eng.Result(),
-		candidateCount: count,
-	}, true, nil
+	return annTopKResult{rows: eng.Result(), candidateCount: len(found)}, true, nil
 }
 
 func (s *GRPCServer) exactScanTopK(ctx context.Context, table, field string, target model.AttributeValue, limit int, dist cquery.DistanceOp, explicit string) ([]cquery.TopKResult, int, error) {

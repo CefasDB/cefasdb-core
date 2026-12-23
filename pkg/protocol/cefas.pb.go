@@ -1821,11 +1821,14 @@ func (x *ScanShardRequest) GetShardId() uint32 {
 }
 
 type QueryIndexRequest struct {
-	state         protoimpl.MessageState     `protogen:"open.v1"`
-	Table         string                     `protobuf:"bytes,1,opt,name=table,proto3" json:"table,omitempty"`
-	IndexName     string                     `protobuf:"bytes,2,opt,name=index_name,json=indexName,proto3" json:"index_name,omitempty"`
-	Binds         map[string]*AttributeValue `protobuf:"bytes,3,rep,name=binds,proto3" json:"binds,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
-	Limit         int32                      `protobuf:"varint,4,opt,name=limit,proto3" json:"limit,omitempty"`
+	state     protoimpl.MessageState     `protogen:"open.v1"`
+	Table     string                     `protobuf:"bytes,1,opt,name=table,proto3" json:"table,omitempty"`
+	IndexName string                     `protobuf:"bytes,2,opt,name=index_name,json=indexName,proto3" json:"index_name,omitempty"`
+	Binds     map[string]*AttributeValue `protobuf:"bytes,3,rep,name=binds,proto3" json:"binds,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
+	Limit     int32                      `protobuf:"varint,4,opt,name=limit,proto3" json:"limit,omitempty"`
+	// shard_id asks for the rows of one shard. Without it, and on a node of an
+	// older version, the answer has those of all shards of the node.
+	ShardId       *uint32 `protobuf:"varint,5,opt,name=shard_id,json=shardId,proto3,oneof" json:"shard_id,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -1884,6 +1887,13 @@ func (x *QueryIndexRequest) GetBinds() map[string]*AttributeValue {
 func (x *QueryIndexRequest) GetLimit() int32 {
 	if x != nil {
 		return x.Limit
+	}
+	return 0
+}
+
+func (x *QueryIndexRequest) GetShardId() uint32 {
+	if x != nil && x.ShardId != nil {
+		return *x.ShardId
 	}
 	return 0
 }
@@ -15535,17 +15545,19 @@ const file_cefas_proto_rawDesc = "" +
 	"descriptor\"C\n" +
 	"\x10ScanShardRequest\x12\x14\n" +
 	"\x05table\x18\x01 \x01(\tR\x05table\x12\x19\n" +
-	"\bshard_id\x18\x02 \x01(\rR\ashardId\"\xf0\x01\n" +
+	"\bshard_id\x18\x02 \x01(\rR\ashardId\"\x9d\x02\n" +
 	"\x11QueryIndexRequest\x12\x14\n" +
 	"\x05table\x18\x01 \x01(\tR\x05table\x12\x1d\n" +
 	"\n" +
 	"index_name\x18\x02 \x01(\tR\tindexName\x12<\n" +
 	"\x05binds\x18\x03 \x03(\v2&.cefas.v1.QueryIndexRequest.BindsEntryR\x05binds\x12\x14\n" +
-	"\x05limit\x18\x04 \x01(\x05R\x05limit\x1aR\n" +
+	"\x05limit\x18\x04 \x01(\x05R\x05limit\x12\x1e\n" +
+	"\bshard_id\x18\x05 \x01(\rH\x00R\ashardId\x88\x01\x01\x1aR\n" +
 	"\n" +
 	"BindsEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12.\n" +
-	"\x05value\x18\x02 \x01(\v2\x18.cefas.v1.AttributeValueR\x05value:\x028\x01\"S\n" +
+	"\x05value\x18\x02 \x01(\v2\x18.cefas.v1.AttributeValueR\x05value:\x028\x01B\v\n" +
+	"\t_shard_id\"S\n" +
 	"\x13BatchWriteMVRequest\x12\x12\n" +
 	"\x04view\x18\x01 \x01(\tR\x04view\x12(\n" +
 	"\x03ops\x18\x02 \x03(\v2\x16.cefas.v1.BatchWriteOpR\x03ops\"\x16\n" +
@@ -17583,6 +17595,7 @@ func file_cefas_proto_init() {
 	if File_cefas_proto != nil {
 		return
 	}
+	file_cefas_proto_msgTypes[29].OneofWrappers = []any{}
 	file_cefas_proto_msgTypes[108].OneofWrappers = []any{
 		(*AttributeValue_S)(nil),
 		(*AttributeValue_N)(nil),

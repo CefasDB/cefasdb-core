@@ -400,6 +400,15 @@ func TestGeoAudienceStreams(t *testing.T) {
 	if err != nil {
 		t.Fatalf("create-index: %v", err)
 	}
+	for _, radius := range []float64{0, -1} {
+		stream, err := stub.GeoAudience(ctx, &cefaspb.GeoAudienceRequest{Table: "Stores", Lat: -23.5505, Lon: -46.6333, RadiusMeters: radius})
+		if err == nil {
+			_, err = stream.Recv()
+		}
+		if status.Code(err) != codes.InvalidArgument {
+			t.Errorf("radius %v: %v", radius, err)
+		}
+	}
 	stream, err := stub.GeoAudience(ctx, &cefaspb.GeoAudienceRequest{
 		Table: "Stores", Index: "loc_geo",
 		Lat: -23.5505, Lon: -46.6333, RadiusMeters: 2000,

@@ -10,6 +10,7 @@ import (
 
 	"github.com/CefasDb/cefasdb/internal/catalog"
 	"github.com/CefasDb/cefasdb/internal/cluster"
+	"github.com/CefasDb/cefasdb/internal/core/index"
 	cefaspb "github.com/CefasDb/cefasdb/pkg/protocol"
 	"github.com/CefasDb/cefasdb/pkg/types"
 )
@@ -64,7 +65,7 @@ func (c *core) dropTable(ctx context.Context, name string) error {
 	if err := c.db.DeletePluginIndexDescriptorsForTable(name); err != nil {
 		return err
 	}
-	removeCachedPluginIndexDescriptorsForTable(name)
+	c.dropPluginIndexes(func(desc index.Descriptor) bool { return desc.Table == name })
 	if c.manager != nil {
 		ctx, cancel := context.WithTimeout(ctx, clearTimeout)
 		defer cancel()

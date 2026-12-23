@@ -39,15 +39,23 @@ type IndexPlugin interface {
 	// Build seeds the index from an initial item stream — used by
 	// CreateIndex on a pre-populated table.
 	Build(desc index.Descriptor, items func(yield func(model.Item) bool)) error
-	// Update reflects a row mutation (old may be nil on insert).
+	// Update reflects a row mutation. oldItem is the row that newItem replaces, or nil if
+	// the index does not have it. After an error the index must be without either of them:
+	// the write is already done, and the server goes on without this row.
 	Update(desc index.Descriptor, oldItem, newItem model.Item) error
-	// Delete removes any pointers the plugin maintains for key.
-	Delete(desc index.Descriptor, key model.Item) error
+	// Delete removes any pointers the plugin maintains for a row.
+	Delete(desc index.Descriptor, oldItem model.Item) error
 	// Query produces a candidate set for the request.
 	Query(desc index.Descriptor, req IndexQuery) (CandidateSet, error)
 	// Estimate returns the candidate-count the planner uses for
 	// cost-model decisions.
 	Estimate(desc index.Descriptor, req IndexQuery) (int, error)
+}
+
+// IndexDropper is an optional interface of an IndexPlugin.
+type IndexDropper interface {
+	// Drop frees what the plugin keeps for an index that nobody uses any more.
+	Drop(desc index.Descriptor)
 }
 
 // IndexQuery describes what the planner is asking an index plugin for.

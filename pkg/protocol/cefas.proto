@@ -233,10 +233,10 @@ service Replica {
   // host the shard, so the caller can try a different peer.
   rpc ScanShard(ScanShardRequest) returns (stream Item);
 
-  // QueryIndex runs a plugin-backed secondary index query against
-  // the local slice on the receiving node and streams candidates
-  // back. Coordinators fan QueryIndex out across every node hosting
-  // a replica of the table to build the full result set.
+  // QueryIndex streams what a plugin index finds in the rows of one shard,
+  // the best first, for a node that does not have a replica of it. Returns
+  // UNAVAILABLE when the receiving node has none either, or does not know the
+  // index yet.
   rpc QueryIndex(QueryIndexRequest) returns (stream IndexCandidate);
 
   // BatchWriteMV, AtomicUpdateMV and BatchWriteGI have no effect: a node of an
@@ -268,6 +268,10 @@ message QueryIndexRequest {
   string                       index_name = 2;
   map<string, AttributeValue>  binds      = 3;
   int32                        limit      = 4;
+
+  // shard_id asks for the rows of one shard. Without it, and on a node of an
+  // older version, the answer has those of all shards of the node.
+  optional uint32              shard_id   = 5;
 }
 
 // BatchWriteMVRequest carries a coalesced MV cascade for the named

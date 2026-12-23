@@ -57,6 +57,7 @@ type testLeader struct {
 	entries atomic.Int64
 	before  func(entry []byte)
 	applied func(entry int64) // called after each one
+	also    *DB               // applies them too
 }
 
 func (l *testLeader) IsLeader() bool              { return !l.follows.Load() }
@@ -74,6 +75,11 @@ func (l *testLeader) ReplicateInTerm(repr []byte, term uint64) error {
 func (l *testLeader) Replicate(repr []byte) error {
 	if l.before != nil {
 		l.before(repr)
+	}
+	if l.also != nil {
+		if err := l.also.ApplyCommittedBatch(repr); err != nil {
+			return err
+		}
 	}
 	err := l.db.ApplyCommittedBatch(repr)
 	if n := l.entries.Add(1); err == nil && l.applied != nil {

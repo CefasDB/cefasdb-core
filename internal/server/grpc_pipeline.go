@@ -157,7 +157,7 @@ func (s *GRPCServer) Recommend(ctx context.Context, req *cefaspb.RecommendReques
 }
 
 func (s *GRPCServer) recommendCandidates(ctx context.Context, table, field, explicit string, target types.AttributeValue, candidateLimit int, dist cquery.DistanceOp) ([]cquery.TopKResult, int, error) {
-	if ann, ok, err := s.indexedANNTopK(table, field, target, candidateLimit, explicit); err != nil {
+	if ann, ok, err := s.indexedANNTopK(ctx, table, field, target, candidateLimit, explicit); err != nil {
 		return nil, 0, err
 	} else if ok {
 		return ann.rows, ann.candidateCount, nil

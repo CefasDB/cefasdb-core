@@ -24,7 +24,7 @@ import (
 	"github.com/CefasDb/cefasdb/internal/core/index"
 	"github.com/CefasDb/cefasdb/internal/core/model"
 	"github.com/CefasDb/cefasdb/pkg/plugin"
-	"github.com/CefasDb/cefasdb/internal/plugin/internal/pkid"
+	"github.com/CefasDb/cefasdb/internal/plugin/pkid"
 	"github.com/CefasDb/cefasdb/internal/plugin/internal/vecattr"
 )
 
@@ -164,6 +164,13 @@ func parseConfig(raw []byte) (Config, error) {
 }
 
 func key(d index.Descriptor) string { return d.Table + "/" + d.Name }
+
+// Drop forgets an index.
+func (p *Plugin) Drop(d index.Descriptor) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	delete(p.states, key(d))
+}
 
 func (p *Plugin) stateFor(d index.Descriptor) (*State, error) {
 	p.mu.Lock()

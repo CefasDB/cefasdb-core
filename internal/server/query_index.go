@@ -87,26 +87,3 @@ func hasLSI(td types.TableDescriptor, name string) bool {
 	}
 	return false
 }
-
-func primaryIdentity(item types.Item, ks types.KeySchema) (string, error) {
-	pk, ok := item[ks.PK]
-	if !ok {
-		return "", fmt.Errorf("primary PK %q missing on item", ks.PK)
-	}
-	pkBytes, err := storage.AttrCanonicalBytes(pk)
-	if err != nil {
-		return "", err
-	}
-	var skBytes []byte
-	if ks.SK != "" {
-		sk, ok := item[ks.SK]
-		if !ok {
-			return "", fmt.Errorf("primary SK %q missing on item", ks.SK)
-		}
-		skBytes, err = storage.AttrCanonicalBytes(sk)
-		if err != nil {
-			return "", err
-		}
-	}
-	return fmt.Sprintf("%d:%s/%d:%s", len(pkBytes), string(pkBytes), len(skBytes), string(skBytes)), nil
-}

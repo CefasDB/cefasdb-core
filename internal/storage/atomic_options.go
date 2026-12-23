@@ -50,7 +50,6 @@ type AtomicOptions struct {
 // APPLY — the new value of the affected attribute).
 type AtomicResult struct {
 	Item     types.Item
-	OldItem  types.Item
 	Returned []types.AttributeValue
 	Created  bool // true when the item did not exist prior
 }

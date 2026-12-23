@@ -553,12 +553,11 @@ func createTableWithRetry(ctx context.Context, c cfg, cs *clients, target routeT
 
 // ensurePluginIndexes attaches every plugin named in -with-plugin-index
 // (comma-separated) to the bench table. Each plugin becomes
-// "bench-idx-<plugin>" so the server's applyPluginIndexPlan loop sees
-// as many descriptors as the caller supplied.
+// "bench-idx-<plugin>", so that every node keeps as many indexes as the
+// caller supplied.
 //
-// CreateIndex works against any node since epic #475 (local plugin
-// indexes with cross-node query fanout). The loadtest still walks
-// every node so that a single peer down does not abort the run.
+// Only the node that leads shard 0 creates an index, so the loadtest
+// walks every node until one does.
 func ensurePluginIndexes(ctx context.Context, c cfg, cs *clients) error {
 	if c.WithPluginIndex == "" {
 		return nil

@@ -20,19 +20,22 @@ import (
 	"google.golang.org/grpc/status"
 
 	"github.com/CefasDb/cefasdb/internal/server"
+	cefassql "github.com/CefasDb/cefasdb/internal/sql"
 	"github.com/CefasDb/cefasdb/internal/storage"
+	"github.com/CefasDb/cefasdb/pkg/encoding/ddbjson"
 	cefaspb "github.com/CefasDb/cefasdb/pkg/protocol"
 	"github.com/CefasDb/cefasdb/pkg/types"
 )
 
 // A derivedModel knows the rows of some tables, because every write goes through it. So it
-// knows what every read of their views and global indexes must return.
+// knows what every read of their views, global indexes and plugin indexes must return.
 type derivedModel struct {
 	nodes   []*multiRaftServerNode
 	rng     *rand.Rand
 	tables  []*modelTable
 	views   []*modelView
 	indexes []*modelIndex
+	plugins []*modelPlugin
 	exact   bool           // no answer may be behind, not only those of strong reads
 	behind  bool           // every answer may
 	expires bool           // some items expire at once, and a sweep deletes them soon
@@ -72,6 +75,7 @@ type modelTable struct {
 	key    func(rng *rand.Rand) types.Item
 	values map[string]func(rng *rand.Rand) types.AttributeValue
 	rows   map[string]types.Item // by shownKey
+	odd    bool                  // some rows have vectors that no index takes
 }
 
 type modelView struct {
@@ -113,10 +117,15 @@ func show(item types.Item, attributes ...string) string {
 	for _, name := range attributes {
 		if v, ok := item[name]; name != "" && ok {
 			text := v.S
-			if v.T == types.AttrN {
+			switch v.T {
+			case types.AttrN:
 				if r, ok := new(big.Rat).SetString(v.N); ok {
 					text = "#" + r.RatString()
 				}
+			case types.AttrVec:
+				text = fmt.Sprint(v.Vec)
+			case types.AttrM:
+				text = "{" + show(v.M) + "}"
 			}
 			fmt.Fprintf(&out, "%s=%s;", name, text)
 		}
@@ -169,6 +178,10 @@ func newDerivedModel(t *testing.T, seed uint64, expires bool, class string, node
 			}
 			return num(future)
 		},
+		"emb": func(rng *rand.Rand) types.AttributeValue {
+			return vector(float64(rng.IntN(4)-1), float64(rng.IntN(4)-1), float64(rng.IntN(4)-1))
+		},
+		"loc": func(rng *rand.Rand) types.AttributeValue { return place(randomPlace(rng)) },
 	}
 	events := &modelTable{name: "events", keys: types.KeySchema{PK: "id"}, values: values, rows: map[string]types.Item{},
 		key: func(rng *rand.Rand) types.Item { return types.Item{"id": str(fmt.Sprintf("e%d", rng.IntN(40)))} }}
@@ -193,6 +206,7 @@ func newDerivedModel(t *testing.T, seed uint64, expires bool, class string, node
 		{name: "events_n", base: events, column: "n"},
 		{name: "notes_email", base: notes, column: "email", project: []string{"n"}},
 	}
+	m.plugins = newModelPlugins(events, notes)
 	for _, table := range m.tables {
 		m.createTable(t, table)
 	}
@@ -233,6 +247,11 @@ func (m *derivedModel) client(name string, seed uint64) *derivedModel {
 		own := *x
 		own.base = of(x.base)
 		c.indexes = append(c.indexes, &own)
+	}
+	for _, x := range m.plugins {
+		own := *x
+		own.base = of(x.base)
+		c.plugins = append(c.plugins, &own)
 	}
 	return c
 }
@@ -293,6 +312,9 @@ func (m *derivedModel) createDerived(t *testing.T) {
 	}
 	for _, x := range m.indexes {
 		m.createIndex(t, x)
+	}
+	for _, x := range m.plugins {
+		m.createPlugin(t, x)
 	}
 }
 
@@ -358,6 +380,7 @@ func (m *derivedModel) again(t *testing.T) {
 			return err
 		})
 		clear(table.rows)
+		table.odd = false
 		m.createTable(t, table)
 		for range 10 {
 			m.do(t, "PutItem", table, m.randomOps("PutItem", table))
@@ -370,6 +393,11 @@ func (m *derivedModel) again(t *testing.T) {
 		for _, x := range m.indexes {
 			if x.base == table {
 				m.createIndex(t, x)
+			}
+		}
+		for _, x := range m.plugins {
+			if x.base == table {
+				m.createPlugin(t, x)
 			}
 		}
 		return
@@ -646,18 +674,18 @@ var modelWrites = map[string]struct {
 		return n.sql(deleteSQL(table, ops[0]))
 	}},
 	"HTTP PutItem": {do: func(n *multiRaftServerNode, table *modelTable, ops []modelOp) error {
-		return post(n.http, "/v1/PutItem", toJSON(map[string]any{"table": table.name, "item": ddb(ops[0].item)}), nil)
+		return post(n.http, "/v1/PutItem", toJSON(map[string]any{"table": table.name, "item": ddbjson.EncodeItem(ops[0].item)}), nil)
 	}},
 	"HTTP DeleteItem": {delete: true, do: func(n *multiRaftServerNode, table *modelTable, ops []modelOp) error {
-		return post(n.http, "/v1/DeleteItem", toJSON(map[string]any{"table": table.name, "key": ddb(ops[0].key)}), nil)
+		return post(n.http, "/v1/DeleteItem", toJSON(map[string]any{"table": table.name, "key": ddbjson.EncodeItem(ops[0].key)}), nil)
 	}},
 	"HTTP BatchWriteItem": {many: true, delete: true, do: func(n *multiRaftServerNode, table *modelTable, ops []modelOp) error {
 		var all []map[string]any
 		for _, op := range ops {
 			if op.item == nil {
-				all = append(all, map[string]any{"op": "delete", "key": ddb(op.key)})
+				all = append(all, map[string]any{"op": "delete", "key": ddbjson.EncodeItem(op.key)})
 			} else {
-				all = append(all, map[string]any{"op": "put", "item": ddb(op.item)})
+				all = append(all, map[string]any{"op": "put", "item": ddbjson.EncodeItem(op.item)})
 			}
 		}
 		return post(n.http, "/v1/BatchWriteItem", toJSON(map[string]any{"table": table.name, "ops": all}), nil)
@@ -679,10 +707,11 @@ func (n *multiRaftServerNode) sql(stmt string) error {
 }
 
 func literal(v types.AttributeValue) string {
-	if v.T == types.AttrN {
-		return v.N
+	out, err := cefassql.LiteralFromAttr(v)
+	if err != nil {
+		panic(err)
 	}
-	return "'" + strings.ReplaceAll(v.S, "'", "''") + "'"
+	return out
 }
 
 func assignments(table *modelTable, op modelOp, value func(name string, v types.AttributeValue) string) string {
@@ -748,6 +777,12 @@ func (m *derivedModel) randomOps(api string, table *modelTable) []modelOp {
 			if m.rng.IntN(5) > 0 {
 				op.item[name] = value(m.rng)
 			}
+		}
+		if table.odd && m.rng.IntN(15) == 0 {
+			op.item["emb"] = vector(1, 2)
+		}
+		if strings.Contains(api, "SQL") || api == "UpdateItem" {
+			delete(op.item, "loc") // SQL cannot write a map
 		}
 		if can.merge && len(op.item) == 0 {
 			op.item["v"] = table.values["v"](m.rng)
@@ -888,8 +923,8 @@ var modelKeyReads = map[string]func(n *multiRaftServerNode, table string, keys t
 	},
 	"HTTP GetItem": func(n *multiRaftServerNode, table string, _ types.KeySchema, all []types.Item) (out []types.Item, err error) {
 		for _, key := range all {
-			var got struct{ Item map[string]map[string]string }
-			if err := post(n.http, "/v1/GetItem", toJSON(map[string]any{"table": table, "key": ddb(key)}), &got); err != nil {
+			var got struct{ Item ddbjson.Item }
+			if err := post(n.http, "/v1/GetItem", toJSON(map[string]any{"table": table, "key": ddbjson.EncodeItem(key)}), &got); err != nil {
 				var status *statusError
 				if errors.As(err, &status) && status.code == http.StatusNotFound {
 					continue
@@ -903,10 +938,10 @@ var modelKeyReads = map[string]func(n *multiRaftServerNode, table string, keys t
 	"HTTP BatchGetItem": func(n *multiRaftServerNode, table string, _ types.KeySchema, all []types.Item) ([]types.Item, error) {
 		var keys []any
 		for _, key := range all {
-			keys = append(keys, ddb(key))
+			keys = append(keys, ddbjson.EncodeItem(key))
 		}
 		var got struct {
-			Items []map[string]map[string]string
+			Items []ddbjson.Item
 		}
 		err := post(n.http, "/v1/BatchGetItem", toJSON(map[string]any{"table": table, "keys": keys}), &got)
 		return fromDDB(got.Items...), err
@@ -922,15 +957,15 @@ var modelQueries = map[string]func(n *multiRaftServerNode, table, index string, 
 		return n.query(table, index, pk, low, high, limit, cefaspb.Consistency_CONSISTENCY_STRONG)
 	},
 	"HTTP Query": func(n *multiRaftServerNode, table, index string, _ types.KeySchema, pk, low, high types.AttributeValue, limit int) ([]types.Item, error) {
-		req := map[string]any{"table": table, "indexName": index, "pkValue": ddbValue(pk), "limit": limit}
+		req := map[string]any{"table": table, "indexName": index, "pkValue": ddbjson.FromAttr(pk), "limit": limit}
 		if low.T != types.AttrNull {
-			req["skLow"] = ddbValue(low)
+			req["skLow"] = ddbjson.FromAttr(low)
 		}
 		if high.T != types.AttrNull {
-			req["skHigh"] = ddbValue(high)
+			req["skHigh"] = ddbjson.FromAttr(high)
 		}
 		var got struct {
-			Items []map[string]map[string]string
+			Items []ddbjson.Item
 		}
 		err := post(n.http, "/v1/Query", toJSON(req), &got)
 		return fromDDB(got.Items...), err
@@ -947,7 +982,7 @@ var modelQueries = map[string]func(n *multiRaftServerNode, table, index string, 
 			return nil, errNotForSQL
 		}
 		var got struct {
-			Rows []map[string]map[string]string
+			Rows []ddbjson.Item
 		}
 		err := post(n.http, "/v1/Sql", sqlBody(partitionSQL(table, keys, pk, low, high, limit)), &got)
 		return fromDDB(got.Rows...), err
@@ -996,7 +1031,7 @@ var modelScans = map[string]func(n *multiRaftServerNode, table string) ([]types.
 	},
 	"HTTP SQL scan": func(n *multiRaftServerNode, table string) ([]types.Item, error) {
 		var got struct {
-			Rows []map[string]map[string]string
+			Rows []ddbjson.Item
 		}
 		err := post(n.http, "/v1/Sql", sqlBody("SELECT * FROM "+table+" ALLOW SCAN LIMIT 100000"), &got)
 		return fromDDB(got.Rows...), err
@@ -1041,6 +1076,9 @@ func (m *derivedModel) check(t *testing.T, share float64) {
 		}
 		for _, x := range m.indexes {
 			m.checkIndex(t, node, x, skip)
+		}
+		for _, x := range m.plugins {
+			m.checkPlugin(t, node, x, skip)
 		}
 	}
 }
@@ -1270,8 +1308,13 @@ func (m *derivedModel) checkEntries(t *testing.T, node *multiRaftServerNode, x *
 // ---------- encodings ----------
 
 func attrPB(v types.AttributeValue) *cefaspb.AttributeValue {
-	if v.T == types.AttrN {
+	switch v.T {
+	case types.AttrN:
 		return &cefaspb.AttributeValue{Value: &cefaspb.AttributeValue_N{N: v.N}}
+	case types.AttrVec:
+		return pbVec(v.Vec...)
+	case types.AttrM:
+		return &cefaspb.AttributeValue{Value: &cefaspb.AttributeValue_M{M: &cefaspb.Map{Values: toPB(v.M)}}}
 	}
 	return pbString(v.S)
 }
@@ -1287,9 +1330,14 @@ func toPB(item types.Item) pbItem {
 func fromPB(item pbItem) types.Item {
 	out := types.Item{}
 	for name, v := range item {
-		if _, ok := v.GetValue().(*cefaspb.AttributeValue_N); ok {
+		switch v.GetValue().(type) {
+		case *cefaspb.AttributeValue_N:
 			out[name] = num(v.GetN())
-		} else {
+		case *cefaspb.AttributeValue_V:
+			out[name] = vector(v.GetV().GetValues()...)
+		case *cefaspb.AttributeValue_M:
+			out[name] = types.AttributeValue{T: types.AttrM, M: fromPB(v.GetM().GetValues())}
+		default:
 			out[name] = str(v.GetS())
 		}
 	}
@@ -1305,33 +1353,14 @@ func fromPBs(items []*cefaspb.Item) (out []types.Item) {
 	return out
 }
 
-func ddbValue(v types.AttributeValue) map[string]string {
-	if v.T == types.AttrN {
-		return map[string]string{"N": v.N}
-	}
-	return map[string]string{"S": v.S}
-}
-
-func ddb(item types.Item) map[string]any {
-	out := map[string]any{}
-	for name, v := range item {
-		out[name] = ddbValue(v)
-	}
-	return out
-}
-
-func fromDDB(items ...map[string]map[string]string) (out []types.Item) {
+func fromDDB(items ...ddbjson.Item) (out []types.Item) {
 	for _, item := range items {
 		if len(item) == 0 {
 			continue
 		}
-		row := types.Item{}
-		for name, v := range item {
-			if n, ok := v["N"]; ok {
-				row[name] = num(n)
-			} else {
-				row[name] = str(v["S"])
-			}
+		row, err := ddbjson.DecodeItem(item)
+		if err != nil {
+			panic(err)
 		}
 		out = append(out, row)
 	}

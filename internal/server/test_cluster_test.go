@@ -136,5 +136,6 @@ func (c *testCluster) anywhere(t *testing.T, what string, do func(n *multiRaftSe
 // notYet reports whether a node does not know a new table, view or index, since it is
 // behind.
 func notYet(err error) bool {
-	return status.Code(err) == codes.NotFound || strings.Contains(err.Error(), types.ErrTableNotFound.Error())
+	return status.Code(err) == codes.NotFound || strings.Contains(err.Error(), types.ErrTableNotFound.Error()) ||
+		strings.Contains(err.Error(), "no ann index") || strings.Contains(err.Error(), "not registered; create")
 }

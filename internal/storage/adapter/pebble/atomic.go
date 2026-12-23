@@ -306,7 +306,7 @@ func (d *DB) AtomicUpdate(td types.TableDescriptor, keyAttrs types.Item, opts At
 	if err := w.commit(b); err != nil {
 		return AtomicResult{}, err
 	}
-	res = AtomicResult{Item: newItem, OldItem: priorItem, Returned: returned, Created: created}
+	res = AtomicResult{Item: newItem, Returned: returned, Created: created}
 	if dedupKey != "" {
 		d.atomicDedupStore(dedupKey, res, time.Now())
 	}
@@ -434,7 +434,6 @@ func (d *DB) atomicDedupRemove(elem *list.Element) {
 func cloneAtomicResult(in AtomicResult) AtomicResult {
 	return AtomicResult{
 		Item:     cloneItemDeep(in.Item),
-		OldItem:  cloneItemDeep(in.OldItem),
 		Returned: cloneAttrValues(in.Returned),
 		Created:  in.Created,
 	}

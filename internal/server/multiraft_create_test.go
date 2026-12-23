@@ -7,10 +7,13 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 
 	"github.com/CefasDb/cefasdb/internal/catalog"
 	"github.com/CefasDb/cefasdb/internal/cluster"
@@ -28,6 +31,11 @@ type multiRaftServerNode struct {
 	server   *server.GRPCServer
 	http     *http.ServeMux
 	log      *recentLog
+
+	// See peerStream.
+	older   atomic.Bool
+	breaks  atomic.Bool
+	unnamed atomic.Int32
 }
 
 // recentLog keeps the end of what is written to it, to explain a failure.
@@ -92,6 +100,37 @@ func (n *multiRaftServerNode) open() error {
 	return nil
 }
 
+// peerStream is a call that a node gets from another one. A node of an older version does
+// not know which shard of an index the other one asks for. One that breaks ends each search
+// after the first row.
+type peerStream struct {
+	grpc.ServerStream
+	node *multiRaftServerNode
+	rows int
+}
+
+func (s *peerStream) RecvMsg(m any) error {
+	err := s.ServerStream.RecvMsg(m)
+	if req, ok := m.(*cefaspb.QueryIndexRequest); ok && err == nil {
+		if req.ShardId == nil {
+			s.node.unnamed.Add(1)
+		}
+		if s.node.older.Load() {
+			req.ShardId = nil
+		}
+	}
+	return err
+}
+
+func (s *peerStream) SendMsg(m any) error {
+	if _, ok := m.(*cefaspb.IndexCandidate); ok {
+		if s.rows++; s.rows > 1 && s.node.breaks.Load() {
+			return status.Error(codes.Unavailable, "the connection is broken")
+		}
+	}
+	return s.ServerStream.SendMsg(m)
+}
+
 // serveGRPC lets the other nodes call this one, until the returned func runs.
 func (n *multiRaftServerNode) serveGRPC(t *testing.T) (stop func()) {
 	t.Helper()
@@ -99,7 +138,9 @@ func (n *multiRaftServerNode) serveGRPC(t *testing.T) (stop func()) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	srv := grpc.NewServer()
+	srv := grpc.NewServer(grpc.StreamInterceptor(func(srv any, stream grpc.ServerStream, _ *grpc.StreamServerInfo, handler grpc.StreamHandler) error {
+		return handler(srv, &peerStream{ServerStream: stream, node: n})
+	}))
 	cefaspb.RegisterCefasServer(srv, n.server)
 	cefaspb.RegisterReplicaServer(srv, n.server)
 	go func() { _ = srv.Serve(ln) }()

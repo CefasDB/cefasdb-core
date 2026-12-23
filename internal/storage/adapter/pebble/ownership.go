@@ -184,6 +184,7 @@ func (d *DB) StoreReplacing() {
 // snapshot has replaced.
 func (d *DB) StoreReplaced() error {
 	d.ReloadMemoryTables()
+	d.indexes.lost(func(*followedTable) bool { return true })
 	if err := d.ReseedChangeIndex(); err != nil {
 		return err
 	}

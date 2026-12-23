@@ -108,21 +108,14 @@ func (s *GRPCServer) TransactWriteItems(ctx context.Context, req *cefaspb.Transa
 			return nil, status.Errorf(codes.InvalidArgument, "ops[%d]: missing op", i)
 		}
 	}
-	var pluginPlan pluginIndexWritePlan
-	err = s.on(ctx, pks[0], func(db *pebble.DB) (err error) {
+	err = s.on(ctx, pks[0], func(db *pebble.DB) error {
 		if err := s.onOneShard(pks); err != nil {
-			return err
-		}
-		if pluginPlan, err = s.planPluginIndexBatch(db, td, batchOps); err != nil {
 			return err
 		}
 		return db.BatchWriteItemCheckedCtx(ctx, td, batchOps, checks)
 	})
 	if err != nil {
 		return nil, mapTransactErr(err)
-	}
-	if err := s.applyPluginIndexPlan(pluginPlan); err != nil {
-		return nil, mapWriteMutationErr(err)
 	}
 	return &cefaspb.TransactWriteItemsResponse{}, nil
 }

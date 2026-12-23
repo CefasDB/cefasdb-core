@@ -46,6 +46,7 @@ type GRPCServer struct {
 
 	mvScheduler *mvScheduler
 	rebuilds    rebuilds
+	newIndexes  sync.Mutex // held while CreateIndex runs
 }
 
 // NewGRPCServer wires the gRPC handler over the same storage / catalog
@@ -59,7 +60,9 @@ func NewGRPCServer(db *pebble.DB, cat *catalog.Catalog, cluster Cluster) *GRPCSe
 			db.SetDerivedTables(cat)
 		}
 		s.attachServiceLevelLaneResolver(db)
-		_ = s.hydratePluginIndexCatalog()
+		s.followPluginIndexes(db)
+		prefix, _ := storage.PrefixPluginIndexDescriptors()
+		db.OnApply(func([]pebble.KeyChange) { s.followPluginIndexes(db) }, prefix)
 	}
 	if cat != nil {
 		cat.OnServiceLevelChanged(func(name string) {
@@ -90,7 +93,16 @@ func (s *GRPCServer) AttachManager(m *cluster.Manager) {
 	s.StopMVScheduler() // without the manager, it would take one shard for all
 	s.attachManager(m)
 	if m != nil {
-		m.OnOpen(func(sh *cluster.Shard) { s.attachServiceLevelLaneResolver(sh.Storage) })
+		m.OnOpen(func(sh *cluster.Shard) {
+			s.attachServiceLevelLaneResolver(sh.Storage)
+			s.followPluginIndexes(sh.Storage)
+		})
+		prefix, _ := storage.PrefixPluginIndexDescriptors()
+		s.db.OnApply(func([]pebble.KeyChange) {
+			for _, db := range s.allStores() {
+				s.followPluginIndexes(db)
+			}
+		}, prefix)
 	}
 	if s.mvScheduler != nil {
 		s.mvScheduler.Start()
@@ -296,17 +308,10 @@ func (s *GRPCServer) PutItem(ctx context.Context, req *cefaspb.PutItemRequest) (
 	if err != nil {
 		return nil, status.Error(codes.InvalidArgument, err.Error())
 	}
-	var pluginPlan pluginIndexWritePlan
-	err = s.on(ctx, pkBytes, func(db *pebble.DB) (err error) {
-		if pluginPlan, err = s.planPluginIndexPut(db, td, item); err != nil {
-			return err
-		}
+	err = s.on(ctx, pkBytes, func(db *pebble.DB) error {
 		return db.PutItemWithCtx(ctx, td, item, pebble.PutOptions{Condition: req.GetCondition(), Binds: binds})
 	})
 	if err != nil {
-		return nil, mapWriteMutationErr(err)
-	}
-	if err := s.applyPluginIndexPlan(pluginPlan); err != nil {
 		return nil, mapWriteMutationErr(err)
 	}
 	s.observeRangeMetric(rangeMetricWrite, pkBytes, estimatedItemBytes(item), started)
@@ -416,7 +421,7 @@ func (s *GRPCServer) UpdateItem(ctx context.Context, req *cefaspb.UpdateItemRequ
 	if err != nil {
 		return nil, status.Error(codes.InvalidArgument, fmt.Sprintf("plan: %v", err))
 	}
-	res, err := s.executeSQL(ctx, &cefassql.Executor{MutationHook: s.pluginIndexMutationHookForPlan(plan)}, plan)
+	res, err := s.executeSQL(ctx, &cefassql.Executor{}, plan)
 	if err != nil {
 		return nil, mapWriteMutationErr(err)
 	}
@@ -471,17 +476,10 @@ func (s *GRPCServer) DeleteItem(ctx context.Context, req *cefaspb.DeleteItemRequ
 	if err != nil {
 		return nil, status.Error(codes.InvalidArgument, err.Error())
 	}
-	var pluginPlan pluginIndexWritePlan
-	err = s.on(ctx, pkBytes, func(db *pebble.DB) (err error) {
-		if pluginPlan, err = s.planPluginIndexDelete(db, td, key); err != nil {
-			return err
-		}
+	err = s.on(ctx, pkBytes, func(db *pebble.DB) error {
 		return db.DeleteItemWithCtx(ctx, td, key, pebble.DeleteOptions{Condition: req.GetCondition(), Binds: binds})
 	})
 	if err != nil {
-		return nil, mapWriteMutationErr(err)
-	}
-	if err := s.applyPluginIndexPlan(pluginPlan); err != nil {
 		return nil, mapWriteMutationErr(err)
 	}
 	s.observeRangeMetric(rangeMetricWrite, pkBytes, uint64(len(pkBytes)), started)
@@ -525,33 +523,11 @@ func (s *GRPCServer) BatchWriteItem(ctx context.Context, req *cefaspb.BatchWrite
 	return &cefaspb.BatchWriteItemResponse{}, nil
 }
 
-// batchWriteFanOut applies ops, each shard's in one atomic batch, and then
-// updates the plugin indexes of the table.
+// batchWriteFanOut applies ops, each shard's in one atomic batch.
 func (s *GRPCServer) batchWriteFanOut(ctx context.Context, td types.TableDescriptor, ops []pebble.BatchOp) error {
-	var mu sync.Mutex
-	var pluginPlans []pluginIndexWritePlan
-	err := s.batchWrite(ctx, td, ops, func(db *pebble.DB, group []pebble.BatchOp) error {
-		pluginPlan, err := s.planPluginIndexBatch(db, td, group)
-		if err != nil {
-			return err
-		}
-		if err := db.BatchWriteItemCtx(ctx, td, group); err != nil {
-			return err
-		}
-		mu.Lock()
-		defer mu.Unlock()
-		pluginPlans = append(pluginPlans, pluginPlan)
-		return nil
+	return s.batchWrite(ctx, td, ops, func(db *pebble.DB, group []pebble.BatchOp) error {
+		return db.BatchWriteItemCtx(ctx, td, group)
 	})
-	if err != nil {
-		return err
-	}
-	for _, pluginPlan := range pluginPlans {
-		if err := s.applyPluginIndexPlan(pluginPlan); err != nil {
-			return err
-		}
-	}
-	return nil
 }
 
 func (s *GRPCServer) BatchGetItem(ctx context.Context, req *cefaspb.BatchGetItemRequest) (*cefaspb.BatchGetItemResponse, error) {
@@ -764,7 +740,6 @@ func (s *GRPCServer) Sql(ctx context.Context, req *cefaspb.SqlRequest) (*cefaspb
 	res, err := s.executeSQL(ctx, &cefassql.Executor{
 		DistanceResolver:     s.sqlDistanceResolver,
 		ANNCandidateResolver: s.sqlANNCandidateResolver,
-		MutationHook:         s.pluginIndexMutationHookForPlan(plan),
 	}, plan)
 	if err != nil {
 		if _, ok := status.FromError(err); ok {
@@ -783,8 +758,8 @@ func (s *GRPCServer) sqlDistanceResolver(table, field string, target types.Attri
 	return s.resolveTopKDistance(table, field, "", target)
 }
 
-func (s *GRPCServer) sqlANNCandidateResolver(table, field string, target types.AttributeValue, limit int) ([]cquery.TopKResult, bool, error) {
-	ann, ok, err := s.indexedANNTopK(table, field, target, limit, "")
+func (s *GRPCServer) sqlANNCandidateResolver(ctx context.Context, table, field string, target types.AttributeValue, limit int) ([]cquery.TopKResult, bool, error) {
+	ann, ok, err := s.indexedANNTopK(ctx, table, field, target, limit, "")
 	return ann.rows, ok, err
 }
 
@@ -1682,6 +1657,14 @@ func (s *GRPCServer) strongReadGate() error {
 		return nil
 	case errors.As(err, &other) && other.LeaderURL == "":
 		return status.Error(codes.Unavailable, "no leader currently elected")
+	}
+	return mapStorageErr(err)
+}
+
+// mapWriteMutationErr is mapStorageErr for an error that may have a status already.
+func mapWriteMutationErr(err error) error {
+	if _, ok := status.FromError(err); ok {
+		return err
 	}
 	return mapStorageErr(err)
 }

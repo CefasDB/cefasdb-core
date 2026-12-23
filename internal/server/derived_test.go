@@ -32,8 +32,9 @@ func testSetting(name string) uint64 {
 	return 1
 }
 
-// TestDerivedTables makes random writes through every API, and compares every view and
-// global index with what the rows of the tables give, while everything around them changes.
+// TestDerivedTables makes random writes through every API, and compares every view, global
+// index and plugin index with what the rows of the tables give, while everything around
+// them changes.
 func TestDerivedTables(t *testing.T) {
 	seed := testSeed()
 	for _, topology := range []struct {
@@ -143,12 +144,16 @@ func TestDerivedTablesUnderLoad(t *testing.T) {
 					values[name] = func(*rand.Rand) types.AttributeValue { return str("fixed") }
 				}
 				values["n"] = func(*rand.Rand) types.AttributeValue { return num("777") }
+				values["emb"] = func(*rand.Rand) types.AttributeValue { return fixedVector }
 				table.values = values
 				for range 50 {
 					fixed.do(t, "PutItem", table, fixed.randomOps("PutItem", table))
 				}
 			}
 			m.createDerived(t)
+			for _, node := range c.nodes {
+				fixed.checkFixedVectors(t, node, "TopK") // no read of an index waits for a node that is behind
+			}
 
 			var wg sync.WaitGroup
 			var stopped atomic.Bool
@@ -182,6 +187,7 @@ func TestDerivedTablesUnderLoad(t *testing.T) {
 			extra := m.client("extra", seed+2) // of views and indexes that nobody reads
 			extra.views = []*modelView{{name: "extra_totals", base: extra.tables[1], keys: types.KeySchema{PK: "owner"}, count: "items", sums: map[string]string{"total": "n"}}}
 			extra.indexes = []*modelIndex{{name: "extra_email", base: extra.tables[0], column: "email"}}
+			extra.plugins = nil
 			extra.createDerived(t)
 			for round := range testRounds(4) {
 				for _, v := range m.views {
@@ -193,6 +199,10 @@ func TestDerivedTablesUnderLoad(t *testing.T) {
 				extra.dropView(t, extra.views[0])
 				extra.dropIndex(t, extra.indexes[0])
 				extra.createDerived(t)
+				places := *m.plugins[1] // nothing drops such an index but DROP TABLE
+				places.name = fmt.Sprintf("extra_loc_%d", round)
+				m.createPlugin(t, &places)
+				m.plugins = append(m.plugins, &places)
 				if topology.nodes == 0 {
 					continue
 				}
@@ -243,6 +253,7 @@ func (m *derivedModel) checkFixed(t *testing.T) {
 		}
 		m.checkEntries(t, node, x, x.base.all(), "strong Query", value)
 	}
+	m.checkFixedVectors(t, node, "strong "+one(m.rng, modelSearches))
 }
 
 // during makes random writes and some rebuilds while change runs.
@@ -278,7 +289,7 @@ func (m *derivedModel) during(t *testing.T, change func()) {
 // report fails if the test left something out.
 func (m *derivedModel) report(t *testing.T) {
 	t.Helper()
-	for _, apis := range []map[string]int{count(modelWrites), count(modelKeyReads), count(modelQueries), count(modelScans)} {
+	for _, apis := range []map[string]int{count(modelWrites), count(modelKeyReads), count(modelQueries), count(modelScans), count(modelSearches), {"GeoAudience": 0}} {
 		for api := range apis {
 			if m.used[api] == 0 {
 				t.Errorf("no %s", api)

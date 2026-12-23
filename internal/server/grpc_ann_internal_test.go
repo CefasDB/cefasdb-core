@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"sync"
 	"testing"
-	"time"
 
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -14,6 +13,7 @@ import (
 	"github.com/CefasDb/cefasdb/internal/core/index"
 	"github.com/CefasDb/cefasdb/internal/core/model"
 	"github.com/CefasDb/cefasdb/internal/plugin/builtin/cosine"
+	"github.com/CefasDb/cefasdb/internal/plugin/builtin/euclidean"
 	"github.com/CefasDb/cefasdb/internal/plugin/builtin/vectorlsh"
 	pebble "github.com/CefasDb/cefasdb/internal/storage/adapter/pebble"
 	"github.com/CefasDb/cefasdb/pkg/plugin"
@@ -83,11 +83,6 @@ func TestIndexedTopKDoesNotUseExactScanFallback(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("create ann: %v", err)
 	}
-	defer func() {
-		pluginIndexBook.mu.Lock()
-		delete(pluginIndexBook.entries, indexKey(table, "emb_ann"))
-		pluginIndexBook.mu.Unlock()
-	}()
 
 	scanned := false
 	prev := exactTopKScanFallbackHook
@@ -102,6 +97,13 @@ func TestIndexedTopKDoesNotUseExactScanFallback(t *testing.T) {
 	})
 	if err != nil {
 		t.Fatalf("topk: %v", err)
+	}
+	if err := reg.Register(euclidean.Op{}); err != nil {
+		t.Fatal(err)
+	}
+	other := &cefaspb.TopKRequest{Table: table, Field: "emb", Target: testPBVec(1, 0, 0), K: 2, DistanceOperator: "euclidean"}
+	if _, err := srv.TopK(ctx, other); status.Code(err) != codes.InvalidArgument {
+		t.Errorf("the index has another metric: %v", err)
 	}
 	if scanned {
 		t.Fatal("indexed TopK used exact scan fallback")
@@ -135,7 +137,6 @@ func TestPluginIndexDescriptorSurvivesRestartAndRebuild(t *testing.T) {
 	if err := db.Close(); err != nil {
 		t.Fatalf("close first db: %v", err)
 	}
-	clearPluginIndexBookForTest()
 
 	db, err = pebble.Open(pebble.Options{Path: dir})
 	if err != nil {
@@ -148,7 +149,6 @@ func TestPluginIndexDescriptorSurvivesRestartAndRebuild(t *testing.T) {
 	}
 	srv = NewGRPCServer(db, cat, nil)
 	srv.AttachPluginRegistry(testANNRegistry(t))
-	defer clearPluginIndexBookForTest()
 
 	desc, err := srv.DescribeIndex(ctx, &cefaspb.DescribeIndexRequest{Table: table, Name: "emb_ann"})
 	if err != nil {
@@ -358,15 +358,4 @@ func createANNTableAndItems(t *testing.T, ctx context.Context, srv *GRPCServer, 
 			t.Fatalf("put %s: %v", row.id, err)
 		}
 	}
-}
-
-func clearPluginIndexBookForTest() {
-	pluginIndexBook.mu.Lock()
-	pluginIndexBook.entries = map[string]index.Descriptor{}
-	pluginIndexBook.tableRefreshedAt = map[string]time.Time{}
-	pluginIndexBook.mu.Unlock()
-
-	pluginIndexLocal.mu.Lock()
-	pluginIndexLocal.entries = map[string]*pluginIndexLocalSlot{}
-	pluginIndexLocal.mu.Unlock()
 }

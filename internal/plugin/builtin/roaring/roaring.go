@@ -173,6 +173,13 @@ func (p *Plugin) Manifest() plugin.Manifest {
 
 func key(d index.Descriptor) string { return d.Table + "/" + d.Name }
 
+// Drop forgets an index.
+func (p *Plugin) Drop(d index.Descriptor) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	delete(p.cohorts, key(d))
+}
+
 func (p *Plugin) cohortFor(d index.Descriptor) (*Cohort, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()

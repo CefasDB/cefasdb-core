@@ -160,6 +160,8 @@ type DB struct {
 	memLoads  map[string]*memLoad
 	memQueue  memQueue
 
+	indexes rowIndexes
+
 	atomicDedupMu  sync.Mutex
 	atomicDedupLRU *list.List
 	atomicDedup    map[string]*list.Element
@@ -542,7 +544,14 @@ func (d *DB) Batch() *pebbledb.Batch { return d.db.NewBatch() }
 //
 // It refuses the rows of a partition that is on another shard, or on its way
 // there: see ErrNotOwner and ErrRangeBusy.
-func (d *DB) CommitBatch(b *pebbledb.Batch) error { return d.commit(b, true) }
+func (d *DB) CommitBatch(b *pebbledb.Batch) error {
+	repr := b.Repr()
+	err := d.commit(b, true)
+	if err == nil {
+		d.waitForIndexes(repr)
+	}
+	return err
+}
 
 // commitMoved is CommitBatch for the rows that a split or a range move writes
 // before the store owns them, and deletes after it did.
@@ -690,7 +699,10 @@ func (d *DB) ApplyCommittedBatch(repr []byte) error {
 				appliedIndex = index
 			}
 		}
-		if err := batch.Commit(pebbledb.NoSync); err != nil {
+		indexed := d.indexes.begin(repr)
+		err := batch.Commit(pebbledb.NoSync)
+		d.indexes.end(indexed, repr)
+		if err != nil {
 			return fmt.Errorf("fsm apply: commit: %w", err)
 		}
 		d.memoryCommitted(repr)
@@ -763,7 +775,9 @@ func (d *DB) commitLoop() {
 		}
 
 		repr := merged.Repr() // Commit empties a large batch
+		indexed := d.indexes.begin(repr)
 		err := merged.Commit(d.syncOpt)
+		d.indexes.end(indexed, repr)
 		if err == nil {
 			d.memoryCommitted(repr)
 		}
