@@ -51,42 +51,6 @@ func testManager(cfg Config, shards ...*Shard) *Manager {
 	return m
 }
 
-func TestLeaderEndpoint_SelfLeader(t *testing.T) {
-	m := testManager(Config{SelfID: "n1", PeerGRPCAddrs: map[string]string{"n2": "n2:9090"}}, &Shard{ID: 0, LeaderHint: "n1"})
-	peerID, addr, isSelf, err := m.LeaderEndpoint(m.Shards()[0])
-	if err != nil {
-		t.Fatalf("LeaderEndpoint: %v", err)
-	}
-	if !isSelf || peerID != "n1" || addr != "" {
-		t.Fatalf("self-leader mismatch: peer=%q addr=%q isSelf=%v", peerID, addr, isSelf)
-	}
-}
-
-func TestLeaderEndpoint_RemoteLeader(t *testing.T) {
-	m := testManager(Config{SelfID: "n1", PeerGRPCAddrs: map[string]string{"n2": "n2:9090"}}, &Shard{ID: 0, LeaderHint: "n2"})
-	peerID, addr, isSelf, err := m.LeaderEndpoint(m.Shards()[0])
-	if err != nil {
-		t.Fatalf("LeaderEndpoint: %v", err)
-	}
-	if isSelf || peerID != "n2" || addr != "n2:9090" {
-		t.Fatalf("remote-leader mismatch: peer=%q addr=%q isSelf=%v", peerID, addr, isSelf)
-	}
-}
-
-func TestLeaderEndpoint_NoHint(t *testing.T) {
-	m := testManager(Config{SelfID: "n1"}, &Shard{ID: 0})
-	if _, _, _, err := m.LeaderEndpoint(m.Shards()[0]); err == nil {
-		t.Fatal("expected error when LeaderHint empty")
-	}
-}
-
-func TestLeaderEndpoint_UnknownPeer(t *testing.T) {
-	m := testManager(Config{SelfID: "n1", PeerGRPCAddrs: map[string]string{}}, &Shard{ID: 0, LeaderHint: "n2"})
-	if _, _, _, err := m.LeaderEndpoint(m.Shards()[0]); err == nil {
-		t.Fatal("expected error when peer addr missing")
-	}
-}
-
 func TestBatchWriteItemToPeer_ForwardsRequest(t *testing.T) {
 	fc := &fakeCefas{}
 	peer := startFakeCefasPeer(t, "n2:9090", fc)

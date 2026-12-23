@@ -518,8 +518,9 @@ func TestSQLWithShardsOnOtherNodes(t *testing.T) {
 			if err != nil || len(got.GetRows()) != 25 {
 				t.Errorf("%s, %s: a scan returns %d rows (error: %v), want 25", when, node.id, len(got.GetRows()), err)
 			}
-			if got, err := sql(node, "SELECT COUNT(*) FROM events USE INDEX (by_status) WHERE status = 'open'"); status.Code(err) != codes.Unavailable {
-				t.Errorf("%s, %s: an index query without all the shards: %v, error %v, want Unavailable", when, node.id, got, err)
+			got, err = sql(node, "SELECT COUNT(*) FROM events USE INDEX (by_status) WHERE status = 'open'")
+			if err != nil || got.GetAffectedRows() != rows {
+				t.Errorf("%s, %s: an index query counts %d rows (error: %v), want %d", when, node.id, got.GetAffectedRows(), err, rows)
 			}
 			found, unavailable := 0, 0
 			for i := range rows {
@@ -564,7 +565,9 @@ func TestSQLWithShardsOnOtherNodes(t *testing.T) {
 			stop[node]()
 		}
 	}
-	if got, err := sql(alone, "SELECT COUNT(*) FROM events ALLOW SCAN"); status.Code(err) != codes.Unavailable {
-		t.Errorf("a scan while the other nodes do not answer: %v, error %v, want Unavailable", got, err)
+	for _, from := range []string{"ALLOW SCAN", "USE INDEX (by_status) WHERE status = 'open'"} {
+		if got, err := sql(alone, "SELECT COUNT(*) FROM events "+from); status.Code(err) != codes.Unavailable {
+			t.Errorf("%s while the other nodes do not answer: %v, error %v, want Unavailable", from, got, err)
+		}
 	}
 }

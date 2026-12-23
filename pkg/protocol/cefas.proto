@@ -239,25 +239,23 @@ service Replica {
   // a replica of the table to build the full result set.
   rpc QueryIndex(QueryIndexRequest) returns (stream IndexCandidate);
 
-  // BatchWriteMV applies a materialized-view cascade directly to the
-  // receiving node's local pebble store, bypassing raft entirely.
-  // Materialized views are explicitly RF=1: only the owning node
-  // holds the rows; if the owner is lost the view is rebuilt via
-  // RefreshMaterializedView. Skipping consensus eliminates the
-  // cascade's per-shard raft latency on every base BatchWriteItem.
+  // BatchWriteMV, AtomicUpdateMV and BatchWriteGI have no effect: a node of an
+  // older version calls them to keep the rows of materialized views and global
+  // indexes on the receiving node. Now each shard has what its own rows give.
   rpc BatchWriteMV(BatchWriteMVRequest) returns (BatchWriteMVResponse);
-
-  // AtomicUpdateMV applies counter deltas to an aggregate materialized
-  // view row on the receiving node. Same RF=1 ownership model as
-  // BatchWriteMV: the coordinator routes by the MV key and the owner
-  // mutates its local view row directly.
   rpc AtomicUpdateMV(AtomicUpdateMVRequest) returns (AtomicUpdateMVResponse);
-
-  // BatchWriteGI applies a global-secondary-index cascade directly
-  // to the receiving node's local pebble store, bypassing raft.
-  // Same RF=1 rationale as BatchWriteMV: pointer rows are
-  // reconstructible from the base via RebuildGlobalIndex.
   rpc BatchWriteGI(BatchWriteGIRequest) returns (BatchWriteGIResponse);
+
+  // ReadPart returns the rows of a materialized view, a global index or a GSI
+  // partition that one shard has, in the order of their keys, for a node that
+  // merges those of all shards. It takes the part of the shard from the same
+  // header as ScanShard, and fails for the same reasons.
+  rpc ReadPart(ReadPartRequest) returns (ReadPartResponse);
+
+  // ChangePart does for one shard what follows from a change of the catalog, which
+  // is on another shard. Only the leader of the shard can. It returns UNAVAILABLE
+  // on the others, or if its catalog does not have the change yet.
+  rpc ChangePart(ChangePartRequest) returns (ChangePartResponse);
 }
 
 message ScanShardRequest {
@@ -1653,4 +1651,49 @@ message LSIDescriptor {
   string          name       = 1;
   string          sk         = 2;
   IndexProjection projection = 3;
+}
+
+// ---------- what one shard has, for other nodes: see the service Replica ----------
+
+message ReadPartRequest {
+  uint32         shard_id   = 1;
+  string         table      = 2; // the view or the global index, or the table of the GSI
+  string         gsi        = 3; // empty: none
+  bytes          lower      = 4; // keys to begin and to end with, of a view or a global index; empty: no bound
+  bytes          upper      = 5; // exclusive
+  AttributeValue gsi_pk     = 6;
+  AttributeValue gsi_low    = 7; // of the sort key
+  AttributeValue gsi_high   = 8; // exclusive
+  bytes          gsi_after  = 9; // the key of the last row that the caller has
+  bool           descending = 10;
+  int32          limit      = 11;
+  bool           strong     = 12; // with every earlier write: UNAVAILABLE unless the node leads the shard
+}
+
+message ReadPartResponse {
+  repeated PartRow rows = 1;
+  bool             more = 2; // there can be rows after the last one
+}
+
+message PartRow {
+  bytes key  = 1;
+  bytes row  = 2; // the item, encoded as in the store
+  int64 time = 3; // when it was written, in Unix nanoseconds; 0 in a GSI
+}
+
+message ChangePartRequest {
+  enum Change {
+    CHANGE_UNSPECIFIED = 0; // only wait until the catalog of the node reaches the clock
+    CHANGE_BUILD       = 1; // write the rows of a view or a global index again
+    CHANGE_FORGET      = 2; // delete the rows of a dropped view or global index
+    CHANGE_CLEAR       = 3; // delete the rows of a dropped table
+  }
+  uint32 shard_id = 1;
+  Change change   = 2;
+  string table    = 3;
+  uint64 clock    = 4; // of the catalog: when the rebuild began, or the drop was
+}
+
+message ChangePartResponse {
+  int64 rows = 1; // of the base table that give a row
 }

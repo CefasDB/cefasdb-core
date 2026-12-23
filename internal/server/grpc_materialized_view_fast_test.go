@@ -78,15 +78,11 @@ func TestRefreshFast_AppliesPutFromChangelog(t *testing.T) {
 		t.Errorf("applied = %d, want >= 3", applied)
 	}
 
-	mvTD := mvSyntheticTableDescriptor(types.MaterializedViewDescriptor{
-		Name:      "Base_mv",
-		KeySchema: types.KeySchema{PK: "sk", SK: "pk"},
-	})
 	for _, sk := range []string{"a", "b", "c"} {
-		got, err := srv.db.GetItem(mvTD.Name, mvTD.KeySchema, types.Item{
+		got, err := srv.getItem(context.Background(), types.TableDescriptor{Name: "Base_mv", KeySchema: types.KeySchema{PK: "sk", SK: "pk"}}, types.Item{
 			"sk": {T: types.AttrS, S: sk},
 			"pk": {T: types.AttrS, S: "p1"},
-		})
+		}, false)
 		if err != nil {
 			t.Fatalf("get mv %s: %v", sk, err)
 		}
@@ -224,8 +220,7 @@ func TestRefreshFast_FallsBackToCompleteOnStaleCursor(t *testing.T) {
 		}
 	}
 	// Force-apply retention to trim the early record.
-	d := srv.catalogDB()
-	if _, err := d.ApplyStreamRetention("Base", time.Now().Add(time.Hour)); err != nil {
+	if _, err := srv.db.ApplyStreamRetention("Base", time.Now().Add(time.Hour)); err != nil {
 		t.Logf("ApplyStreamRetention: %v (continuing — fixture has no retention configured)", err)
 	}
 	// Force cursor below OldestSequence so the probe triggers

@@ -1,9 +1,12 @@
 package pebble
 
 import (
+	"bytes"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"iter"
 	"maps"
 	"slices"
 	"sync"
@@ -223,16 +226,20 @@ func (d *DB) SetInTerm(key, value []byte, term uint64) error {
 	if d.repl == nil {
 		return d.Set(key, value)
 	}
+	b := d.Batch()
+	defer b.Close()
+	if err := b.Set(key, value, nil); err != nil {
+		return err
+	}
+	return d.replicateInTerm(b, term)
+}
+
+func (d *DB) replicateInTerm(b *pebbledb.Batch, term uint64) error {
 	repl, ok := d.repl.(interface {
 		ReplicateInTerm(repr []byte, term uint64) error
 	})
 	if !ok {
 		return errors.New("cefas/storage: the replicator does not know its term")
-	}
-	b := d.Batch()
-	defer b.Close()
-	if err := b.Set(key, value, nil); err != nil {
-		return err
 	}
 	return repl.ReplicateInTerm(b.Repr(), term)
 }
@@ -268,9 +275,12 @@ func (p Part) Has(token uint64) bool {
 	return contains(p.Ranges, token)
 }
 
-// checkPart is checkOwner for a part. It returns the filter of its rows. A nil
-// part takes all that the store owns.
-func (d *DB) checkPart(before owned, part *Part) (has func(token uint64) bool, err error) {
+// has is Has. A nil part has everything.
+func (p *Part) has(token uint64) bool { return p == nil || p.Has(token) }
+
+// checkPart is checkOwner for a part. It returns the part that the read may use: a nil
+// one becomes all that the store owns, and stays nil if that is every row it has.
+func (d *DB) checkPart(before owned, part *Part) (*Part, error) {
 	now := d.own()
 	switch {
 	case now.loading || now.loads != before.loads:
@@ -278,11 +288,11 @@ func (d *DB) checkPart(before owned, part *Part) (has func(token uint64) bool, e
 	case part == nil && now.record == nil:
 		return nil, nil
 	case part == nil:
-		return now.record.Owns, nil
+		return &Part{Ranges: now.record.ranges}, nil
 	case !now.record.Covers(part.Ranges):
 		return nil, &NotOwnerError{now.record}
 	}
-	return part.Has, nil
+	return part, nil
 }
 
 // writeGate lets a move wait for the writes in progress, learn of the next ones,
@@ -429,11 +439,7 @@ func (w *RangeWatch) add(repr []byte) error {
 func (d *DB) checkWrite(repr []byte) error {
 	record := d.Ownership()
 	if record != nil || len(d.gate.holds) > 0 {
-		for _, key := range batchKeys(repr) {
-			token, ok := storage.PrimaryTokenFromKey(key)
-			if !ok {
-				continue
-			}
+		for token := range batchTokens(repr) {
 			if err := d.checkToken(record, token); err != nil {
 				return err
 			}
@@ -464,10 +470,9 @@ func (d *DB) writable(token uint64) bool {
 	return d.checkToken(d.Ownership(), token) == nil
 }
 
-// batchKeys iterates over what a batch sets and deletes. The key of a range
-// deletion is where the range starts, which is not in a table's primary rows: the
-// store deletes whole tables only.
-func batchKeys(repr []byte) func(yield func(pebbledb.InternalKeyKind, []byte) bool) {
+// batchKeys iterates over what a batch sets and deletes. The key of a range deletion is
+// where the range starts.
+func batchKeys(repr []byte) iter.Seq2[pebbledb.InternalKeyKind, []byte] {
 	return func(yield func(pebbledb.InternalKeyKind, []byte) bool) {
 		batch, _ := pebbledb.ReadBatch(repr)
 		for {
@@ -479,10 +484,43 @@ func batchKeys(repr []byte) func(yield func(pebbledb.InternalKeyKind, []byte) bo
 	}
 }
 
-// ownsBatch reports whether the store has the partition of every row in a batch.
+// batchTokens iterates over the partitions that the store must have for a batch. A range
+// deletion does not count: the store deletes whole tables only.
+func batchTokens(repr []byte) iter.Seq[uint64] {
+	return func(yield func(uint64) bool) {
+		batch, _ := pebbledb.ReadBatch(repr)
+		for {
+			_, key, value, ok, err := batch.Next()
+			if !ok || err != nil {
+				return
+			}
+			for token := range recordTokens(key, value) {
+				if !yield(token) {
+					return
+				}
+			}
+		}
+	}
+}
+
+// recordTokens is batchTokens for what a batch sets or deletes with one key: the partition
+// of that row, or those of the rows that the batch is based on (see storage.BasedOnKey).
+func recordTokens(key, value []byte) iter.Seq[uint64] {
+	return func(yield func(uint64) bool) {
+		if token, ok := storage.PrimaryTokenFromKey(key); ok {
+			yield(token)
+		} else if bytes.Equal(key, storage.BasedOnKey) {
+			for len(value) >= 8 && yield(binary.BigEndian.Uint64(value)) {
+				value = value[8:]
+			}
+		}
+	}
+}
+
+// ownsBatch reports whether the store has the partitions that a batch needs.
 func (o *Ownership) ownsBatch(repr []byte) bool {
-	for _, key := range batchKeys(repr) {
-		if token, ok := storage.PrimaryTokenFromKey(key); ok && !o.Owns(token) {
+	for token := range batchTokens(repr) {
+		if !o.Owns(token) {
 			return false
 		}
 	}

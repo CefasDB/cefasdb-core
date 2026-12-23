@@ -20,6 +20,9 @@ import (
 	"strings"
 	"time"
 
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+
 	"github.com/CefasDb/cefasdb/internal/auth"
 	"github.com/CefasDb/cefasdb/internal/catalog"
 	"github.com/CefasDb/cefasdb/internal/cluster"
@@ -132,6 +135,7 @@ func New(db *pebble.DB, cat *catalog.Catalog) *Server {
 	if db != nil && cat != nil {
 		cat.Follow()
 		db.AttachTTLResolver(cat.Describe)
+		db.SetDerivedTables(cat)
 	}
 	return &Server{core: core{db: db, cat: cat}, lifecycle: NewLifecycle()}
 }
@@ -189,7 +193,7 @@ func (s *Server) Routes(mux *http.ServeMux) {
 		}
 		mux.Handle(path, h)
 	}
-	tableHandlers := tablehttp.New(s.cat, tablehttp.Shards{Lock: s.lockTables, Add: s.addTableToShards, Update: s.updateTableOnShards})
+	tableHandlers := tablehttp.New(s.cat, tablehttp.Shards{Lock: s.lockTables, Create: s.createTable, Update: s.updateTableOnShards})
 	register("/v1/tables", tableHandlers.HandleTables) // POST=create, GET=list
 	register("/v1/tables/", tableHandlers.HandleTable) // GET=describe
 	streamHandlers := streamhttp.New(
@@ -205,7 +209,7 @@ func (s *Server) Routes(mux *http.ServeMux) {
 		}
 		return nil
 	})
-	backupHandlers := backuphttp.New(s.db, s.cat, s.backupChangeStream(), s.addTableToShards, s.compactKeys)
+	backupHandlers := backuphttp.New(s.db, s.cat, s.backupChangeStream(), s.addTable, s.compactKeys)
 	itemHandlers := itemhttp.New(itemhttp.Deps{
 		Cat:              s.cat,
 		Put:              s.putItem,
@@ -220,6 +224,7 @@ func (s *Server) Routes(mux *http.ServeMux) {
 	})
 	queryHandlers := queryhttp.New(s.cat, queryhttp.Reads{
 		Partition: s.read,
+		Query:     s.queryPartition,
 		Index:     s.queryByIndex,
 		Spatial:   s.spatialQuery,
 		SQL: func(ctx context.Context, plan cefassql.Plan) (*cefassql.Result, error) {
@@ -409,13 +414,15 @@ func writeErr(w http.ResponseWriter, status int, err error) {
 
 func mapWriteErr(err error) int {
 	if errors.Is(err, types.ErrMissingKey) || errors.Is(err, types.ErrInvalidKeyType) ||
-		errors.Is(err, types.ErrInvalidSpatial) || errors.Is(err, cefassql.ErrPredicate) {
+		errors.Is(err, types.ErrInvalidSpatial) || errors.Is(err, cefassql.ErrPredicate) ||
+		errors.Is(err, types.ErrDerivedTable) || errors.Is(err, storage.ErrNotNumber) {
 		return http.StatusBadRequest
 	}
 	if errors.Is(err, types.ErrTableNotFound) || errors.Is(err, types.ErrSpatialNotFound) {
 		return http.StatusNotFound
 	}
-	if cluster.Moving(err) || errors.Is(err, cluster.ErrNoLocalReplica) || errors.Is(err, cluster.ErrLeadsApart) || errors.Is(err, pebble.ErrReadUnavailable) {
+	if cluster.Moving(err) || errors.Is(err, cluster.ErrNoLocalReplica) || errors.Is(err, cluster.ErrLeadsApart) || errors.Is(err, pebble.ErrReadUnavailable) ||
+		errors.Is(err, pebble.ErrCatalogBehind) || errors.Is(err, types.ErrNotBuilt) || errors.Is(err, types.ErrRowsLeft) || status.Code(err) == codes.Unavailable {
 		return http.StatusServiceUnavailable
 	}
 	if errors.Is(err, types.ErrTableAlreadyExists) {

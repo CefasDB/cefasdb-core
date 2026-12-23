@@ -9,11 +9,11 @@ import (
 	"time"
 
 	"github.com/CefasDb/cefasdb/internal/catalog"
+	"github.com/CefasDb/cefasdb/internal/derived"
 	"github.com/CefasDb/cefasdb/internal/placement"
 	craft "github.com/CefasDb/cefasdb/internal/replication"
 	"github.com/CefasDb/cefasdb/internal/storage"
 	pebble "github.com/CefasDb/cefasdb/internal/storage/adapter/pebble"
-	"github.com/CefasDb/cefasdb/pkg/types"
 )
 
 // The phases of a split and of a range move, in order. Each one is saved on
@@ -65,7 +65,7 @@ type handover struct {
 	after            placement.PlacementCatalog
 	publishing       uint64 // the epoch of after, once a record may have it
 	watch            *pebble.RangeWatch
-	tables           []types.TableDescriptor // those that the new shard has so far
+	tables           []pebble.MovedTable // those that the new shard has so far
 	moved            moved
 }
 
@@ -341,10 +341,10 @@ func (h *handover) copyChanges(ctx context.Context) (rows int64, err error) {
 	done := h.tables
 	h.tables = nil
 	for _, td := range done {
-		same := slices.ContainsFunc(tables, func(now types.TableDescriptor) bool { return reflect.DeepEqual(now, td) })
+		same := slices.ContainsFunc(tables, func(now pebble.MovedTable) bool { return sameTable(now, td) })
 		if same && !slices.Contains(emptied, td.Name) {
 			h.tables = append(h.tables, td)
-		} else if err := h.to.Storage.DeleteTableData(td.Name); err != nil {
+		} else if err := h.to.Storage.ClearTable(td); err != nil {
 			return 0, err
 		}
 	}
@@ -362,7 +362,7 @@ func (h *handover) copyChanges(ctx context.Context) (rows int64, err error) {
 	}
 	h.watch.Limit(0) // the copy of a whole table can take long
 	for _, td := range tables {
-		if slices.ContainsFunc(h.tables, func(kept types.TableDescriptor) bool { return kept.Name == td.Name }) {
+		if slices.ContainsFunc(h.tables, func(kept pebble.MovedTable) bool { return kept.Name == td.Name }) {
 			continue
 		}
 		n, _, err := h.to.Storage.CopyRange(ctx, h.from.Storage, td, h.rng)
@@ -375,19 +375,26 @@ func (h *handover) copyChanges(ctx context.Context) (rows int64, err error) {
 	return rows, nil
 }
 
+// sameTable reports whether what the rows of a table give to its indexes and to the
+// derived tables is the same.
+func sameTable(a, b pebble.MovedTable) bool {
+	return reflect.DeepEqual(a.TableDescriptor, b.TableDescriptor) &&
+		slices.EqualFunc(a.Derived, b.Derived, func(x, y *derived.Table) bool { return x.Name == y.Name && x.Created == y.Created })
+}
+
 // catalogTables returns the tables of the cluster. Only shard 0 has them all: the
 // other shards get copies of the descriptors on a best-effort basis, so they can
 // lack a table, or have the descriptor of a dropped one with the same name.
-func (h *handover) catalogTables() ([]types.TableDescriptor, error) {
+func (h *handover) catalogTables() (tables []pebble.MovedTable, err error) {
 	cat, err := catalog.New(h.c.shard0.Storage)
 	if err != nil {
 		return nil, fmt.Errorf("load catalog: %w", err)
 	}
-	tables := cat.List()
-	for _, td := range tables {
+	for _, td := range cat.List() {
 		if !pebble.TableNameSafe(td.Name) {
 			return nil, placement.InvalidPlan("table %q: the name contains '/', so its rows cannot be told apart from other tables'", td.Name)
 		}
+		tables = append(tables, cat.Moved(td))
 	}
 	return tables, nil
 }
@@ -455,6 +462,10 @@ func (h *handover) seal(ctx context.Context) error {
 	}
 	defer release()
 	if err := h.c.stillLeads(ctx, h.timeout); err != nil {
+		return err
+	}
+	// The next leaders of the new shard must know the derived tables that the copy filled.
+	if err := h.to.Storage.NoteCatalog(); err != nil {
 		return err
 	}
 	if err := h.own(h.to, h.after, h.toTerm); err != nil {

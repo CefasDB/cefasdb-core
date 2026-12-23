@@ -1,6 +1,7 @@
 package backup
 
 import (
+	"context"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -35,9 +36,8 @@ type ChangeStream interface {
 	ListSnapshots() ([]SnapshotMetadata, error)
 }
 
-// AddTableFunc gives the other shards the descriptor of a table that the
-// catalog, on shard 0, just created.
-type AddTableFunc func(types.TableDescriptor)
+// CreateTableFunc creates a table on every shard, and returns its descriptor.
+type CreateTableFunc func(context.Context, types.TableDescriptor) (types.TableDescriptor, error)
 
 // CompactFunc runs a compaction across every shard, scoped either to
 // a table or a base64-encoded key range. The Server retains this
@@ -48,17 +48,21 @@ type CompactFunc func(table, lowerB64, upperB64 string, parallelize bool) ([]peb
 // Handlers carries the dependencies every backup/admin handler needs.
 type Handlers struct {
 	db      *pebble.DB
-	cat     *catalog.Catalog
 	stream  ChangeStream
-	add     AddTableFunc
+	create  CreateTableFunc
 	compact CompactFunc
 }
 
 // New constructs the handler set. stream may be nil (no CDC source
-// attached); add may be nil (single-shard mode); compact must be
+// attached); create may be nil (single-shard mode); compact must be
 // non-nil — handleCompact has no useful behaviour without it.
-func New(db *pebble.DB, cat *catalog.Catalog, stream ChangeStream, add AddTableFunc, compact CompactFunc) *Handlers {
-	return &Handlers{db: db, cat: cat, stream: stream, add: add, compact: compact}
+func New(db *pebble.DB, cat *catalog.Catalog, stream ChangeStream, create CreateTableFunc, compact CompactFunc) *Handlers {
+	if create == nil {
+		create = func(_ context.Context, td types.TableDescriptor) (types.TableDescriptor, error) {
+			return td, cat.Create(td)
+		}
+	}
+	return &Handlers{db: db, stream: stream, create: create, compact: compact}
 }
 
 type restoreTableFromBackupRequest struct {
@@ -115,13 +119,8 @@ func (h *Handlers) HandleRestoreTableFromBackup(w http.ResponseWriter, r *http.R
 		return
 	}
 	register := func(td types.TableDescriptor) error {
-		if err := h.cat.Create(td); err != nil {
-			return err
-		}
-		if h.add != nil {
-			h.add(td)
-		}
-		return nil
+		_, err := h.create(ctx, td)
+		return err
 	}
 	res, err := h.db.RestoreTableFromBackupWithOptionsCtx(
 		ctx,

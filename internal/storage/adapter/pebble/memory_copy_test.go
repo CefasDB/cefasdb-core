@@ -139,9 +139,8 @@ func TestMemoryCopyEqualsPebble(t *testing.T) {
 			}
 			return db.BatchWriteItem(memoryTD, ops)
 		},
-		"local batch": func() error { return db.BatchWriteItemLocal(memoryTD, []BatchOp{{Op: BatchOpPut, Item: row()}}) },
-		"raw batch":   func() error { return raw(nil) },
-		"raft entry":  func() error { return raw(db.ApplyCommittedBatch) },
+		"raw batch":  func() error { return raw(nil) },
+		"raft entry": func() error { return raw(db.ApplyCommittedBatch) },
 		"delete a range": func() error {
 			b := db.Batch()
 			defer b.Close()

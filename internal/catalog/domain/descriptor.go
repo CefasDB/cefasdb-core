@@ -12,6 +12,7 @@ package domain
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -390,6 +391,7 @@ func NormalizeMVDescriptor(mv *types.MaterializedViewDescriptor) error {
 		if mv.KeySchema.SK != "" {
 			seenTargets[mv.KeySchema.SK] = struct{}{}
 		}
+		mv.Aggregations = slices.Clone(mv.Aggregations) // others may be reading them
 		for i := range mv.Aggregations {
 			agg := &mv.Aggregations[i]
 			agg.Function = strings.ToUpper(strings.TrimSpace(agg.Function))

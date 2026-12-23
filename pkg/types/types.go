@@ -348,6 +348,21 @@ type MaterializedViewDescriptor struct {
 	RefreshPolicy       RefreshPolicy                 `json:"refreshPolicy"`
 	Status              string                        `json:"status"`
 	LastRefreshAtUnix   int64                         `json:"lastRefreshAtUnix,omitempty"`
+	Derivation          Derivation                    `json:"derivation,omitzero"`
+}
+
+// Derivation says how complete the rows of a materialized view or a global index are. Its
+// numbers are Unix times in nanoseconds, so that a later one is larger.
+type Derivation struct {
+	// Created tells a view from an earlier one with the same name. It is 0 if a version
+	// that kept the rows in another way made it.
+	Created uint64 `json:"created,omitempty"`
+	// Generation is the start of the last rebuild, or the end of a pause that calls for
+	// one. A rebuild writes every row again, so those that are still of an older
+	// generation at its end are stale.
+	Generation uint64 `json:"generation,omitempty"`
+	// Built is the generation of the last rebuild that ended, or 0 after such a pause.
+	Built uint64 `json:"built,omitempty"`
 }
 
 // Errors surfaced by the public API. Server code maps these to HTTP /
@@ -367,6 +382,9 @@ var (
 	ErrStreamTrimmed              = errors.New("cefas: stream sequence has been trimmed")
 	ErrMVNotFound                 = errors.New("cefas: materialized view not found")
 	ErrMVAlreadyExists            = errors.New("cefas: materialized view already exists")
+	ErrDerivedTable               = errors.New("cefas: the rows of a materialized view or a global index follow those of its base table")
+	ErrRowsLeft                   = errors.New("cefas: some nodes have not deleted the rows of a dropped table with this name yet")
+	ErrNotBuilt                   = errors.New("cefas: the rows of the materialized view or global index are not there yet")
 	ErrServiceLevelNotFound       = errors.New("cefas: service level not found")
 	ErrServiceLevelExists         = errors.New("cefas: service level already exists")
 	ErrServiceLevelReserved       = errors.New("cefas: service level name is reserved")
@@ -402,6 +420,8 @@ type GlobalIndexDescriptor struct {
 	Shards            int      `json:"shards,omitempty"`
 	ReplicationFactor int      `json:"replicationFactor,omitempty"`
 	Paused            bool     `json:"paused,omitempty"`
+
+	Derivation Derivation `json:"derivation,omitzero"`
 }
 
 // GlobalIndexStatus constants mirror the materialized-view status

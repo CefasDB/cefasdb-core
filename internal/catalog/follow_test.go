@@ -1,11 +1,12 @@
 package catalog_test
 
 import (
-	"errors"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"maps"
 	"math/rand/v2"
+	"regexp"
 	"slices"
 	"strings"
 	"sync"
@@ -199,6 +200,13 @@ var ddl = map[string]func(c *catalog.Catalog, name, base string, n int) error{
 		return err
 	},
 	"drop service level": func(c *catalog.Catalog, name, _ string, _ int) error { return c.DropServiceLevel(name) },
+	"rebuild": func(c *catalog.Catalog, name, _ string, step int) error {
+		t, err := c.StartRebuild(name)
+		if err != nil || step%3 == 0 { // the node stops
+			return err
+		}
+		return c.EndRebuild(t, nil)
+	},
 }
 
 // TestFollowerDoesNotJudge: a follower may not know yet what the last change did, so it
@@ -268,6 +276,10 @@ func everything(t *testing.T, c *catalog.Catalog) string {
 	levels := c.ListServiceLevels()
 	slices.SortFunc(levels, func(a, b types.ServiceLevelDescriptor) int { return strings.Compare(a.Name, b.Name) })
 	show("service levels", levels, nil)
+	for _, t := range c.DerivedTables() {
+		show("derived table "+t.Name, t, nil)
+	}
+	show("clock", map[string]uint64{"clock": c.Clock()}, nil)
 	tables := c.List()
 	for i := range tables {
 		tables[i] = table(tables[i])
@@ -280,7 +292,7 @@ func everything(t *testing.T, c *catalog.Catalog) string {
 // must answer what a catalog answers that has just read the same store, and the leader
 // must accept or refuse a change like a lone node.
 func TestEveryNodeSeesEveryChange(t *testing.T) {
-	const steps = 400
+	const steps = 600
 	kinds := slices.Sorted(maps.Keys(ddl))
 	var mu sync.Mutex
 	done, refused := map[string]int{}, map[string]int{}
@@ -298,7 +310,7 @@ func TestEveryNodeSeesEveryChange(t *testing.T) {
 					leader := r.nodes[r.leader]
 					kind := kinds[random.IntN(len(kinds))]
 					name, base := ddlNames[random.IntN(3)], ddlNames[random.IntN(3)]
-					if (strings.HasSuffix(kind, "view") || strings.HasSuffix(kind, "index")) && random.IntN(4) > 0 {
+					if (strings.HasSuffix(kind, "view") || strings.HasSuffix(kind, "index") || kind == "rebuild") && random.IntN(4) > 0 {
 						name = ddlNames[3+random.IntN(2)]
 					}
 					want := ddl[kind](reread(t, alone), name, base, step+1)
@@ -331,7 +343,7 @@ func TestEveryNodeSeesEveryChange(t *testing.T) {
 							t.Fatalf("after %s, node %d says\n%s\nand its store has\n%s", what, node.id, got, want)
 						}
 					}
-					if got, want := everything(t, leader.cat), everything(t, reread(t, alone)); got != want {
+					if got, want := timeless(everything(t, leader.cat)), timeless(everything(t, reread(t, alone))); got != want {
 						t.Fatalf("after %s, the leader says\n%s\nand a lone node\n%s", what, got, want)
 					}
 				}
@@ -344,6 +356,11 @@ func TestEveryNodeSeesEveryChange(t *testing.T) {
 		}
 	}
 }
+
+var clocks = regexp.MustCompile(`"(clock|created|generation|built|lastRefreshAt|createdAt|Created|Generation|Built)[a-zA-Z]*":[1-9]\d*`)
+
+// timeless takes the times, which are never the same on two nodes, out of an answer.
+func timeless(answer string) string { return clocks.ReplaceAllString(answer, `"$1":1`) }
 
 // reread opens a catalog that has seen nothing but the store.
 func reread(t *testing.T, db *pebble.DB) *catalog.Catalog {

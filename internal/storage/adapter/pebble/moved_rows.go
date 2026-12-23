@@ -11,6 +11,7 @@ import (
 	"github.com/cespare/xxhash/v2"
 	pebbledb "github.com/cockroachdb/pebble"
 
+	"github.com/CefasDb/cefasdb/internal/derived"
 	"github.com/CefasDb/cefasdb/internal/placement"
 	"github.com/CefasDb/cefasdb/internal/storage"
 	"github.com/CefasDb/cefasdb/pkg/types"
@@ -26,6 +27,13 @@ const (
 	movedBatchBytes = 1 << 20
 )
 
+// MovedTable is a table whose rows move, with the derived tables that have what the rows
+// give them.
+type MovedTable struct {
+	types.TableDescriptor
+	Derived []*derived.Table
+}
+
 // ClearTables deletes the rows and index entries of every table.
 func (d *DB) ClearTables() error {
 	b := d.Batch()
@@ -38,10 +46,11 @@ func (d *DB) ClearTables() error {
 }
 
 // CopyRange makes the rows that d has in a token range of a table the same as
-// those of src, with their index entries. It returns how many rows src has there,
-// and how many it had to write: a second call writes only what changed since the
-// first one. Both calls must get the same descriptor.
-func (d *DB) CopyRange(ctx context.Context, src *DB, td types.TableDescriptor, rng placement.TokenRange) (rows, written int64, err error) {
+// those of src, with their index entries and what they give to derived tables. It
+// returns how many rows src has there, and how many it had to write: a second call
+// writes only what changed since the first one. Both calls must get the same
+// descriptor and the same tables.
+func (d *DB) CopyRange(ctx context.Context, src *DB, td MovedTable, rng placement.TokenRange) (rows, written int64, err error) {
 	w := newMovedRows(ctx, d, td)
 	defer w.close()
 	for _, bounds := range tokenBounds(td.Name, rng) {
@@ -59,7 +68,7 @@ func (d *DB) CopyRange(ctx context.Context, src *DB, td types.TableDescriptor, r
 
 // CopyRows is CopyRange for the rows of a table with some primary keys, which must
 // be sorted.
-func (d *DB) CopyRows(ctx context.Context, src *DB, td types.TableDescriptor, keys []string) (written int64, err error) {
+func (d *DB) CopyRows(ctx context.Context, src *DB, td MovedTable, keys []string) (written int64, err error) {
 	w := newMovedRows(ctx, d, td)
 	defer w.close()
 	if err := w.copyRows(src, keys); err != nil {
@@ -72,8 +81,21 @@ func (d *DB) CopyRows(ctx context.Context, src *DB, td types.TableDescriptor, ke
 }
 
 // DropRange deletes the rows that d has in a token range of a table, with their
-// index entries, and returns how many they were.
-func (d *DB) DropRange(ctx context.Context, td types.TableDescriptor, rng placement.TokenRange) (int64, error) {
+// index entries and what they gave to derived tables, and returns how many they were.
+func (d *DB) DropRange(ctx context.Context, td MovedTable, rng placement.TokenRange) (int64, error) {
+	// First: while the store has base rows of the range, those who read a derived table
+	// leave out what they gave (see hasOthers).
+	term, err := d.leadTerm()
+	if err != nil {
+		return 0, err
+	}
+	for _, t := range td.Derived {
+		job := derivedJob{d, t, term}
+		if err := job.take(ctx, func(row storage.Derived) bool { return rng.Contains(row.Token()) }); err != nil {
+			return 0, fmt.Errorf("%s: drop rows of table %q: %w", t, td.Name, err)
+		}
+	}
+	td.Derived = nil
 	w := newMovedRows(ctx, d, td)
 	defer w.close()
 	for _, bounds := range tokenBounds(td.Name, rng) {
@@ -85,6 +107,16 @@ func (d *DB) DropRange(ctx context.Context, td types.TableDescriptor, rng placem
 		return w.rows, fmt.Errorf("drop rows of table %q: %w", td.Name, err)
 	}
 	return w.rows, nil
+}
+
+// ClearTable deletes the rows of a table, and those of the derived tables.
+func (d *DB) ClearTable(td MovedTable) error {
+	for _, t := range td.Derived {
+		if err := d.DeleteTableData(t.Name); err != nil {
+			return err
+		}
+	}
+	return d.DeleteTableData(td.Name)
 }
 
 // A RangeSnapshot is the rows of a token range at one moment.
@@ -102,7 +134,7 @@ func (s *RangeSnapshot) Close() error { return s.snap.Close() }
 
 // Digest counts the rows of some tables, and sums them up: two snapshots with the
 // same rows have the same digest, whatever the order of the tables.
-func (s *RangeSnapshot) Digest(ctx context.Context, tables []types.TableDescriptor) (rows int64, sum uint64, err error) {
+func (s *RangeSnapshot) Digest(ctx context.Context, tables []MovedTable) (rows int64, sum uint64, err error) {
 	h := xxhash.New()
 	for _, td := range tables {
 		for _, bounds := range tokenBounds(td.Name, s.rng) {
@@ -143,17 +175,20 @@ type movedRows struct {
 	db      *DB
 	td      types.TableDescriptor
 	indexed bool
+	derived []*derived.Table
 	batch   *pebbledb.Batch
+	ops     []derived.Op
 	pending int
 	rows    int64
 }
 
-func newMovedRows(ctx context.Context, db *DB, td types.TableDescriptor) *movedRows {
+func newMovedRows(ctx context.Context, db *DB, td MovedTable) *movedRows {
 	return &movedRows{
-		ctx:   ctx,
-		db:    db,
-		td:    td,
-		batch: db.Batch(),
+		ctx:     ctx,
+		db:      db,
+		td:      td.TableDescriptor,
+		derived: td.Derived,
+		batch:   db.Batch(),
 		indexed: len(td.GSIs)+len(td.LSIs)+len(td.SpatialIndexes)+len(td.TextIndexes) > 0 ||
 			td.TTLAttribute != "",
 	}
@@ -268,7 +303,7 @@ func (w *movedRows) write(key, prior, next []byte) error {
 	if err != nil {
 		return err
 	}
-	if w.indexed {
+	if w.indexed || len(w.derived) > 0 {
 		if err := w.writeIndexes(prior, next); err != nil {
 			return fmt.Errorf("row %q: %w", key, err)
 		}
@@ -291,6 +326,13 @@ func (w *movedRows) writeIndexes(prior, next []byte) error {
 		if items[i], err = storage.DecodeItem(row); err != nil {
 			return err
 		}
+	}
+	for _, t := range w.derived {
+		ops, err := t.Changes(items[0], items[1])
+		if err != nil {
+			return err
+		}
+		w.ops = append(w.ops, ops...)
 	}
 	ops, err := planIndexes(w.td, items[0], items[1])
 	if err != nil {
@@ -337,25 +379,36 @@ func (w *movedRows) commit() error {
 	if w.pending == 0 {
 		return nil
 	}
-	// A client's write fails under write pressure. This one can wait.
-	for {
-		err := w.db.checkWritePressure()
-		if err == nil {
-			break
-		}
-		if !errors.Is(err, ErrThrottled) {
+	// A client's write would fail under write pressure.
+	if err := w.db.waitForRoom(w.ctx); err != nil {
+		return err
+	}
+	if len(w.ops) > 0 {
+		defer w.db.lockDerived(w.ops)()
+		if err := w.db.applyDerived(w.batch, w.ops); err != nil {
 			return err
-		}
-		select {
-		case <-w.ctx.Done():
-			return w.ctx.Err()
-		case <-time.After(50 * time.Millisecond):
 		}
 	}
 	if err := w.db.commitMoved(w.batch); err != nil {
 		return err
 	}
 	w.batch.Reset()
+	w.ops = nil
 	w.pending = 0
 	return nil
+}
+
+// waitForRoom waits while the store refuses writes because of too many.
+func (d *DB) waitForRoom(ctx context.Context) error {
+	for {
+		err := d.checkWritePressure()
+		if !errors.Is(err, ErrThrottled) {
+			return err
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(50 * time.Millisecond):
+		}
+	}
 }

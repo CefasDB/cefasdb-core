@@ -3,13 +3,15 @@ package server_test
 import (
 	"context"
 	"testing"
+	"time"
 
 	cefaspb "github.com/CefasDb/cefasdb/pkg/protocol"
 )
 
 // TestPauseResumeMaterializedView covers the operator-facing pause /
-// resume contract: while paused the EAGER hook short-circuits, so
-// base writes do not propagate. Resume restores normal maintenance.
+// resume contract: while an EAGER view is paused, base writes do not
+// propagate. Resume restores normal maintenance, and a rebuild in the
+// background brings what the view missed.
 func TestPauseResumeMaterializedView(t *testing.T) {
 	stub, cleanup := startUnsecuredFixture(t)
 	defer cleanup()
@@ -95,18 +97,10 @@ func TestPauseResumeMaterializedView(t *testing.T) {
 		t.Error("o-3 should be visible after resume")
 	}
 
-	// o-2 still missing — gap requires explicit Refresh.
-	if viewHas("open", "o-2") {
-		t.Error("o-2 should still be missing (gap during pause)")
-	}
-
-	// Refresh closes the gap.
-	if _, err := stub.RefreshMaterializedView(ctx, &cefaspb.RefreshMaterializedViewRequest{
-		Name: "Orders2_by_status",
-	}); err != nil {
-		t.Fatalf("refresh: %v", err)
-	}
-	if !viewHas("open", "o-2") {
-		t.Error("o-2 should be visible after refresh closes the pause gap")
+	// The gap closes without a Refresh.
+	for deadline := time.Now().Add(10 * time.Second); !viewHas("open", "o-2"); time.Sleep(5 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("o-2, written during the pause, is still missing long after resume")
+		}
 	}
 }

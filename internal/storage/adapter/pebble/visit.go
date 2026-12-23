@@ -28,6 +28,9 @@ type KeyRange struct {
 	Low, High types.AttributeValue
 	// Desc visits from the last sort key to the first.
 	Desc bool
+	// After, in a read of a GSI partition, leaves out what comes before a key that an
+	// earlier visit got, and this key.
+	After []byte
 }
 
 func (r KeyRange) bytes() (low, high []byte, err error) {
@@ -70,13 +73,13 @@ func (d *DB) Owned() PartReader { return PartReader{db: d} }
 // VisitTableCtx streams the rows of a table in key order.
 func (r PartReader) VisitTableCtx(ctx context.Context, table string, visit RowVisitor) error {
 	lower, upper := storage.PrefixPrimaryAll(table)
-	var has func(token uint64) bool
+	var mine *Part
 	return r.db.visitRowsCtx(ctx, table, lower, upper, false, func(before owned) (err error) {
-		has, err = r.db.checkPart(before, r.part)
+		mine, err = r.db.checkPart(before, r.part)
 		return err
 	}, func(key, row []byte) (bool, error) {
-		if has != nil {
-			if token, ok := storage.PrimaryTokenFromKey(key); !ok || !has(token) {
+		if mine != nil {
+			if token, ok := storage.PrimaryTokenFromKey(key); !ok || !mine.Has(token) {
 				return true, nil
 			}
 		}
@@ -204,16 +207,16 @@ func (p PartReader) VisitGSICtx(ctx context.Context, td types.TableDescriptor, i
 		sk := storage.GSIKeySK(td.Name, idxName, key)
 		return bytes.Compare(sk, low) >= 0 && (high == nil || bytes.Compare(sk, high) < 0)
 	}
-	var has func(token uint64) bool
+	var mine *Part
 	owner := func(before owned) (err error) {
-		has, err = d.checkPart(before, p.part)
+		mine, err = d.checkPart(before, p.part)
 		return err
 	}
 	// The GSI bucket is hash8(gsi_pk): keep only items of this gsi_pk.
 	// An INCLUDE projection may omit the gsi_pk attribute; then the
 	// primary row decides.
 	match := func(snap pebbledb.Reader, ptrPK, ptrSK, row []byte) (bool, error) {
-		if has != nil && !has(storage.TokenForPK(ptrPK)) {
+		if mine != nil && !mine.Has(storage.TokenForPK(ptrPK)) {
 			return false, nil
 		}
 		t, pk, ok, err := storage.EncodedKeyAttr(row, descriptor.KeySchema.PK)
@@ -238,6 +241,12 @@ func (p PartReader) VisitGSICtx(ctx context.Context, td types.TableDescriptor, i
 		return storage.EncodedItemPKMatches(primary, descriptor.KeySchema.PK, gsiPKVal.T, gsiPK)
 	}
 	lower, upper := storage.RangeGSIBySK(td.Name, idxName, gsiPK, low, high)
+	switch {
+	case r.After != nil && r.Desc:
+		upper = r.After
+	case r.After != nil:
+		lower = append(bytes.Clone(r.After), 0)
+	}
 	return d.visitIndexCtx(ctx, td, scan{lower: lower, upper: upper, desc: r.Desc, owner: owner}, inRange, match, visit)
 }
 

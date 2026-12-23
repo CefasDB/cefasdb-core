@@ -37,14 +37,11 @@ type wantedPart struct {
 	Fence  uint64                 `json:"fence,omitempty"`
 }
 
-// ScanPeer visits the rows of a part of a shard that has no replica on this node,
-// from a peer that has one: its leader if that answers, or else any other. It visits
-// the rows that the peer sends, which may also be of other partitions.
-//
-// Another peer cannot go on where one stopped, so a peer that fails after its first
-// row fails the scan. Before that, an error that Moving accepts means that a peer
-// answered, and does not have the part, or not yet.
-func (m *Manager) ScanPeer(ctx context.Context, sh *Shard, part pebble.Part, table string, visit func(*cefaspb.Item) (more bool, err error)) error {
+// AskPeer runs a call about a part of a shard on a peer that has a replica of it: the
+// leader if that answers, or else any other. Another peer cannot go on after a call that
+// returns final, whatever its error. Before that, an error that Moving accepts means that a
+// peer answered, and does not have the part, or not yet.
+func (m *Manager) AskPeer(ctx context.Context, sh *Shard, part pebble.Part, call func(context.Context, cefaspb.ReplicaClient) (final bool, err error)) error {
 	peers := m.candidatePeersForShard(sh)
 	if len(peers) == 0 {
 		return fmt.Errorf("cluster: shard %d has no reachable peer (voters=%v nonVoters=%v)", sh.ID, sh.Voters, sh.NonVoters)
@@ -58,16 +55,29 @@ func (m *Manager) ScanPeer(ctx context.Context, sh *Shard, part pebble.Part, tab
 		}
 		ctx = metadata.AppendToOutgoingContext(ctx, partHeader, string(raw))
 	}
+	ask := func(p peerCandidate) (final bool, err error) {
+		conn, err := m.peerWriteConn(ctx, p.id, p.addr)
+		if err != nil {
+			return false, status.Errorf(codes.Unavailable, "dial peer %s: %v", p.id, err)
+		}
+		if final, err = call(ctx, cefaspb.NewReplicaClient(conn)); err != nil {
+			err = fmt.Errorf("shard %d on peer %s (%s): %w", sh.ID, p.id, p.addr, err)
+		}
+		return final, err
+	}
 	var behind, last error
 	for _, p := range peers {
-		started, err := m.scanFromPeer(ctx, p, sh.ID, table, visit)
-		if err == nil || started || ctx.Err() != nil {
+		final, err := ask(p)
+		if err == nil || final || ctx.Err() != nil {
 			return err
 		}
 		switch status.Code(err) {
 		case codes.Aborted, codes.NotFound: // the peer may not know the shard yet
 			behind = err
 		case codes.Unavailable:
+			if last != nil {
+				err = fmt.Errorf("%w; %v", last, err)
+			}
 			last = err
 		default:
 			return err
@@ -79,31 +89,37 @@ func (m *Manager) ScanPeer(ctx context.Context, sh *Shard, part pebble.Part, tab
 	return fmt.Errorf("cluster: shard %d unreachable: %w", sh.ID, last)
 }
 
-func (m *Manager) scanFromPeer(ctx context.Context, p peerCandidate, shardID uint32, table string, visit func(*cefaspb.Item) (bool, error)) (started bool, err error) {
-	conn, err := m.peerWriteConn(ctx, p.id, p.addr)
-	if err != nil {
-		return false, status.Errorf(codes.Unavailable, "dial peer %s: %v", p.id, err)
-	}
-	stream, err := cefaspb.NewReplicaClient(conn).ScanShard(ctx, &cefaspb.ScanShardRequest{Table: table, ShardId: shardID})
-	if err != nil {
-		return false, err
-	}
-	for {
-		item, err := stream.Recv()
-		if errors.Is(err, io.EOF) {
-			return started, nil
-		}
+// ScanPeer visits the rows of a part of a shard that has no replica on this node. It
+// visits the rows that the peer sends, which may also be of other partitions.
+func (m *Manager) ScanPeer(ctx context.Context, sh *Shard, part pebble.Part, table string, visit func(*cefaspb.Item) (more bool, err error)) error {
+	var stopped error // by visit
+	err := m.AskPeer(ctx, sh, part, func(ctx context.Context, peer cefaspb.ReplicaClient) (started bool, err error) {
+		stream, err := peer.ScanShard(ctx, &cefaspb.ScanShardRequest{Table: table, ShardId: sh.ID})
 		if err != nil {
-			return started, fmt.Errorf("peer %s (%s) ScanShard(%s, %d): %w", p.id, p.addr, table, shardID, err)
+			return false, err
 		}
-		started = true
-		if more, err := visit(item); err != nil || !more {
-			return true, err
+		for {
+			item, err := stream.Recv()
+			if errors.Is(err, io.EOF) {
+				return started, nil
+			}
+			if err != nil {
+				return started, err
+			}
+			started = true
+			var more bool
+			if more, stopped = visit(item); stopped != nil || !more {
+				return true, nil
+			}
 		}
+	})
+	if err == nil {
+		err = stopped
 	}
+	return err
 }
 
-// WantedPart returns the part of a shard that a peer asks for with ScanPeer, nil
+// WantedPart returns the part of a shard that a peer asks for with AskPeer, nil
 // for all its rows, and checks that this node has a replica which has got its rows.
 func (m *Manager) WantedPart(ctx context.Context, sh *Shard) (*pebble.Part, error) {
 	if !sh.HasReplica() {
@@ -161,6 +177,7 @@ func (m *Manager) candidatePeersForShard(sh *Shard) []peerCandidate {
 		out = append(out, peerCandidate{id: id, addr: addr})
 	}
 
+	add(leaderOf(sh))
 	add(sh.LeaderHint)
 	for _, v := range sh.Voters {
 		add(v)

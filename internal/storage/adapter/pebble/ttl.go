@@ -328,10 +328,13 @@ func (c *ttlChunk) empty() bool {
 
 // group plans and commits one lock group in chunks of at most
 // ttlReaperMaxChunkBytes (a single victim larger than that commits alone).
-func (sw *ttlSweep) group(ctx context.Context, victims []ttlVictim, keys [][]byte) error {
+func (sw *ttlSweep) group(ctx context.Context, victims []ttlVictim, keys [][]byte) (err error) {
 	db := sw.r.db
-	unlock := db.lockPrimaryKeys(keys)
-	defer unlock()
+	w, err := db.lockRows(sw.td.Name, keys)
+	if err != nil {
+		return err
+	}
+	defer w.unlock()
 	chunk := &ttlChunk{b: db.Batch()}
 	defer func() { _ = chunk.b.Close() }()
 	scratch := db.Batch()
@@ -348,7 +351,7 @@ func (sw *ttlSweep) group(ctx context.Context, victims []ttlVictim, keys [][]byt
 			return err
 		}
 		scratch.Reset()
-		rec, hasRec, deleted, err := sw.planVictim(scratch, v, keys[i])
+		oldItem, rec, hasRec, err := sw.planVictim(scratch, v, keys[i])
 		if err != nil {
 			return err
 		}
@@ -360,7 +363,7 @@ func (sw *ttlSweep) group(ctx context.Context, victims []ttlVictim, keys [][]byt
 		}
 		victimBytes := scratch.Len() - pebbleBatchHeaderLen + recBytes
 		if !chunk.empty() && chunk.size()+victimBytes > ttlReaperMaxChunkBytes {
-			if err := sw.commit(ctx, chunk); err != nil {
+			if err := sw.commit(ctx, &w, chunk); err != nil {
 				return err
 			}
 		}
@@ -371,7 +374,10 @@ func (sw *ttlSweep) group(ctx context.Context, victims []ttlVictim, keys [][]byt
 			chunk.records = append(chunk.records, rec)
 			chunk.recBytes += recBytes
 		}
-		if deleted {
+		if oldItem != nil {
+			if err := w.changed(oldItem, nil); err != nil {
+				return err
+			}
 			chunk.deleted++
 		} else {
 			chunk.stale++
@@ -381,72 +387,72 @@ func (sw *ttlSweep) group(ctx context.Context, victims []ttlVictim, keys [][]byt
 	if chunk.empty() {
 		return nil
 	}
-	return sw.commit(ctx, chunk)
+	return sw.commit(ctx, &w, chunk)
 }
 
-// planVictim writes one victim's deletes into b. It allocates nothing: the
-// change record is returned for allocation at commit time.
-func (sw *ttlSweep) planVictim(b *pebbledb.Batch, v ttlVictim, primaryKey []byte) (ChangeRecord, bool, bool, error) {
+// planVictim writes one victim's deletes into b, and returns the row, or nil if it
+// stays. It allocates nothing: the change record is returned for allocation at commit
+// time.
+func (sw *ttlSweep) planVictim(b *pebbledb.Batch, v ttlVictim, primaryKey []byte) (oldItem types.Item, rec ChangeRecord, hasRec bool, err error) {
 	db, td := sw.r.db, sw.td
-	var oldItem types.Item
 	raw, err := db.Get(primaryKey)
 	if err != nil && !errors.Is(err, ErrNotFound) {
-		return ChangeRecord{}, false, false, err
+		return nil, ChangeRecord{}, false, err
 	}
 	if raw != nil {
 		oldItem, err = storage.DecodeItem(raw)
 		if err != nil {
-			return ChangeRecord{}, false, false, fmt.Errorf("decode ttl victim: %w", err)
+			return nil, ChangeRecord{}, false, fmt.Errorf("decode ttl victim: %w", err)
 		}
 	}
 	if err := b.Delete(v.ttlKey, nil); err != nil {
-		return ChangeRecord{}, false, false, err
+		return nil, ChangeRecord{}, false, err
 	}
 	currentKey, err := ttlKey(td.Name, td.KeySchema, td.TTLAttribute, oldItem)
 	if err != nil {
-		return ChangeRecord{}, false, false, err
+		return nil, ChangeRecord{}, false, err
 	}
 	// A renewed/replaced row can leave an older pointer after recovery.
 	// Clean that pointer, but never delete a different current generation.
 	if oldItem == nil || !bytes.Equal(currentKey, v.ttlKey) || !itemExpired(td, oldItem, sw.now) {
-		return ChangeRecord{}, false, false, nil
+		return nil, ChangeRecord{}, false, nil
 	}
 	gsi, err := storage.PlanGSI(td.Name, td.KeySchema, td.GSIs, oldItem, nil)
 	if err != nil {
-		return ChangeRecord{}, false, false, err
+		return nil, ChangeRecord{}, false, err
 	}
 	lsi, err := storage.PlanLSI(td.Name, td.KeySchema, td.LSIs, oldItem, nil)
 	if err != nil {
-		return ChangeRecord{}, false, false, err
+		return nil, ChangeRecord{}, false, err
 	}
 	spatial, err := planSpatial(td.Name, td.KeySchema, td.SpatialIndexes, oldItem, nil)
 	if err != nil {
-		return ChangeRecord{}, false, false, err
+		return nil, ChangeRecord{}, false, err
 	}
 	text, err := planText(td, oldItem, nil)
 	if err != nil {
-		return ChangeRecord{}, false, false, err
+		return nil, ChangeRecord{}, false, err
 	}
 	for _, ops := range [][]storage.IndexOp{gsi, lsi, spatial, text} {
 		if err := applyIndexOps(b, ops); err != nil {
-			return ChangeRecord{}, false, false, err
+			return nil, ChangeRecord{}, false, err
 		}
 	}
 	if err := b.Delete(primaryKey, nil); err != nil {
-		return ChangeRecord{}, false, false, err
+		return nil, ChangeRecord{}, false, err
 	}
 	if err := deleteNativeCustody(b, td, oldItem); err != nil {
-		return ChangeRecord{}, false, false, err
+		return nil, ChangeRecord{}, false, err
 	}
 	if !db.shouldAppendChangeRecord(td) {
-		return ChangeRecord{}, false, true, nil
+		return oldItem, ChangeRecord{}, false, nil
 	}
-	rec := newChangeRecord(td, ChangeDelete, keyItemFromItem(oldItem, td.KeySchema), oldItem, nil)
+	rec = newChangeRecord(td, ChangeDelete, keyItemFromItem(oldItem, td.KeySchema), oldItem, nil)
 	rec.BatchID = db.nextBatchID()
 	// The timestamp is stamped with the sequence at commit time
 	// (appendChangeRecord), never at planning time: a planned timestamp
 	// could precede that of a sequence another writer allocated earlier.
-	return rec, true, true, nil
+	return oldItem, rec, true, nil
 }
 
 // recordBytes is an upper bound of the batch bytes rec adds once it has a
@@ -466,7 +472,7 @@ func (sw *ttlSweep) recordBytes(measure *pebbledb.Batch, rec ChangeRecord) (int,
 // commit allocates the chunk's change sequences and commits it. The
 // native-stream reservation covers only allocation through commit, never
 // the cold reads of planning, so stream readers are not held back by them.
-func (sw *ttlSweep) commit(ctx context.Context, chunk *ttlChunk) error {
+func (sw *ttlSweep) commit(ctx context.Context, w *rowWrite, chunk *ttlChunk) error {
 	db, td := sw.r.db, sw.td
 	if err := ctx.Err(); err != nil {
 		return err
@@ -479,7 +485,7 @@ func (sw *ttlSweep) commit(ctx context.Context, chunk *ttlChunk) error {
 				return fmt.Errorf("ttl change log: %w", err)
 			}
 		}
-		return db.CommitBatch(chunk.b)
+		return w.commit(chunk.b)
 	}()
 	if err != nil {
 		return err

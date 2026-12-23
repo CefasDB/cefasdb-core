@@ -157,3 +157,25 @@ func TestNewShardSharesAVoter(t *testing.T) {
 		}
 	}
 }
+
+func TestGaps(t *testing.T) {
+	for _, c := range []struct {
+		ranges, want []TokenRange
+	}{
+		{nil, []TokenRange{{0, 0}}},
+		{[]TokenRange{{0, 0}}, nil},
+		{[]TokenRange{{5, 5}}, nil},
+		{[]TokenRange{{10, 20}}, []TokenRange{{0, 10}, {20, 0}}},
+		{[]TokenRange{{0, 20}}, []TokenRange{{20, 0}}},
+		{[]TokenRange{{20, 0}}, []TokenRange{{0, 20}}},
+		{[]TokenRange{{30, 40}, {10, 20}}, []TokenRange{{0, 10}, {20, 30}, {40, 0}}},
+		{[]TokenRange{{10, 20}, {20, 30}}, []TokenRange{{0, 10}, {30, 0}}},
+		{[]TokenRange{{10, 40}, {20, 30}}, []TokenRange{{0, 10}, {40, 0}}},
+		{[]TokenRange{{40, 10}}, []TokenRange{{10, 40}}},
+		{[]TokenRange{{40, 10}, {10, 40}}, nil},
+	} {
+		if got := Gaps(c.ranges); !slices.Equal(got, c.want) {
+			t.Errorf("the gaps of %v are %v, want %v", c.ranges, got, c.want)
+		}
+	}
+}

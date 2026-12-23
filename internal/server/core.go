@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sync"
 	"time"
 
 	"google.golang.org/grpc/codes"
@@ -11,6 +12,7 @@ import (
 
 	"github.com/CefasDb/cefasdb/internal/catalog"
 	"github.com/CefasDb/cefasdb/internal/cluster"
+	"github.com/CefasDb/cefasdb/internal/derived"
 	"github.com/CefasDb/cefasdb/internal/metrics"
 	"github.com/CefasDb/cefasdb/internal/storage"
 	pebble "github.com/CefasDb/cefasdb/internal/storage/adapter/pebble"
@@ -33,7 +35,10 @@ type core struct {
 func (c *core) attachManager(m *cluster.Manager) {
 	c.manager = m
 	if m != nil && c.cat != nil {
-		m.OnOpen(func(sh *cluster.Shard) { sh.Storage.AttachTTLResolver(c.cat.Describe) })
+		m.OnOpen(func(sh *cluster.Shard) {
+			sh.Storage.AttachTTLResolver(c.cat.Describe)
+			sh.Storage.SetDerivedTables(c.cat)
+		})
 	}
 }
 
@@ -89,6 +94,9 @@ func (c *core) strongRead() error {
 }
 
 func (c *core) getItem(ctx context.Context, td types.TableDescriptor, key types.Item, strong bool) (item types.Item, err error) {
+	if t, ok := c.view(td.Name); ok {
+		return c.viewItem(ctx, t, key, strong)
+	}
 	pk, err := pkBytesFromItem(key, td.KeySchema)
 	if err != nil {
 		return nil, err
@@ -129,22 +137,6 @@ func (c *core) onEach(ctx context.Context, pks [][]byte, do func(db *pebble.DB, 
 	})
 }
 
-// onParts runs do for readers that together have every partition once, one after
-// the other or at the same time. When the partitions of a reader move, do runs
-// again for them, so it must not have used any row if it fails that way. Every
-// shard must have a replica on this node.
-func (c *core) onParts(ctx context.Context, parallel bool, do func(context.Context, pebble.PartReader) error) error {
-	if c.manager == nil {
-		return do(ctx, c.db.Owned())
-	}
-	return c.manager.EachPart(ctx, parallel, func(ctx context.Context, sh *cluster.Shard, part pebble.Part) error {
-		if err := c.manager.Local(sh); err != nil {
-			return err
-		}
-		return do(ctx, sh.Storage.Part(part))
-	})
-}
-
 // visitTable visits every row of a table once, as storage holds it. A shard
 // without a replica on this node is read from a peer.
 func (c *core) visitTable(ctx context.Context, table string, visit pebble.RowVisitor) error {
@@ -182,6 +174,9 @@ func (c *core) allItems(ctx context.Context, table string) (out []types.Item, er
 var errStopped = errors.New("the visitor failed")
 
 func (c *core) eachRow(ctx context.Context, table string, stored pebble.RowVisitor, decoded func(types.Item) (bool, error)) error {
+	if t, ok := c.view(table); ok {
+		return c.visitDerived(ctx, t, nil, ordered{}, 0, false, func(key []byte, row storage.Derived) (bool, error) { return stored(key, row.Row) })
+	}
 	var failed error
 	done := false
 	take := func(more bool, err error) (bool, error) {
@@ -241,7 +236,7 @@ func (c *core) eachRow(ctx context.Context, table string, stored pebble.RowVisit
 func (c *core) spatialQuery(ctx context.Context, td types.TableDescriptor, idxName string, q pebble.SpatialQuery) ([]types.Item, error) {
 	var out []types.Item
 	limit := q.Limit
-	err := c.onParts(ctx, false, func(_ context.Context, r pebble.PartReader) error {
+	read := func(r pebble.PartReader) error {
 		if limit > 0 {
 			if q.Limit = limit - len(out); q.Limit == 0 {
 				return nil
@@ -250,6 +245,16 @@ func (c *core) spatialQuery(ctx context.Context, td types.TableDescriptor, idxNa
 		got, err := r.SpatialQueryItems(td, idxName, q)
 		out = append(out, got...)
 		return err
+	}
+	if c.manager == nil {
+		err := read(c.db.Owned())
+		return out, err
+	}
+	err := c.manager.EachPart(ctx, false, func(_ context.Context, sh *cluster.Shard, part pebble.Part) error {
+		if err := c.manager.Local(sh); err != nil {
+			return err
+		}
+		return read(sh.Storage.Part(part))
 	})
 	if err != nil {
 		return nil, err
@@ -295,6 +300,9 @@ func batchOpItem(op pebble.BatchOp) types.Item {
 
 // batchGet returns the items of keys, in order, with nil for the missing ones.
 func (c *core) batchGet(ctx context.Context, table string, ks types.KeySchema, keys []types.Item) ([]types.Item, error) {
+	if t, ok := c.view(table); ok {
+		return c.viewItems(ctx, t, keys)
+	}
 	started := time.Now()
 	pks := make([][]byte, len(keys))
 	for i, key := range keys {
@@ -322,6 +330,24 @@ func (c *core) batchGet(ctx context.Context, table string, ks types.KeySchema, k
 		c.observeRangeMetric(rangeMetricRead, pks[i], itemOrPKBytes(item, pks[i]), started)
 	}
 	return out, nil
+}
+
+// viewItems is batchGet for a view.
+func (c *core) viewItems(ctx context.Context, t *derived.Table, keys []types.Item) ([]types.Item, error) {
+	out, errs := make([]types.Item, len(keys)), make([]error, len(keys))
+	turns := make(chan struct{}, 16)
+	var wg sync.WaitGroup
+	for i, key := range keys {
+		turns <- struct{}{}
+		wg.Go(func() {
+			defer func() { <-turns }()
+			if out[i], errs[i] = c.viewItem(ctx, t, key, false); errors.Is(errs[i], types.ErrItemNotFound) {
+				errs[i] = nil
+			}
+		})
+	}
+	wg.Wait()
+	return out, errors.Join(errs...)
 }
 
 // pick returns the elements of all at some positions.

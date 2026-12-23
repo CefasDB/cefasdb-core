@@ -25,6 +25,9 @@ type Reads struct {
 	// only if that is current. It can run do again when do fails, on another
 	// store.
 	Partition func(ctx context.Context, pk []byte, strong bool, do func(*pebble.DB) error) error
+	// Query reads the rows of a table or a view with a partition key and a sort key in
+	// [low, high), where null is no bound.
+	Query func(ctx context.Context, td types.TableDescriptor, pkVal, low, high types.AttributeValue, limit int, strong bool) ([]types.Item, error)
 	// Index reads the rows of an index of any kind.
 	Index func(ctx context.Context, td types.TableDescriptor, index string, pkVal types.AttributeValue, opts pebble.QueryOptions, strong bool) ([]types.Item, error)
 	// Spatial returns the rows of all shards, up to the limit of q.
@@ -185,14 +188,7 @@ func (h *Handlers) HandleQuery(w http.ResponseWriter, r *http.Request) {
 	if req.IndexName != "" {
 		items, err = h.reads.Index(ctx, td, req.IndexName, pkVal, pebble.QueryOptions{SKLow: lo, SKHigh: hi, Limit: req.Limit}, strong)
 	} else {
-		err = h.reads.Partition(ctx, pkBytes, strong, func(db *pebble.DB) (err error) {
-			if req.SKLow == nil && req.SKHigh == nil {
-				items, err = db.QueryByPKCtx(ctx, req.Table, td.KeySchema, pkVal, req.Limit)
-			} else {
-				items, err = db.QueryByPKRangeCtx(ctx, req.Table, td.KeySchema, pkVal, lo, hi, req.Limit)
-			}
-			return err
-		})
+		items, err = h.reads.Query(ctx, td, pkVal, lo, hi, req.Limit, strong)
 	}
 	if err != nil {
 		h.reads.WriteErr(w, r, err)

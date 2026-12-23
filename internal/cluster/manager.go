@@ -294,7 +294,7 @@ func Open(ctx context.Context, cfg Config) (*Manager, error) {
 		return nil, err
 	}
 	if shard0, _ := mgr.Shard(0); shard0.Storage != nil {
-		shard0.Storage.OnApply(func([][]byte) {
+		shard0.Storage.OnApply(func([]pebble.KeyChange) {
 			select {
 			case mgr.wake <- struct{}{}:
 			default:

@@ -103,8 +103,6 @@ type CatalogMutator interface {
 type Executor struct {
 	Storage              Storage
 	Catalog              CatalogMutator
-	TableCreateHook      func(table string) error
-	TableDropHook        func(table string) error
 	DistanceResolver     func(table, field string, target types.AttributeValue) (cquery.DistanceOp, error)
 	ANNCandidateResolver func(table, field string, target types.AttributeValue, limit int) ([]cquery.TopKResult, bool, error)
 	MutationHook         MutationHook
@@ -232,22 +230,12 @@ func (e *Executor) execCreate(p *PlanCreateTable) (*Result, error) {
 	if err := e.Catalog.Create(p.Descriptor); err != nil {
 		return nil, err
 	}
-	if e.TableCreateHook != nil {
-		if err := e.TableCreateHook(p.Descriptor.Name); err != nil {
-			return nil, err
-		}
-	}
 	return &Result{AffectedRows: 1}, nil
 }
 
 func (e *Executor) execDrop(p *PlanDropTable) (*Result, error) {
 	if err := e.Catalog.Drop(p.Name); err != nil {
 		return nil, err
-	}
-	if e.TableDropHook != nil {
-		if err := e.TableDropHook(p.Name); err != nil {
-			return nil, err
-		}
 	}
 	return &Result{AffectedRows: 1}, nil
 }

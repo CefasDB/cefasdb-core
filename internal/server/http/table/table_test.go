@@ -2,6 +2,7 @@ package table_test
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -188,7 +189,10 @@ func TestHandleTablesCreateFansOut(t *testing.T) {
 	}
 
 	var fanned types.TableDescriptor
-	h := tablehttp.New(cat, tablehttp.Shards{Add: func(td types.TableDescriptor) { fanned = td }})
+	h := tablehttp.New(cat, tablehttp.Shards{Create: func(_ context.Context, td types.TableDescriptor) (types.TableDescriptor, error) {
+		fanned = td
+		return td, cat.Create(td)
+	}})
 
 	body := bytes.NewBufferString(`{"name":"events","keySchema":{"pk":"id"}}`)
 	req := httptest.NewRequest(http.MethodPost, "/v1/tables", body)

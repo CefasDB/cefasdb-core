@@ -31,8 +31,11 @@ func (d *DB) UpdateItemFunc(td types.TableDescriptor, keyAttrs types.Item, fn fu
 	if err := d.rmwReadBarrier(); err != nil {
 		return nil, nil, err
 	}
-	guard := d.lockPrimaryKey(primaryKey)
-	defer guard.unlock()
+	w, err := d.lockRow(td.Name, primaryKey)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer w.unlock()
 
 	prior, err = d.readPriorLocked(td, primaryKey, keyAttrs[td.KeySchema.PK].T, pk)
 	if err != nil {
@@ -55,7 +58,7 @@ func (d *DB) UpdateItemFunc(td types.TableDescriptor, keyAttrs types.Item, fn fu
 	if err := validateDescriptorItem(td, next); err != nil {
 		return prior, nil, err
 	}
-	if err := d.putItemLocked(td, next, PutOptions{AllowCounterWrite: true}, primaryKey, pk); err != nil {
+	if err := d.putItemLocked(&w, td, next, PutOptions{AllowCounterWrite: true}, primaryKey, pk); err != nil {
 		return prior, nil, err
 	}
 	return prior, next, nil
@@ -85,8 +88,11 @@ func (d *DB) PutItemFunc(td types.TableDescriptor, item types.Item, opts PutOpti
 	if err := d.rmwReadBarrier(); err != nil {
 		return nil, err
 	}
-	guard := d.lockPrimaryKey(primaryKey)
-	defer guard.unlock()
+	w, err := d.lockRow(td.Name, primaryKey)
+	if err != nil {
+		return nil, err
+	}
+	defer w.unlock()
 
 	prior, err = d.readPriorLocked(td, primaryKey, item[td.KeySchema.PK].T, pk)
 	if err != nil {
@@ -97,7 +103,7 @@ func (d *DB) PutItemFunc(td types.TableDescriptor, item types.Item, opts PutOpti
 			return prior, err
 		}
 	}
-	if err := d.putItemLocked(td, item, opts, primaryKey, pk); err != nil {
+	if err := d.putItemLocked(&w, td, item, opts, primaryKey, pk); err != nil {
 		return prior, err
 	}
 	return prior, nil
@@ -118,8 +124,11 @@ func (d *DB) DeleteItemFunc(td types.TableDescriptor, keyAttrs types.Item, check
 	if err := d.rmwReadBarrier(); err != nil {
 		return nil, err
 	}
-	guard := d.lockPrimaryKey(primaryKey)
-	defer guard.unlock()
+	w, err := d.lockRow(td.Name, primaryKey)
+	if err != nil {
+		return nil, err
+	}
+	defer w.unlock()
 
 	prior, err = d.readPriorLocked(td, primaryKey, keyAttrs[td.KeySchema.PK].T, pk)
 	if err != nil {
@@ -130,7 +139,7 @@ func (d *DB) DeleteItemFunc(td types.TableDescriptor, keyAttrs types.Item, check
 			return prior, err
 		}
 	}
-	if err := d.deleteItemLocked(td, keyAttrs, DeleteOptions{}, primaryKey, pk); err != nil {
+	if err := d.deleteItemLocked(&w, td, keyAttrs, DeleteOptions{}, primaryKey, pk); err != nil {
 		return prior, err
 	}
 	return prior, nil

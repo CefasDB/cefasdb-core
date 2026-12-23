@@ -1,6 +1,7 @@
 package table
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -20,8 +21,9 @@ import (
 // single-shard / dev mode the zero value will do.
 type Shards struct {
 	// Lock keeps splits and range moves from a table that is being changed.
-	Lock   func() (unlock func())
-	Add    func(types.TableDescriptor)
+	Lock func() (unlock func())
+	// Create creates a table on every shard, and returns its descriptor.
+	Create func(context.Context, types.TableDescriptor) (types.TableDescriptor, error)
 	Update func(types.TableDescriptor)
 }
 
@@ -35,6 +37,14 @@ type Handlers struct {
 
 // New constructs the handler set.
 func New(cat *catalog.Catalog, shards Shards) *Handlers {
+	if shards.Create == nil {
+		shards.Create = func(_ context.Context, td types.TableDescriptor) (types.TableDescriptor, error) {
+			if err := cat.Create(td); err != nil {
+				return td, err
+			}
+			return cat.Describe(td.Name)
+		}
+	}
 	return &Handlers{cat: cat, shards: shards}
 }
 
@@ -121,8 +131,8 @@ func (h *Handlers) create(w http.ResponseWriter, r *http.Request) {
 		StorageClass:        req.StorageClass,
 		StreamSpecification: req.StreamSpecification,
 	}
-	defer h.lock()()
-	if err := h.cat.Create(td); err != nil {
+	created, err := h.shards.Create(r.Context(), td)
+	if err != nil {
 		status := http.StatusBadRequest
 		if errors.Is(err, types.ErrTableAlreadyExists) {
 			status = http.StatusConflict
@@ -132,14 +142,6 @@ func (h *Handlers) create(w http.ResponseWriter, r *http.Request) {
 		}
 		httpx.WriteErr(w, status, err)
 		return
-	}
-	created, err := h.cat.Describe(td.Name)
-	if err != nil {
-		httpx.WriteErr(w, http.StatusInternalServerError, err)
-		return
-	}
-	if h.shards.Add != nil {
-		h.shards.Add(created)
 	}
 	httpx.WriteJSON(w, http.StatusCreated, created)
 }

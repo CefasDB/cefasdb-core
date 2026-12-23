@@ -1,12 +1,14 @@
 package placement
 
 import (
+	"cmp"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"math/big"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"time"
 )
@@ -106,6 +108,26 @@ func IntersectTokenRanges(a, b []TokenRange) []TokenRange {
 		}
 	}
 	return out
+}
+
+// Gaps returns the tokens that are in none of the ranges.
+func Gaps(ranges []TokenRange) []TokenRange {
+	var all, out []TokenRange
+	for _, r := range ranges {
+		all = append(all, r.Unwrap()...)
+	}
+	slices.SortFunc(all, func(a, b TokenRange) int { return cmp.Compare(a.Start, b.Start) })
+	next := uint64(0)
+	for _, r := range all {
+		if r.Start > next {
+			out = append(out, TokenRange{Start: next, End: r.Start})
+		}
+		if r.End == 0 {
+			return out
+		}
+		next = max(next, r.End)
+	}
+	return append(out, TokenRange{Start: next})
 }
 
 // NodeCapacity is advisory metadata used by placement decisions. Zero

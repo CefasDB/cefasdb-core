@@ -7,6 +7,7 @@ import (
 	"google.golang.org/grpc/status"
 
 	"github.com/CefasDb/cefasdb/internal/cluster"
+	pebble "github.com/CefasDb/cefasdb/internal/storage/adapter/pebble"
 	cefaspb "github.com/CefasDb/cefasdb/pkg/protocol"
 	"github.com/CefasDb/cefasdb/pkg/types"
 )
@@ -21,41 +22,32 @@ import (
 // partitions that the caller asks for, or not yet, and NOT_FOUND that this node
 // does not know the shard, maybe because the caller follows a newer placement.
 func (s *GRPCServer) ScanShard(req *cefaspb.ScanShardRequest, stream cefaspb.Replica_ScanShardServer) error {
-	if s.manager == nil {
-		return status.Error(codes.FailedPrecondition, "cluster: manager not attached")
-	}
-	if req.GetTable() == "" {
+	if s.manager != nil && req.GetTable() == "" {
 		return status.Error(codes.InvalidArgument, "table is required")
 	}
-	sh, ok := s.manager.Shard(req.GetShardId())
-	if !ok {
-		return status.Errorf(codes.NotFound, "cluster: shard %d not in placement", req.GetShardId())
-	}
 	ctx := stream.Context()
-	part, err := s.manager.WantedPart(ctx, sh)
+	sh, part, err := s.askedPart(ctx, req.GetShardId())
 	if err != nil {
-		return scanShardErr(err)
-	}
-	reader := sh.Storage.Owned()
-	if part != nil {
-		reader = sh.Storage.Part(*part)
+		return err
 	}
 	var failed error
-	err = reader.ScanTableWithCtx(ctx, req.GetTable(), func(item types.Item) bool {
+	err = partOf(sh.Storage, part).ScanTableWithCtx(ctx, req.GetTable(), func(item types.Item) bool {
 		failed = stream.Send(&cefaspb.Item{Attributes: itemToPB(item)})
 		return failed == nil
 	})
 	if failed != nil {
 		return failed
 	}
-	return scanShardErr(err)
+	return partErr(err)
 }
 
-func scanShardErr(err error) error {
+// partErr tells a peer with UNAVAILABLE that another node may do what it asked for, and
+// with ABORTED that the partitions are elsewhere by now, or not here yet.
+func partErr(err error) error {
 	switch {
 	case err == nil:
 		return nil
-	case errors.Is(err, cluster.ErrNoLocalReplica):
+	case errors.Is(err, cluster.ErrNoLocalReplica), leaderChanged(err), errors.Is(err, pebble.ErrCatalogBehind), errors.Is(err, types.ErrNotBuilt):
 		return status.Error(codes.Unavailable, err.Error())
 	case cluster.Moving(err):
 		return status.Error(codes.Aborted, err.Error())

@@ -135,6 +135,7 @@ type DB struct {
 	background background
 	reads      sync.RWMutex // held shared by iterate, so Close waits for its iterators
 	keyLocks   *primaryLocks
+	derive     deriving
 	writeStats *writestats.Recorder
 
 	writeDraining       atomic.Bool
@@ -219,7 +220,7 @@ type commitReq struct {
 
 type keyWatch struct {
 	prefixes [][]byte
-	changed  func(keys [][]byte)
+	changed  func([]KeyChange)
 }
 
 func (w keyWatch) has(key []byte) bool {
@@ -541,20 +542,13 @@ func (d *DB) Batch() *pebbledb.Batch { return d.db.NewBatch() }
 //
 // It refuses the rows of a partition that is on another shard, or on its way
 // there: see ErrNotOwner and ErrRangeBusy.
-func (d *DB) CommitBatch(b *pebbledb.Batch) error { return d.commit(b, d.repl, true) }
-
-// CommitBatchLocal commits the batch to this node's pebble store
-// without consulting the replicator. Use for writes that are
-// intentionally RF=1 (materialized-view cascade). The caller is
-// responsible for ensuring the receiving node is the right owner —
-// followers will not see the resulting state.
-func (d *DB) CommitBatchLocal(b *pebbledb.Batch) error { return d.commit(b, nil, true) }
+func (d *DB) CommitBatch(b *pebbledb.Batch) error { return d.commit(b, true) }
 
 // commitMoved is CommitBatch for the rows that a split or a range move writes
 // before the store owns them, and deletes after it did.
-func (d *DB) commitMoved(b *pebbledb.Batch) error { return d.commit(b, d.repl, false) }
+func (d *DB) commitMoved(b *pebbledb.Batch) error { return d.commit(b, false) }
 
-func (d *DB) commit(b *pebbledb.Batch, repl Replicator, owned bool) error {
+func (d *DB) commit(b *pebbledb.Batch, owned bool) error {
 	if err := d.rejectWriteErr(); err != nil {
 		return err
 	}
@@ -569,10 +563,10 @@ func (d *DB) commit(b *pebbledb.Batch, repl Replicator, owned bool) error {
 			return err
 		}
 	}
-	if repl == nil {
+	if d.repl == nil {
 		return d.commitLocal(b)
 	}
-	return d.replicate(repl, repr, owned)
+	return d.replicate(d.repl, repr, owned)
 }
 
 func (d *DB) replicate(repl Replicator, repr []byte, owned bool) error {
@@ -597,11 +591,14 @@ func (d *DB) commitLocal(b *pebbledb.Batch) error {
 	return <-req.done
 }
 
+// A KeyChange is a new value of a key, or nil if the key is deleted.
+type KeyChange struct{ Key, Value []byte }
+
 // OnApply runs changed after each log entry that sets or deletes keys with one of
-// the prefixes, with those keys, and without keys after a snapshot replaces the
-// store. It runs in the replication's apply path, so it must not block. The keys
+// the prefixes, with those keys, and without any after a snapshot replaces the
+// store. It runs in the replication's apply path, so it must not block. The changes
 // are valid only during the call. Nobody can watch the keys of table rows.
-func (d *DB) OnApply(changed func(keys [][]byte), prefixes ...[]byte) {
+func (d *DB) OnApply(changed func([]KeyChange), prefixes ...[]byte) {
 	for {
 		old := d.watched.Load()
 		all := []keyWatch{{prefixes, changed}}
@@ -642,7 +639,7 @@ func (d *DB) ApplyCommittedBatch(repr []byte) error {
 		var next *Ownership
 		own, moved := d.Ownership(), false
 		watches := d.watches()
-		var changed [][][]byte // for each watch
+		var changed [][]KeyChange // for each watch
 		reader := batch.Reader()
 		logPrefix, _ := storage.PrefixChangeLog()
 		rows, _ := storage.PrefixTables()
@@ -655,16 +652,17 @@ func (d *DB) ApplyCommittedBatch(repr []byte) error {
 				break
 			}
 			isRow := bytes.HasPrefix(key, rows)
-			if own != nil && !moved && (kind == pebbledb.InternalKeyKindSet || kind == pebbledb.InternalKeyKindDelete) {
-				token, ok := storage.PrimaryTokenFromKey(key)
-				moved = ok && !own.Owns(token)
+			if own != nil && !moved && kind != pebbledb.InternalKeyKindRangeDelete {
+				for token := range recordTokens(key, value) {
+					moved = moved || !own.Owns(token)
+				}
 			}
 			for i, w := range watches {
 				if !isRow && w.has(key) {
 					if changed == nil {
-						changed = make([][][]byte, len(watches))
+						changed = make([][]KeyChange, len(watches))
 					}
-					changed[i] = append(changed[i], key)
+					changed[i] = append(changed[i], KeyChange{key, value})
 				}
 			}
 			if kind != pebbledb.InternalKeyKindSet {
@@ -699,9 +697,9 @@ func (d *DB) ApplyCommittedBatch(repr []byte) error {
 		if next != nil {
 			d.setRecord(next)
 		}
-		for i, keys := range changed {
-			if len(keys) > 0 {
-				watches[i].changed(keys)
+		for i, some := range changed {
+			if len(some) > 0 {
+				watches[i].changed(some)
 			}
 		}
 		// A promoted follower must allocate after every sequence it applied,

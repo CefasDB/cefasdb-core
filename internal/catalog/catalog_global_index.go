@@ -15,6 +15,14 @@ import (
 // The base table must exist; an index name may not collide with an
 // existing table, view, or other index.
 func (c *Catalog) CreateGlobalIndex(gi types.GlobalIndexDescriptor) (types.GlobalIndexDescriptor, error) {
+	created, err := c.createGlobalIndex(gi)
+	if err == nil {
+		c.tellDerivedCreated(created.Name)
+	}
+	return created, err
+}
+
+func (c *Catalog) createGlobalIndex(gi types.GlobalIndexDescriptor) (types.GlobalIndexDescriptor, error) {
 	gi.Name = strings.TrimSpace(gi.Name)
 	gi.BaseTable = strings.TrimSpace(gi.BaseTable)
 	gi.IndexedColumn = strings.TrimSpace(gi.IndexedColumn)
@@ -47,12 +55,17 @@ func (c *Catalog) CreateGlobalIndex(gi types.GlobalIndexDescriptor) (types.Globa
 	if !ok {
 		return types.GlobalIndexDescriptor{}, fmt.Errorf("base table %q: %w", gi.BaseTable, types.ErrTableNotFound)
 	}
+	batch := c.db.Batch()
+	defer batch.Close()
+	now := c.next()
+	gi.Derivation = types.Derivation{Created: now, Generation: now}
+	if err := c.newDerivedLocked(gi.Name, batch); err != nil {
+		return types.GlobalIndexDescriptor{}, fmt.Errorf("global index %q: %w", gi.Name, err)
+	}
 	raw, err := json.Marshal(gi)
 	if err != nil {
 		return types.GlobalIndexDescriptor{}, fmt.Errorf("marshal global-index: %w", err)
 	}
-	batch := c.db.Batch()
-	defer batch.Close()
 	if err := batch.Set(storage.KeyGlobalIndex(gi.Name), raw, nil); err != nil {
 		return types.GlobalIndexDescriptor{}, fmt.Errorf("batch global-index: %w", err)
 	}
@@ -67,7 +80,7 @@ func (c *Catalog) CreateGlobalIndex(gi types.GlobalIndexDescriptor) (types.Globa
 	if err := batch.Set(storage.KeyCatalog(updatedBase.Name), baseRaw, nil); err != nil {
 		return types.GlobalIndexDescriptor{}, fmt.Errorf("batch base attach: %w", err)
 	}
-	if err := c.db.CommitBatch(batch); err != nil {
+	if err := c.commit(batch, now); err != nil {
 		return types.GlobalIndexDescriptor{}, fmt.Errorf("persist global-index: %w", err)
 	}
 	c.globalIndexes[gi.Name] = gi
@@ -106,9 +119,7 @@ func (c *Catalog) DescribeGlobalIndex(name string) (types.GlobalIndexDescriptor,
 	return out, nil
 }
 
-// DropGlobalIndex removes the descriptor. The pointer data persisted
-// by Phase 2 onwards is left for the operator's reclaim path; the
-// catalog-only DDL semantics match DROP MATERIALIZED VIEW.
+// DropGlobalIndex removes an index, with the rows that this store has of it.
 func (c *Catalog) DropGlobalIndex(name string) error {
 	if name == "" {
 		return fmt.Errorf("global index name required")
@@ -123,7 +134,7 @@ func (c *Catalog) DropGlobalIndex(name string) error {
 	}
 	batch := c.db.Batch()
 	defer batch.Close()
-	if err := batch.Delete(storage.KeyGlobalIndex(name), nil); err != nil {
+	if err := c.dropDerivedLocked(name, storage.KeyGlobalIndex(name), batch); err != nil {
 		return fmt.Errorf("batch delete global-index: %w", err)
 	}
 	updatedBase, hasBase := c.tables[gi.BaseTable]
@@ -137,7 +148,7 @@ func (c *Catalog) DropGlobalIndex(name string) error {
 			return fmt.Errorf("batch base detach: %w", err)
 		}
 	}
-	if err := c.db.CommitBatch(batch); err != nil {
+	if err := c.commit(batch, c.next()); err != nil {
 		return fmt.Errorf("persist drop: %w", err)
 	}
 	if hasBase {
@@ -180,30 +191,23 @@ func (c *Catalog) PauseGlobalIndex(name string) (types.GlobalIndexDescriptor, er
 	return c.setGlobalIndexPaused(name, true)
 }
 
-// ResumeGlobalIndex clears the Paused flag. The next cascade reads
-// the refreshed descriptor (Phase 2 hook calls DescribeGlobalIndex
-// per mutation; no caching layer to bust).
+// ResumeGlobalIndex clears the Paused flag. The index follows the writes again,
+// but needs a rebuild because of those that it missed.
 func (c *Catalog) ResumeGlobalIndex(name string) (types.GlobalIndexDescriptor, error) {
 	return c.setGlobalIndexPaused(name, false)
 }
 
 func (c *Catalog) setGlobalIndexPaused(name string, paused bool) (types.GlobalIndexDescriptor, error) {
 	return c.ChangeGlobalIndex(name, func(gi *types.GlobalIndexDescriptor) error {
+		if gi.Paused && !paused {
+			c.missedWrites(&gi.Derivation)
+		}
 		gi.Paused = paused
 		if paused {
 			gi.Status = types.GlobalIndexStatusPaused
 		} else if gi.Status == types.GlobalIndexStatusPaused {
 			gi.Status = types.GlobalIndexStatusActive
 		}
-		return nil
-	})
-}
-
-// UpdateGlobalIndex replaces the persisted descriptor. It overwrites what others
-// changed since the caller read gi: use ChangeGlobalIndex to change some of the fields.
-func (c *Catalog) UpdateGlobalIndex(gi types.GlobalIndexDescriptor) (types.GlobalIndexDescriptor, error) {
-	return c.ChangeGlobalIndex(gi.Name, func(current *types.GlobalIndexDescriptor) error {
-		*current = gi
 		return nil
 	})
 }
@@ -231,7 +235,7 @@ func (c *Catalog) ChangeGlobalIndex(name string, change func(gi *types.GlobalInd
 	if err != nil {
 		return types.GlobalIndexDescriptor{}, fmt.Errorf("marshal global-index: %w", err)
 	}
-	if err := c.db.Set(storage.KeyGlobalIndex(name), raw); err != nil {
+	if err := c.commitOne(storage.KeyGlobalIndex(name), raw); err != nil {
 		return types.GlobalIndexDescriptor{}, fmt.Errorf("persist global-index: %w", err)
 	}
 	c.globalIndexes[name] = gi

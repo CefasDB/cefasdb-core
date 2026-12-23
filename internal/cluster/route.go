@@ -122,9 +122,15 @@ func each(groups map[*Shard][]int, do func(*Shard, []int)) {
 // again if do fails with an error that Moving accepts, so do must not have used any
 // row then. The shard may have no replica on this node: see ScanPeer.
 func (m *Manager) EachPart(ctx context.Context, parallel bool, do func(ctx context.Context, sh *Shard, part pebble.Part) error) error {
+	return m.EachPartOf(ctx, placement.TokenRange{}, parallel, do)
+}
+
+// EachPartOf is EachPart for the partitions in a token range. Shards that share the
+// tokens by number all take part.
+func (m *Manager) EachPartOf(ctx context.Context, rng placement.TokenRange, parallel bool, do func(ctx context.Context, sh *Shard, part pebble.Part) error) error {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	todo := []placement.TokenRange{{}}
+	todo := []placement.TokenRange{rng}
 	var r rerouting
 	for {
 		v := m.now.Load()

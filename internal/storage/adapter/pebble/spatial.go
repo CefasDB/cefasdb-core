@@ -300,13 +300,13 @@ func (r PartReader) resolveSpatial(td types.TableDescriptor, ranges [][2][]byte,
 	}
 	visible.Name = td.Name // the store may have no descriptor
 	var (
-		has func(token uint64) bool
-		out []types.Item
+		mine *Part
+		out  []types.Item
 		// An item has exactly one entry, so no other can match. Belt and braces.
 		seen = make(map[string]struct{})
 	)
 	err = d.view(func(before owned) (err error) {
-		has, err = d.checkPart(before, r.part)
+		mine, err = d.checkPart(before, r.part)
 		return err
 	}, func(snap *pebbledb.Snapshot) (err error) {
 		if len(ranges) == 0 {
@@ -324,7 +324,7 @@ func (r PartReader) resolveSpatial(td types.TableDescriptor, ranges [][2][]byte,
 		}()
 		for _, bounds := range ranges {
 			it.SetBounds(bounds[0], bounds[1])
-			if err := d.resolvePointers(it, snap, visible, has, seen, accept, limit, &out); err != nil {
+			if err := d.resolvePointers(it, snap, visible, mine, seen, accept, limit, &out); err != nil {
 				return err
 			}
 			if limit > 0 && len(out) >= limit {
@@ -338,13 +338,13 @@ func (r PartReader) resolveSpatial(td types.TableDescriptor, ranges [][2][]byte,
 
 // resolvePointers is resolveSpatial for the entries of one iterator. Items
 // already in seen are skipped.
-func (d *DB) resolvePointers(it *pebbledb.Iterator, snap pebbledb.Reader, td types.TableDescriptor, has func(token uint64) bool, seen map[string]struct{}, accept func(types.Item) bool, limit int, out *[]types.Item) error {
+func (d *DB) resolvePointers(it *pebbledb.Iterator, snap pebbledb.Reader, td types.TableDescriptor, mine *Part, seen map[string]struct{}, accept func(types.Item) bool, limit int, out *[]types.Item) error {
 	for valid := it.First(); valid; valid = it.Next() {
 		primaryPK, primarySK, err := storage.DecodeGSIPointer(bytes.Clone(it.Value()))
 		if err != nil {
 			return fmt.Errorf("decode pointer: %w", err)
 		}
-		if has != nil && !has(storage.TokenForPK(primaryPK)) {
+		if mine != nil && !mine.Has(storage.TokenForPK(primaryPK)) {
 			continue
 		}
 		dedupe := string(primaryPK) + "\x00" + string(primarySK)

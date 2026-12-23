@@ -2,10 +2,14 @@ package catalog
 
 import (
 	"bytes"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"sync"
 	"sync/atomic"
+	"time"
+
+	pebbledb "github.com/cockroachdb/pebble"
 
 	"github.com/CefasDb/cefasdb/internal/catalog/domain"
 	"github.com/CefasDb/cefasdb/internal/storage"
@@ -22,9 +26,10 @@ type stale struct {
 	follow sync.Once
 	some   atomic.Bool // fast path: is there anything below?
 
-	mu   sync.Mutex
-	keys [][]byte
-	all  bool // a snapshot replaced the store
+	mu    sync.Mutex
+	keys  [][]byte
+	clock uint64 // of the last change, which may be 0
+	all   bool   // a snapshot replaced the store
 }
 
 func prefix(lower, _ []byte) []byte { return lower }
@@ -34,35 +39,47 @@ func prefix(lower, _ []byte) []byte { return lower }
 func (c *Catalog) Follow() {
 	c.stale.follow.Do(func() {
 		c.db.OnApply(c.stale.add, prefix(storage.PrefixCatalog()), prefix(storage.PrefixMaterializedViews()),
-			prefix(storage.PrefixGlobalIndexes()), prefix(storage.PrefixServiceLevels()))
+			prefix(storage.PrefixGlobalIndexes()), prefix(storage.PrefixServiceLevels()), storage.KeyCatalogClock())
 		c.stale.add(nil) // there may be changes since New
 	})
 }
 
 // add does not wait for the lock of the catalog, which waits for the log entry of the
 // change that it makes itself.
-func (s *stale) add(keys [][]byte) {
+func (s *stale) add(changes []pebble.KeyChange) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.all = s.all || len(keys) == 0
-	for _, key := range keys {
-		s.keys = append(s.keys, bytes.Clone(key))
+	s.all = s.all || len(changes) == 0
+	for _, change := range changes {
+		if bytes.Equal(change.Key, storage.KeyCatalogClock()) {
+			s.clock = decodeClock(change.Value)
+		} else {
+			s.keys = append(s.keys, bytes.Clone(change.Key))
+		}
 	}
 	s.some.Store(true)
 }
 
-func (s *stale) take() (keys [][]byte, all bool) {
+// again returns to the stale descriptors what take returned.
+func (s *stale) again(keys [][]byte, clock uint64) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	keys, all = s.keys, s.all
-	s.keys, s.all = nil, false
+	s.keys, s.clock = append(s.keys, keys...), max(s.clock, clock)
+	s.some.Store(true)
+}
+
+func (s *stale) take() (keys [][]byte, clock uint64, all bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	keys, clock, all = s.keys, s.clock, s.all
+	s.keys, s.clock, s.all = nil, 0, false
 	s.some.Store(false)
-	return keys, all
+	return keys, clock, all
 }
 
 // remember makes the catalog know a descriptor that it met in the store. It does not
 // take the caller's copy, which may be old by now.
-func (c *Catalog) remember(key []byte) { c.stale.add([][]byte{key}) }
+func (c *Catalog) remember(key []byte) { c.stale.again([][]byte{key}, 0) }
 
 // lockToChange locks the catalog for a change of a descriptor. A new leader may still
 // have to apply changes that the leader before it made: they come first.
@@ -76,6 +93,7 @@ func (c *Catalog) lockToChange() error {
 
 func (c *Catalog) lock() {
 	c.mu.Lock()
+	c.derived.Store(nil)
 	c.catchUp()
 }
 
@@ -92,7 +110,7 @@ func (c *Catalog) catchUp() {
 	if !c.stale.some.Load() {
 		return
 	}
-	keys, all := c.stale.take()
+	keys, clock, all := c.stale.take()
 	if all {
 		old := c.serviceLevels
 		if err := c.loadEverything(); err != nil {
@@ -106,6 +124,7 @@ func (c *Catalog) catchUp() {
 		}
 		return
 	}
+	var failed [][]byte
 	for _, key := range keys {
 		var err error
 		switch {
@@ -122,9 +141,47 @@ func (c *Catalog) catchUp() {
 			}
 		}
 		if err != nil {
-			c.stale.add([][]byte{key})
+			failed = append(failed, key)
 		}
 	}
+	if len(failed) > 0 {
+		c.stale.again(failed, clock)
+		return
+	}
+	c.clock = max(c.clock, clock)
+}
+
+func decodeClock(raw []byte) uint64 {
+	if len(raw) != 8 {
+		return 0
+	}
+	return binary.BigEndian.Uint64(raw)
+}
+
+// next returns the clock of the next change. The caller holds the lock.
+func (c *Catalog) next() uint64 { return max(uint64(time.Now().UnixNano()), c.clock+1) }
+
+// commit commits a change of tables, views or global indexes. The caller holds the lock,
+// and has what the catalog knows follow.
+func (c *Catalog) commit(b *pebbledb.Batch, clock uint64) error {
+	if err := b.Set(storage.KeyCatalogClock(), binary.BigEndian.AppendUint64(nil, clock), nil); err != nil {
+		return err
+	}
+	if err := c.db.CommitBatch(b); err != nil {
+		return err
+	}
+	c.clock = max(c.clock, clock)
+	return nil
+}
+
+// commitOne is commit for one descriptor.
+func (c *Catalog) commitOne(key, descriptor []byte) error {
+	b := c.db.Batch()
+	defer b.Close()
+	if err := b.Set(key, descriptor, nil); err != nil {
+		return err
+	}
+	return c.commit(b, c.next())
 }
 
 func reread[D any](db *pebble.DB, known map[string]D, key []byte, keyOf func(name string) []byte, decode func(raw []byte) (string, D, error)) error {

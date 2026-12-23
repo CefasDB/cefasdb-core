@@ -33,8 +33,10 @@ func (d *DB) DeleteTableData(table string) error {
 }
 
 // TableHasData reports whether any key is stored under the table.
-func (d *DB) TableHasData(table string) (bool, error) {
-	lower, upper := storage.PrefixTable(table)
+func (d *DB) TableHasData(table string) (bool, error) { return d.hasKeys(storage.PrefixTable(table)) }
+
+// hasKeys reports whether any key is in [lower, upper).
+func (d *DB) hasKeys(lower, upper []byte) (bool, error) {
 	it, err := d.Iter(lower, upper)
 	if err != nil {
 		return false, err

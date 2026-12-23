@@ -112,25 +112,27 @@ func (d *DB) putItemWithNoLane(td types.TableDescriptor, item types.Item, opts P
 		return err
 	}
 	started := d.writeStats.Start()
-	guard := d.lockPrimaryKey(primaryKey)
-	defer guard.unlock()
-	d.writeStats.Since(writestats.Lock, started)
-	return d.putItemLocked(td, item, opts, primaryKey, pk)
-}
-
-// writeBarrier makes the store current for the read of the row that a write
-// replaces. A condition can fail, and then no commit proves that this node still
-// leads.
-func (d *DB) writeBarrier(condition string) error {
-	if strings.TrimSpace(condition) != "" {
-		return d.rmwReadBarrier()
+	w, err := d.lockRow(td.Name, primaryKey)
+	if err != nil {
+		return err
 	}
-	return d.LeaderRead()
+	defer w.unlock()
+	d.writeStats.Since(writestats.Lock, started)
+	return d.putItemLocked(&w, td, item, opts, primaryKey, pk)
 }
 
-// putItemLocked is the body of a put. The caller holds
-// the primary-key lock and has validated item.
-func (d *DB) putItemLocked(td types.TableDescriptor, item types.Item, opts PutOptions, primaryKey, pk []byte) error {
+// writeBarrier is for a write with a condition, if any. The condition can fail, and
+// then no commit proves that this node still leads.
+func (d *DB) writeBarrier(condition string) error {
+	if strings.TrimSpace(condition) == "" {
+		return nil
+	}
+	return d.rmwReadBarrier()
+}
+
+// putItemLocked is the body of a put. w has the row's lock, and the caller has
+// validated item.
+func (d *DB) putItemLocked(w *rowWrite, td types.TableDescriptor, item types.Item, opts PutOptions, primaryKey, pk []byte) error {
 	prepared := d.writeStats.Start()
 	// The native-stream reservation is taken immediately before the
 	// sequence allocation below and released after the commit returned.
@@ -141,7 +143,7 @@ func (d *DB) putItemLocked(td types.TableDescriptor, item types.Item, opts PutOp
 		return fmt.Errorf("encode item: %w", err)
 	}
 
-	if d.putItemCanSkipPrior(td, opts.Condition) {
+	if len(w.derived) == 0 && d.putItemCanSkipPrior(td, opts.Condition) {
 		if err := d.checkStoredOwner(primaryKey, td.KeySchema.PK, item[td.KeySchema.PK].T, pk); err != nil {
 			return err
 		}
@@ -204,6 +206,9 @@ func (d *DB) putItemLocked(td types.TableDescriptor, item types.Item, opts PutOp
 		return fmt.Errorf("plan text: %w", err)
 	}
 	ttlOps = append(ttlOps, textOps...)
+	if err := w.changed(priorItem, item); err != nil {
+		return err
+	}
 
 	b := d.Batch()
 	defer b.Close()
@@ -231,7 +236,7 @@ func (d *DB) putItemLocked(td types.TableDescriptor, item types.Item, opts PutOp
 		}
 	}
 	d.writeStats.Since(writestats.Prepare, prepared)
-	return d.CommitBatch(b)
+	return w.commit(b)
 }
 
 func (d *DB) putItemCanSkipPrior(td types.TableDescriptor, condition string) bool {
@@ -289,14 +294,16 @@ func (d *DB) deleteItemWithNoLane(td types.TableDescriptor, keyAttrs types.Item,
 	if err := d.writeBarrier(opts.Condition); err != nil {
 		return err
 	}
-	guard := d.lockPrimaryKey(primaryKey)
-	defer guard.unlock()
-	return d.deleteItemLocked(td, keyAttrs, opts, primaryKey, pk)
+	w, err := d.lockRow(td.Name, primaryKey)
+	if err != nil {
+		return err
+	}
+	defer w.unlock()
+	return d.deleteItemLocked(&w, td, keyAttrs, opts, primaryKey, pk)
 }
 
-// deleteItemLocked is the body of a delete. The caller holds
-// the primary-key lock.
-func (d *DB) deleteItemLocked(td types.TableDescriptor, keyAttrs types.Item, opts DeleteOptions, primaryKey, pk []byte) error {
+// deleteItemLocked is the body of a delete. w has the row's lock.
+func (d *DB) deleteItemLocked(w *rowWrite, td types.TableDescriptor, keyAttrs types.Item, opts DeleteOptions, primaryKey, pk []byte) error {
 	// The native-stream reservation is taken immediately before the
 	// sequence allocation below and released after the commit returned.
 	var stream nativeStreamReservation
@@ -353,6 +360,9 @@ func (d *DB) deleteItemLocked(td types.TableDescriptor, keyAttrs types.Item, opt
 		return fmt.Errorf("plan text: %w", err)
 	}
 	ttlOps = append(ttlOps, textOps...)
+	if err := w.changed(priorItem, nil); err != nil {
+		return err
+	}
 
 	b := d.Batch()
 	defer b.Close()
@@ -382,7 +392,7 @@ func (d *DB) deleteItemLocked(td types.TableDescriptor, keyAttrs types.Item, opt
 			return fmt.Errorf("change log: %w", err)
 		}
 	}
-	return d.CommitBatch(b)
+	return w.commit(b)
 }
 
 // readPrimary reads the stored row of a primary key, if the store owns its
@@ -709,11 +719,7 @@ func (d *DB) ScanTableWithCtx(ctx context.Context, table string, visit func(type
 // same batch — this is exactly the read-your-writes consistency
 // callers expect from a "batch" operation.
 //
-// Note: When BatchWriteItem needs prior reads (for indexes, TTL,
-// spatial indexes, or change-log records), it reads the prior version
-// of each touched item under a single snapshot, so within-batch
-// reordering of writes on the same primary key is undefined. Callers
-// should not include two ops targeting the same key in a single batch.
+// Several ops on one key happen in the order of ops.
 func (d *DB) BatchWriteItem(td types.TableDescriptor, ops []BatchOp) error {
 	return d.BatchWriteItemCtx(context.Background(), td, ops)
 }
@@ -724,7 +730,7 @@ func (d *DB) BatchWriteItem(td types.TableDescriptor, ops []BatchOp) error {
 // ApplyCommittedBatch, and the FSM takes the write lane.
 func (d *DB) BatchWriteItemCtx(ctx context.Context, td types.TableDescriptor, ops []BatchOp) error {
 	_ = ctx
-	return d.batchWriteItemImpl(td, ops, nil, false)
+	return d.batchWriteItemImpl(td, ops, nil)
 }
 
 // BatchWriteItemCheckedCtx is BatchWriteItemCtx that first evaluates
@@ -734,20 +740,10 @@ func (d *DB) BatchWriteItemCtx(ctx context.Context, td types.TableDescriptor, op
 // batch with *storage.ConditionFailedAt.
 func (d *DB) BatchWriteItemCheckedCtx(ctx context.Context, td types.TableDescriptor, ops []BatchOp, checks []BatchCheck) error {
 	_ = ctx
-	return d.batchWriteItemImpl(td, ops, checks, false)
+	return d.batchWriteItemImpl(td, ops, checks)
 }
 
-// BatchWriteItemLocal applies the batch directly to this node's
-// pebble store, bypassing any attached replicator. Used by the
-// materialized-view RF=1 cascade: MV writes are explicitly
-// single-replica (the owning leader) — losing the leader means the
-// view must be rebuilt via RefreshMaterializedView, not recovered
-// from followers, so consensus per cascade bucket is pure overhead.
-func (d *DB) BatchWriteItemLocal(td types.TableDescriptor, ops []BatchOp) error {
-	return d.batchWriteItemImpl(td, ops, nil, true)
-}
-
-func (d *DB) batchWriteItemImpl(td types.TableDescriptor, ops []BatchOp, checks []BatchCheck, bypassRepl bool) error {
+func (d *DB) batchWriteItemImpl(td types.TableDescriptor, ops []BatchOp, checks []BatchCheck) error {
 	if len(ops) == 0 && len(checks) == 0 {
 		return nil
 	}
@@ -779,14 +775,13 @@ func (d *DB) batchWriteItemImpl(td types.TableDescriptor, ops []BatchOp, checks 
 		if err := d.rmwReadBarrier(); err != nil {
 			return err
 		}
-	} else if !bypassRepl {
-		if err := d.LeaderRead(); err != nil {
-			return err
-		}
 	}
 	started := d.writeStats.Start()
-	unlock := d.lockPrimaryKeys(append(keys, checkKeys...))
-	defer unlock()
+	w, err := d.lockRows(td.Name, slices.Concat(keys, checkKeys))
+	if err != nil {
+		return err
+	}
+	defer w.unlock()
 	d.writeStats.Since(writestats.Lock, started)
 	prepared := d.writeStats.Start()
 	// Reserved at the first sequence allocation below, released after the
@@ -794,8 +789,8 @@ func (d *DB) batchWriteItemImpl(td types.TableDescriptor, ops []BatchOp, checks 
 	// indexes disable it), so it needs no reservation.
 	var stream nativeStreamReservation
 	defer stream.done()
-	if len(checks) == 0 && d.batchPutItemsCanSkipPrior(td, ops) {
-		return d.batchPutItemsWithoutPriorImpl(td, ops, bypassRepl, prepared)
+	if len(checks) == 0 && len(w.derived) == 0 && d.batchPutItemsCanSkipPrior(td, ops) {
+		return d.batchPutItemsWithoutPrior(td, ops, prepared)
 	}
 	before := d.own()
 	snap := d.db.NewSnapshot()
@@ -845,7 +840,7 @@ func (d *DB) batchWriteItemImpl(td types.TableDescriptor, ops []BatchOp, checks 
 			if err := owners.claim(primaryKey, op.Item[td.KeySchema.PK].T, pk); err != nil {
 				return fmt.Errorf("op %d: %w", i, err)
 			}
-			priorItem, err := readSnapshotItem(snap, primaryKey)
+			priorItem, err := owners.prior(snap, primaryKey)
 			if err != nil {
 				return fmt.Errorf("op %d prior: %w", i, err)
 			}
@@ -876,6 +871,10 @@ func (d *DB) batchWriteItemImpl(td types.TableDescriptor, ops []BatchOp, checks 
 				return fmt.Errorf("op %d text: %w", i, err)
 			}
 			ttlOps = append(ttlOps, textOps...)
+			if err := w.changed(priorItem, op.Item); err != nil {
+				return fmt.Errorf("op %d: %w", i, err)
+			}
+			owners.wrote(primaryKey, op.Item)
 			if err := b.Set(primaryKey, enc, nil); err != nil {
 				return err
 			}
@@ -909,7 +908,7 @@ func (d *DB) batchWriteItemImpl(td types.TableDescriptor, ops []BatchOp, checks 
 			if err := owners.claim(primaryKey, op.Key[td.KeySchema.PK].T, pk); err != nil {
 				return fmt.Errorf("op %d: %w", i, err)
 			}
-			priorItem, err := readSnapshotItem(snap, primaryKey)
+			priorItem, err := owners.prior(snap, primaryKey)
 			if err != nil {
 				return fmt.Errorf("op %d prior: %w", i, err)
 			}
@@ -937,6 +936,10 @@ func (d *DB) batchWriteItemImpl(td types.TableDescriptor, ops []BatchOp, checks 
 				return fmt.Errorf("op %d text: %w", i, err)
 			}
 			ttlOps = append(ttlOps, textOps...)
+			if err := w.changed(priorItem, nil); err != nil {
+				return fmt.Errorf("op %d: %w", i, err)
+			}
+			owners.wrote(primaryKey, nil)
 			if err := b.Delete(primaryKey, nil); err != nil {
 				return err
 			}
@@ -969,14 +972,7 @@ func (d *DB) batchWriteItemImpl(td types.TableDescriptor, ops []BatchOp, checks 
 		}
 	}
 	d.writeStats.Since(writestats.Prepare, prepared)
-	return d.commitBatchMaybeLocal(b, bypassRepl)
-}
-
-func (d *DB) commitBatchMaybeLocal(b *pebbledb.Batch, bypassRepl bool) error {
-	if bypassRepl {
-		return d.CommitBatchLocal(b)
-	}
-	return d.CommitBatch(b)
+	return w.commit(b)
 }
 
 func (d *DB) batchPutItemsCanSkipPrior(td types.TableDescriptor, ops []BatchOp) bool {
@@ -991,13 +987,7 @@ func (d *DB) batchPutItemsCanSkipPrior(td types.TableDescriptor, ops []BatchOp) 
 	return true
 }
 
-func (d *DB) batchPutItemsWithoutPrior(td types.TableDescriptor, ops []BatchOp) error {
-	return d.batchPutItemsWithoutPriorImpl(td, ops, false, d.writeStats.Start())
-}
-
-func (d *DB) batchPutItemsWithoutPriorImpl(
-	td types.TableDescriptor, ops []BatchOp, bypassRepl bool, prepared time.Time,
-) error {
+func (d *DB) batchPutItemsWithoutPrior(td types.TableDescriptor, ops []BatchOp, prepared time.Time) error {
 	b := d.Batch()
 	defer b.Close()
 	owners := batchKeyOwners{}
@@ -1028,7 +1018,7 @@ func (d *DB) batchPutItemsWithoutPriorImpl(
 		}
 	}
 	d.writeStats.Since(writestats.Prepare, prepared)
-	return d.commitBatchMaybeLocal(b, bypassRepl)
+	return d.CommitBatch(b)
 }
 
 // BatchGetItem fetches multiple items by primary key in one pass. The
@@ -1150,20 +1140,39 @@ func (d *DB) checkStoredOwner(primaryKey []byte, pkName string, pkType types.Att
 	return nil
 }
 
-// batchKeyOwners catches two operations of one batch whose distinct
-// partition keys map to the same storage key.
-type batchKeyOwners map[string][]byte
+// batchKeyOwners has the rows that a batch changes. It catches two operations
+// whose distinct partition keys map to the same storage key.
+type batchKeyOwners map[string]*batchKeyOwner
+
+type batchKeyOwner struct {
+	pk    []byte // with its type
+	wrote bool
+	item  types.Item // what the last operation wrote; nil if it deleted the row
+}
 
 func (o batchKeyOwners) claim(primaryKey []byte, pkType types.AttrType, pk []byte) error {
 	owner := append([]byte{byte(pkType)}, pk...)
 	if prev, ok := o[string(primaryKey)]; ok {
-		if !bytes.Equal(prev, owner) {
+		if !bytes.Equal(prev.pk, owner) {
 			return storage.ErrKeyCollision
 		}
 		return nil
 	}
-	o[string(primaryKey)] = owner
+	o[string(primaryKey)] = &batchKeyOwner{pk: owner}
 	return nil
+}
+
+func (o batchKeyOwners) wrote(primaryKey []byte, item types.Item) {
+	row := o[string(primaryKey)]
+	row.wrote, row.item = true, item
+}
+
+// prior returns the row that the next operation on a claimed key replaces.
+func (o batchKeyOwners) prior(snap *pebbledb.Snapshot, primaryKey []byte) (types.Item, error) {
+	if row := o[string(primaryKey)]; row.wrote {
+		return row.item, nil
+	}
+	return readSnapshotItem(snap, primaryKey)
 }
 
 // evaluateBatchChecks runs every check against snap. The caller holds

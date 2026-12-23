@@ -627,6 +627,14 @@ func (d *DB) CurrentChangeIndex() (uint64, error) {
 	return d.changeIndex.Load(), nil
 }
 
+// SettledChangeIndex returns an index after which every new record comes, and whose write
+// and those of all records before it are over.
+func (d *DB) SettledChangeIndex() uint64 {
+	index := d.changeIndex.Load()
+	d.waitForWrites() // a write has its row locked from before it gets an index
+	return index
+}
+
 // ApplyStreamRetention runs one bounded physical CDC retention pass, then
 // returns the persisted trim state for table. It is safe to call explicitly;
 // the background loop uses the same cleaner path.

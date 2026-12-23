@@ -45,6 +45,7 @@ type GRPCServer struct {
 	lifecycle *Lifecycle
 
 	mvScheduler *mvScheduler
+	rebuilds    rebuilds
 }
 
 // NewGRPCServer wires the gRPC handler over the same storage / catalog
@@ -55,6 +56,7 @@ func NewGRPCServer(db *pebble.DB, cat *catalog.Catalog, cluster Cluster) *GRPCSe
 		if cat != nil {
 			cat.Follow()
 			db.AttachTTLResolver(cat.Describe)
+			db.SetDerivedTables(cat)
 		}
 		s.attachServiceLevelLaneResolver(db)
 		_ = s.hydratePluginIndexCatalog()
@@ -65,6 +67,7 @@ func NewGRPCServer(db *pebble.DB, cat *catalog.Catalog, cluster Cluster) *GRPCSe
 		})
 	}
 	if db != nil && cat != nil {
+		cat.OnDerivedCreated(s.buildNew)
 		s.mvScheduler = newMVScheduler(s, 30*time.Second)
 		s.mvScheduler.Start()
 	}
@@ -84,9 +87,13 @@ func (s *GRPCServer) StopMVScheduler() {
 // AttachManager wires the multi-shard manager onto the gRPC handler.
 // Without it the handler routes every write to s.db (single-shard).
 func (s *GRPCServer) AttachManager(m *cluster.Manager) {
+	s.StopMVScheduler() // without the manager, it would take one shard for all
 	s.attachManager(m)
 	if m != nil {
 		m.OnOpen(func(sh *cluster.Shard) { s.attachServiceLevelLaneResolver(sh.Storage) })
+	}
+	if s.mvScheduler != nil {
+		s.mvScheduler.Start()
 	}
 }
 
@@ -150,15 +157,10 @@ func (s *GRPCServer) CreateTable(ctx context.Context, req *cefaspb.CreateTableRe
 	if err := requireTableScope(ctx, auth.ScopeTableCreate, td.Name); err != nil {
 		return nil, err
 	}
-	defer s.lockTables()()
-	if err := s.cat.Create(td); err != nil {
-		return nil, mapStorageErr(err)
-	}
-	created, err := s.cat.Describe(td.Name)
+	created, err := s.createTable(ctx, td)
 	if err != nil {
 		return nil, mapStorageErr(err)
 	}
-	s.addTableToShards(created)
 	return &cefaspb.CreateTableResponse{Descriptor_: tableDescriptorToPB(created)}, nil
 }
 
@@ -210,11 +212,7 @@ func (s *GRPCServer) DropTable(ctx context.Context, req *cefaspb.DropTableReques
 	if err := requireTableScope(ctx, auth.ScopeTableDrop, req.GetName()); err != nil {
 		return nil, err
 	}
-	defer s.lockTables()()
-	if err := s.cat.Drop(req.GetName()); err != nil {
-		return nil, mapStorageErr(err)
-	}
-	if err := s.removeDroppedTable(req.GetName()); err != nil {
+	if err := s.dropTable(ctx, req.GetName()); err != nil {
 		return nil, mapStorageErr(err)
 	}
 	return &cefaspb.DropTableResponse{}, nil
@@ -298,20 +296,10 @@ func (s *GRPCServer) PutItem(ctx context.Context, req *cefaspb.PutItemRequest) (
 	if err != nil {
 		return nil, status.Error(codes.InvalidArgument, err.Error())
 	}
-	hasAggMV, err := s.tableHasAggregatingEagerMV(td)
-	if err != nil {
-		return nil, mapWriteMutationErr(err)
-	}
 	var pluginPlan pluginIndexWritePlan
-	var mvMut mvBaseMutation
 	err = s.on(ctx, pkBytes, func(db *pebble.DB) (err error) {
 		if pluginPlan, err = s.planPluginIndexPut(db, td, item); err != nil {
 			return err
-		}
-		if hasAggMV {
-			if mvMut, err = captureMVEagerMutation(db, td, item, nil); err != nil {
-				return err
-			}
 		}
 		return db.PutItemWithCtx(ctx, td, item, pebble.PutOptions{Condition: req.GetCondition(), Binds: binds})
 	})
@@ -319,18 +307,6 @@ func (s *GRPCServer) PutItem(ctx context.Context, req *cefaspb.PutItemRequest) (
 		return nil, mapWriteMutationErr(err)
 	}
 	if err := s.applyPluginIndexPlan(pluginPlan); err != nil {
-		return nil, mapWriteMutationErr(err)
-	}
-	if hasAggMV {
-		if err := s.applyMVEagerMutation(ctx, td, mvMut); err != nil {
-			return nil, mapWriteMutationErr(err)
-		}
-	} else {
-		if err := s.applyMVEagerPut(ctx, td, item); err != nil {
-			return nil, mapWriteMutationErr(err)
-		}
-	}
-	if err := s.applyGlobalIndexPut(ctx, td, item); err != nil {
 		return nil, mapWriteMutationErr(err)
 	}
 	s.observeRangeMetric(rangeMetricWrite, pkBytes, estimatedItemBytes(item), started)
@@ -359,6 +335,20 @@ func (s *GRPCServer) GetItem(ctx context.Context, req *cefaspb.GetItemRequest) (
 	pkBytes, skBytes, err := pbKeyBytes(req.GetKey(), ks)
 	if err != nil {
 		return nil, status.Error(codes.InvalidArgument, err.Error())
+	}
+	if t, ok := s.view(req.GetTable()); ok {
+		key, err := pbToItem(req.GetKey())
+		if err != nil {
+			return nil, status.Error(codes.InvalidArgument, err.Error())
+		}
+		item, err := s.viewItem(ctx, t, key, strong)
+		if errors.Is(err, types.ErrItemNotFound) {
+			return &cefaspb.GetItemResponse{Found: false}, nil
+		}
+		if err != nil {
+			return nil, mapStorageErr(err)
+		}
+		return &cefaspb.GetItemResponse{Found: true, Item: itemToPB(item)}, nil
 	}
 	var rawItem []byte
 	err = s.read(ctx, pkBytes, strong, func(db *pebble.DB) (err error) {
@@ -426,7 +416,7 @@ func (s *GRPCServer) UpdateItem(ctx context.Context, req *cefaspb.UpdateItemRequ
 	if err != nil {
 		return nil, status.Error(codes.InvalidArgument, fmt.Sprintf("plan: %v", err))
 	}
-	res, err := s.executeSQL(ctx, &cefassql.Executor{MutationHook: s.mutationHook(ctx, plan)}, plan)
+	res, err := s.executeSQL(ctx, &cefassql.Executor{MutationHook: s.pluginIndexMutationHookForPlan(plan)}, plan)
 	if err != nil {
 		return nil, mapWriteMutationErr(err)
 	}
@@ -481,20 +471,10 @@ func (s *GRPCServer) DeleteItem(ctx context.Context, req *cefaspb.DeleteItemRequ
 	if err != nil {
 		return nil, status.Error(codes.InvalidArgument, err.Error())
 	}
-	hasAggMV, err := s.tableHasAggregatingEagerMV(td)
-	if err != nil {
-		return nil, mapWriteMutationErr(err)
-	}
 	var pluginPlan pluginIndexWritePlan
-	var mvMut mvBaseMutation
 	err = s.on(ctx, pkBytes, func(db *pebble.DB) (err error) {
 		if pluginPlan, err = s.planPluginIndexDelete(db, td, key); err != nil {
 			return err
-		}
-		if hasAggMV {
-			if mvMut, err = captureMVEagerMutation(db, td, nil, key); err != nil {
-				return err
-			}
 		}
 		return db.DeleteItemWithCtx(ctx, td, key, pebble.DeleteOptions{Condition: req.GetCondition(), Binds: binds})
 	})
@@ -502,18 +482,6 @@ func (s *GRPCServer) DeleteItem(ctx context.Context, req *cefaspb.DeleteItemRequ
 		return nil, mapWriteMutationErr(err)
 	}
 	if err := s.applyPluginIndexPlan(pluginPlan); err != nil {
-		return nil, mapWriteMutationErr(err)
-	}
-	if hasAggMV {
-		if err := s.applyMVEagerMutation(ctx, td, mvMut); err != nil {
-			return nil, mapWriteMutationErr(err)
-		}
-	} else {
-		if err := s.applyMVEagerDelete(ctx, td, key); err != nil {
-			return nil, mapWriteMutationErr(err)
-		}
-	}
-	if err := s.applyGlobalIndexDelete(ctx, td, key); err != nil {
 		return nil, mapWriteMutationErr(err)
 	}
 	s.observeRangeMetric(rangeMetricWrite, pkBytes, uint64(len(pkBytes)), started)
@@ -558,32 +526,21 @@ func (s *GRPCServer) BatchWriteItem(ctx context.Context, req *cefaspb.BatchWrite
 }
 
 // batchWriteFanOut applies ops, each shard's in one atomic batch, and then
-// updates what derives from the table.
+// updates the plugin indexes of the table.
 func (s *GRPCServer) batchWriteFanOut(ctx context.Context, td types.TableDescriptor, ops []pebble.BatchOp) error {
-	hasAggMV, err := s.tableHasAggregatingEagerMV(td)
-	if err != nil {
-		return err
-	}
 	var mu sync.Mutex
 	var pluginPlans []pluginIndexWritePlan
-	var mvMuts []mvBaseMutation
-	err = s.batchWrite(ctx, td, ops, func(db *pebble.DB, group []pebble.BatchOp) error {
+	err := s.batchWrite(ctx, td, ops, func(db *pebble.DB, group []pebble.BatchOp) error {
 		pluginPlan, err := s.planPluginIndexBatch(db, td, group)
 		if err != nil {
 			return err
-		}
-		var muts []mvBaseMutation
-		if hasAggMV {
-			if muts, err = captureMVEagerBatchMutations(db, td, group); err != nil {
-				return err
-			}
 		}
 		if err := db.BatchWriteItemCtx(ctx, td, group); err != nil {
 			return err
 		}
 		mu.Lock()
 		defer mu.Unlock()
-		pluginPlans, mvMuts = append(pluginPlans, pluginPlan), append(mvMuts, muts...)
+		pluginPlans = append(pluginPlans, pluginPlan)
 		return nil
 	})
 	if err != nil {
@@ -594,10 +551,7 @@ func (s *GRPCServer) batchWriteFanOut(ctx context.Context, td types.TableDescrip
 			return err
 		}
 	}
-	if err := s.applyMVEagerBatch(ctx, td, ops, mvMuts); err != nil {
-		return err
-	}
-	return s.applyGlobalIndexBatch(ctx, td, ops)
+	return nil
 }
 
 func (s *GRPCServer) BatchGetItem(ctx context.Context, req *cefaspb.BatchGetItemRequest) (*cefaspb.BatchGetItemResponse, error) {
@@ -683,14 +637,7 @@ func (s *GRPCServer) Query(req *cefaspb.QueryRequest, stream cefaspb.Cefas_Query
 	if name := req.GetIndexName(); name != "" {
 		items, err = s.queryByIndex(ctx, td, name, pkVal, pebble.QueryOptions{SKLow: lo, SKHigh: hi, Limit: limit}, strong)
 	} else {
-		err = s.read(ctx, pkBytes, strong, func(db *pebble.DB) (err error) {
-			if req.GetSkLow() == nil && req.GetSkHigh() == nil {
-				items, err = db.QueryByPKCtx(ctx, req.GetTable(), td.KeySchema, pkVal, limit)
-			} else {
-				items, err = db.QueryByPKRangeCtx(ctx, req.GetTable(), td.KeySchema, pkVal, lo, hi, limit)
-			}
-			return err
-		})
+		items, err = s.queryPartition(ctx, td, pkVal, lo, hi, limit, strong)
 	}
 	if err != nil {
 		return mapStorageErr(err)
@@ -817,7 +764,7 @@ func (s *GRPCServer) Sql(ctx context.Context, req *cefaspb.SqlRequest) (*cefaspb
 	res, err := s.executeSQL(ctx, &cefassql.Executor{
 		DistanceResolver:     s.sqlDistanceResolver,
 		ANNCandidateResolver: s.sqlANNCandidateResolver,
-		MutationHook:         s.mutationHook(ctx, plan),
+		MutationHook:         s.pluginIndexMutationHookForPlan(plan),
 	}, plan)
 	if err != nil {
 		if _, ok := status.FromError(err); ok {
@@ -839,56 +786,6 @@ func (s *GRPCServer) sqlDistanceResolver(table, field string, target types.Attri
 func (s *GRPCServer) sqlANNCandidateResolver(table, field string, target types.AttributeValue, limit int) ([]cquery.TopKResult, bool, error) {
 	ann, ok, err := s.indexedANNTopK(table, field, target, limit, "")
 	return ann.rows, ok, err
-}
-
-// mutationHook returns what updates the data that derives from the table of a
-// statement, after it wrote an item; nil if there is none.
-func (s *GRPCServer) mutationHook(ctx context.Context, plan cefassql.Plan) cefassql.MutationHook {
-	return combineMutationHooks(s.pluginIndexMutationHookForPlan(plan), s.mvMutationHookForPlan(ctx, plan))
-}
-
-func combineMutationHooks(hooks ...cefassql.MutationHook) cefassql.MutationHook {
-	active := make([]cefassql.MutationHook, 0, len(hooks))
-	for _, hook := range hooks {
-		if hook != nil {
-			active = append(active, hook)
-		}
-	}
-	if len(active) == 0 {
-		return nil
-	}
-	return func(mut cefassql.ItemMutation) error {
-		for _, hook := range active {
-			if err := hook(mut); err != nil {
-				return err
-			}
-		}
-		return nil
-	}
-}
-
-func (s *GRPCServer) mvMutationHookForPlan(ctx context.Context, plan cefassql.Plan) cefassql.MutationHook {
-	var td types.TableDescriptor
-	switch p := plan.(type) {
-	case *cefassql.PlanPutItem:
-		td = p.Descriptor
-	case *cefassql.PlanUpdate:
-		td = p.Descriptor
-	case *cefassql.PlanDelete:
-		td = p.Descriptor
-	default:
-		return nil
-	}
-	if len(td.MaterializedViews) == 0 {
-		return nil
-	}
-	return func(mut cefassql.ItemMutation) error {
-		return s.applyMVEagerMutation(ctx, td, mvBaseMutation{
-			OldItem:   mut.OldItem,
-			NewItem:   mut.NewItem,
-			DeleteKey: mut.DeleteKey,
-		})
-	}
 }
 
 func sqlScopeCheck(ctx context.Context, stmt cefassql.Stmt) error {
@@ -1075,11 +972,8 @@ func (s *GRPCServer) RestoreTableFromBackup(ctx context.Context, req *cefaspb.Re
 	}
 	defer s.lockTables()()
 	register := func(td types.TableDescriptor) error {
-		if err := s.cat.Create(td); err != nil {
-			return err
-		}
-		s.addTableToShards(td)
-		return nil
+		_, err := s.addTable(ctx, td)
+		return err
 	}
 	var res pebble.RestoreResult
 	var err error
@@ -1810,7 +1704,7 @@ func mapStorageErr(err error) error {
 		return status.Error(codes.NotFound, err.Error())
 	case errors.Is(err, types.ErrGlobalIndexNotFound):
 		return status.Error(codes.NotFound, err.Error())
-	case errors.Is(err, types.ErrGlobalIndexExists):
+	case errors.Is(err, types.ErrGlobalIndexExists), errors.Is(err, types.ErrMVAlreadyExists):
 		return status.Error(codes.AlreadyExists, err.Error())
 	case errors.Is(err, types.ErrStreamNotFound), errors.Is(err, types.ErrStreamShardNotFound):
 		return status.Error(codes.NotFound, err.Error())
@@ -1818,7 +1712,7 @@ func mapStorageErr(err error) error {
 		return status.Error(codes.AlreadyExists, err.Error())
 	case errors.Is(err, types.ErrItemNotFound):
 		return status.Error(codes.NotFound, err.Error())
-	case errors.Is(err, types.ErrMissingKey), errors.Is(err, types.ErrInvalidKeyType), errors.Is(err, cefassql.ErrPredicate):
+	case errors.Is(err, types.ErrMissingKey), errors.Is(err, types.ErrInvalidKeyType), errors.Is(err, storage.ErrNotNumber), errors.Is(err, cefassql.ErrPredicate):
 		return status.Error(codes.InvalidArgument, err.Error())
 	case errors.Is(err, types.ErrInvalidAttributeDefinition):
 		return status.Error(codes.InvalidArgument, err.Error())
@@ -1832,8 +1726,10 @@ func mapStorageErr(err error) error {
 		return status.Error(codes.InvalidArgument, err.Error())
 	case errors.Is(err, cluster.ErrStaleRoute):
 		return status.Error(codes.FailedPrecondition, err.Error())
-	case errors.Is(err, cluster.ErrNoLocalReplica), cluster.Moving(err), errors.Is(err, cluster.ErrLeadsApart):
+	case errors.Is(err, cluster.ErrNoLocalReplica), cluster.Moving(err), errors.Is(err, cluster.ErrLeadsApart), errors.Is(err, pebble.ErrCatalogBehind), errors.Is(err, types.ErrNotBuilt), errors.Is(err, types.ErrRowsLeft):
 		return status.Error(codes.Unavailable, err.Error())
+	case errors.Is(err, types.ErrDerivedTable):
+		return status.Error(codes.InvalidArgument, err.Error())
 	case errors.Is(err, types.ErrSpatialNotFound):
 		return status.Error(codes.NotFound, err.Error())
 	case errors.Is(err, types.ErrInvalidSpatial):
@@ -1860,6 +1756,9 @@ func mapStorageErr(err error) error {
 		return status.Error(codes.Unavailable, err.Error())
 	case errors.Is(err, pebble.ErrThrottled):
 		return status.Error(codes.ResourceExhausted, err.Error())
+	}
+	if code := status.Code(err); code != codes.Unknown { // another node has mapped it
+		return status.Error(code, err.Error())
 	}
 	return status.Error(codes.Internal, err.Error())
 }

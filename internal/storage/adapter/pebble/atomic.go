@@ -114,7 +114,7 @@ func lockPrimaryKeys(keys [][]byte) func() {
 // Concurrency: writers contending on the same primary key serialize
 // on a per-key mutex; writers on different keys run in parallel.
 // Multi-shard deployments serialize naturally via the Raft FSM.
-func (d *DB) AtomicUpdate(td types.TableDescriptor, keyAttrs types.Item, opts AtomicOptions) (AtomicResult, error) {
+func (d *DB) AtomicUpdate(td types.TableDescriptor, keyAttrs types.Item, opts AtomicOptions) (res AtomicResult, err error) {
 	if err := d.checkWritePressure(); err != nil {
 		return AtomicResult{}, err
 	}
@@ -143,11 +143,11 @@ func (d *DB) AtomicUpdate(td types.TableDescriptor, keyAttrs types.Item, opts At
 	}
 
 	d.memoryKeep(td)
-	if err := d.LeaderRead(); err != nil {
+	w, err := d.lockRow(td.Name, primaryKey)
+	if err != nil {
 		return AtomicResult{}, err
 	}
-	guard := d.lockPrimaryKey(primaryKey)
-	defer guard.unlock()
+	defer w.unlock()
 	// Reserved immediately before the sequence allocation below and
 	// released after the commit returned.
 	var stream nativeStreamReservation
@@ -274,6 +274,9 @@ func (d *DB) AtomicUpdate(td types.TableDescriptor, keyAttrs types.Item, opts At
 		return AtomicResult{}, fmt.Errorf("plan text: %w", err)
 	}
 	ttlOps = append(ttlOps, textOps...)
+	if err := w.changed(priorItem, newItem); err != nil {
+		return AtomicResult{}, err
+	}
 
 	b := d.Batch()
 	defer b.Close()
@@ -300,10 +303,10 @@ func (d *DB) AtomicUpdate(td types.TableDescriptor, keyAttrs types.Item, opts At
 			return AtomicResult{}, fmt.Errorf("change log: %w", err)
 		}
 	}
-	if err := d.CommitBatch(b); err != nil {
+	if err := w.commit(b); err != nil {
 		return AtomicResult{}, err
 	}
-	res := AtomicResult{Item: newItem, OldItem: priorItem, Returned: returned, Created: created}
+	res = AtomicResult{Item: newItem, OldItem: priorItem, Returned: returned, Created: created}
 	if dedupKey != "" {
 		d.atomicDedupStore(dedupKey, res, time.Now())
 	}

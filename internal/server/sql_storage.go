@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 
-	"github.com/CefasDb/cefasdb/internal/catalog"
 	"github.com/CefasDb/cefasdb/internal/cluster"
 	cefassql "github.com/CefasDb/cefasdb/internal/sql"
 	"github.com/CefasDb/cefasdb/internal/storage"
@@ -14,91 +13,22 @@ import (
 
 // executeSQL runs a statement on the shards that own its rows.
 func (c *core) executeSQL(ctx context.Context, ex *cefassql.Executor, plan cefassql.Plan) (*cefassql.Result, error) {
-	ex.Catalog = c.cat
-	ex.TableCreateHook = func(table string) error {
-		td, err := c.cat.Describe(table)
-		if err == nil {
-			c.addTableToShards(td)
-		}
-		return err
-	}
-	ex.TableDropHook = c.removeDroppedTable
-	ex.Storage = c.db
-	if c.manager != nil {
-		ex.Storage = &sqlStorage{ctx: ctx, core: c}
-	}
-	if changesTables(plan) {
-		defer c.lockTables()()
-	}
+	ex.Catalog = sqlCatalog{Catalog: c.cat, core: c, ctx: ctx}
+	ex.Storage = &sqlStorage{ctx: ctx, core: c}
 	return ex.ExecuteContext(ctx, plan)
 }
 
-func changesTables(plan cefassql.Plan) bool {
-	switch plan.(type) {
-	case *cefassql.PlanCreateTable, *cefassql.PlanDropTable,
-		*cefassql.PlanCreateMaterializedView, *cefassql.PlanDropMaterializedView,
-		*cefassql.PlanCreateGlobalIndex, *cefassql.PlanDropGlobalIndex:
-		return true
-	}
-	return false
-}
-
-// addTableToShards gives the other shards the descriptor of a table that the
-// catalog, on shard 0, just created. It is best effort: only the placement audit
-// needs those copies.
-func (c *core) addTableToShards(td types.TableDescriptor) {
-	c.eachOtherCatalog(func(cat *catalog.Catalog) { _ = cat.Create(td) })
-}
-
-// updateTableOnShards is addTableToShards after a change of the descriptor.
-func (c *core) updateTableOnShards(td types.TableDescriptor) {
-	c.eachOtherCatalog(func(cat *catalog.Catalog) { _ = cat.UpdateTable(td) })
-}
-
-func (c *core) eachOtherCatalog(do func(*catalog.Catalog)) {
-	c.eachOtherShard(func(sh *cluster.Shard) {
-		if cat, err := catalog.New(sh.Storage); err == nil {
-			do(cat)
-		}
-	})
-}
-
-// eachOtherShard runs do for the shards but the first one that have a replica on
-// this node.
-func (c *core) eachOtherShard(do func(*cluster.Shard)) {
-	if c.manager == nil {
-		return
-	}
-	for _, sh := range c.manager.Shards() {
-		if sh.ID != 0 && sh.HasReplica() {
-			do(sh)
-		}
-	}
-}
-
-// removeDroppedTable removes what the catalog's Drop leaves: the table's plugin
-// index descriptors and its rows on the other shards. Like the descriptor
-// updates on those shards, the row deletes are best effort.
-func (c *core) removeDroppedTable(table string) error {
-	if err := c.db.DeletePluginIndexDescriptorsForTable(table); err != nil {
-		return err
-	}
-	removeCachedPluginIndexDescriptorsForTable(table)
-	if !c.cat.TableRangeShared(table) {
-		c.eachOtherShard(func(sh *cluster.Shard) { _ = sh.Storage.DeleteTableData(table) })
-	}
-	return nil
-}
-
-// sqlStorage is the storage of a SQL statement in a cluster. It reads and
-// writes a key on the shard that owns it, and reads indexes and whole tables on
-// every shard.
+// sqlStorage is the storage of a SQL statement. In a cluster, it reads and writes a
+// key on the shard that owns it, and reads indexes and whole tables on every shard.
 type sqlStorage struct {
 	*core
 	ctx context.Context
 }
 
 func (s *sqlStorage) GetItem(table string, ks types.KeySchema, key types.Item) (item types.Item, err error) {
+	if t, ok := s.view(table); ok {
+		return s.viewItem(s.ctx, t, key, false)
+	}
 	err = s.onItem(s.ctx, ks, key, func(db *pebble.DB) (err error) {
 		item, err = db.GetItem(table, ks, key)
 		return err
@@ -107,6 +37,9 @@ func (s *sqlStorage) GetItem(table string, ks types.KeySchema, key types.Item) (
 }
 
 func (s *sqlStorage) VisitPartition(table string, ks types.KeySchema, pkVal types.AttributeValue, r pebble.KeyRange, visit pebble.RowVisitor) error {
+	if t, ok := s.view(table); ok {
+		return s.visitView(s.ctx, t, pkVal, r, 0, false, func(_ types.Item, row []byte) (bool, error) { return visit(nil, row) })
+	}
 	pk, err := storage.AttrCanonicalBytes(pkVal)
 	if err != nil {
 		return fmt.Errorf("PK %q: %w", ks.PK, err)
@@ -115,7 +48,15 @@ func (s *sqlStorage) VisitPartition(table string, ks types.KeySchema, pkVal type
 }
 
 func (s *sqlStorage) EachGSIPart(ctx context.Context, read func(context.Context, pebble.GSIReader) error) error {
-	return s.onParts(ctx, true, func(ctx context.Context, r pebble.PartReader) error { return read(ctx, r) })
+	if s.manager == nil {
+		return read(ctx, s.db.Owned())
+	}
+	return s.manager.EachPart(ctx, true, func(ctx context.Context, sh *cluster.Shard, part pebble.Part) error {
+		if sh.HasReplica() {
+			return read(ctx, sh.Storage.Part(part))
+		}
+		return read(ctx, peerPart{core: s.core, ctx: ctx, shard: sh, part: part})
+	})
 }
 
 func (s *sqlStorage) VisitTable(table string, visit pebble.RowVisitor) error {

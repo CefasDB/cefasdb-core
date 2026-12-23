@@ -531,7 +531,7 @@ func TestHandoverVerifies(t *testing.T) {
 				target, _ := m.Shard(to)
 				for id := range rows.confirmed() {
 					token := storage.TokenForPK([]byte(id))
-					n, err := target.Storage.DropRange(context.Background(), rows.td, placement.TokenRange{Start: token, End: token + 1})
+					n, err := target.Storage.DropRange(context.Background(), pebble.MovedTable{TableDescriptor: rows.td}, placement.TokenRange{Start: token, End: token + 1})
 					if err != nil || n > 0 {
 						return err
 					}

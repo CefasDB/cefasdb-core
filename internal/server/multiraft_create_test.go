@@ -3,9 +3,10 @@ package server_test
 import (
 	"context"
 	"fmt"
-	"io"
 	"net"
 	"net/http"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -21,9 +22,74 @@ import (
 type multiRaftServerNode struct {
 	id       string
 	grpcAddr string
+	cfg      cluster.Config
 	manager  *cluster.Manager
+	cat      *catalog.Catalog
 	server   *server.GRPCServer
 	http     *http.ServeMux
+	log      *recentLog
+}
+
+// recentLog keeps the end of what is written to it, to explain a failure.
+type recentLog struct {
+	mu   sync.Mutex
+	text []byte
+}
+
+func (l *recentLog) Write(p []byte) (int, error) {
+	const most = 32 << 10
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.text = append(l.text, p...); len(l.text) > 2*most {
+		l.text = append(l.text[:0], l.text[len(l.text)-most:]...)
+	}
+	return len(p), nil
+}
+
+func (l *recentLog) String() string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return string(l.text)
+}
+
+// leads says which node leads each shard, as this one sees it.
+func (n *multiRaftServerNode) leads() string {
+	var b strings.Builder
+	for _, sh := range n.manager.Shards() {
+		if sh.Raft == nil {
+			continue
+		}
+		leader, _ := sh.Raft.LeaderInfo()
+		fmt.Fprintf(&b, "shard %d: %q leads in term %d, this one does: %v; ", sh.ID, leader, sh.Raft.Term(), sh.Raft.IsLeader())
+	}
+	return b.String()
+}
+
+// open starts a node, also again after its manager was closed.
+func (n *multiRaftServerNode) open() error {
+	mgr, err := cluster.Open(context.Background(), n.cfg)
+	if err != nil {
+		return fmt.Errorf("open manager %s: %w", n.id, err)
+	}
+	shard0, ok := mgr.Shard(0)
+	if !ok || shard0 == nil {
+		_ = mgr.Close()
+		return fmt.Errorf("%s missing shard 0", n.id)
+	}
+	cat, err := catalog.New(shard0.Storage)
+	if err != nil {
+		_ = mgr.Close()
+		return fmt.Errorf("%s catalog: %w", n.id, err)
+	}
+	srv := server.NewGRPCServer(shard0.Storage, cat, shard0.Raft)
+	srv.AttachManager(mgr)
+	httpServer := server.New(shard0.Storage, cat)
+	httpServer.AttachCluster(shard0.Raft)
+	httpServer.AttachManager(mgr)
+	mux := http.NewServeMux()
+	httpServer.Routes(mux)
+	n.manager, n.cat, n.server, n.http = mgr, cat, srv, mux
+	return nil
 }
 
 // serveGRPC lets the other nodes call this one, until the returned func runs.
@@ -115,7 +181,8 @@ func startMultiRaftServerNodes(t *testing.T, nodeCount, shards, replicationFacto
 
 	nodes := make([]*multiRaftServerNode, 0, nodeCount)
 	for _, id := range ids {
-		mgr, err := cluster.Open(context.Background(), cluster.Config{
+		node := &multiRaftServerNode{id: id, grpcAddr: grpcAddrs[id], log: &recentLog{}}
+		node.cfg = cluster.Config{
 			Root:              t.TempDir(),
 			Shards:            shards,
 			ReplicationFactor: replicationFactor,
@@ -125,37 +192,21 @@ func startMultiRaftServerNodes(t *testing.T, nodeCount, shards, replicationFacto
 			PeerHTTPAddrs:     httpAddrs,
 			PeerGRPCAddrs:     grpcAddrs,
 			Bootstrap:         true,
-			HeartbeatMS:       50,
-			ElectionMS:        150,
-			LeaderLeaseMS:     50,
-			CommitMS:          10,
-			ApplyTimeout:      2 * time.Second,
-			LogOutput:         io.Discard,
-		})
-		if err != nil {
+			// Shorter ones make the leaders give up all the time on a busy machine.
+			HeartbeatMS:   200,
+			ElectionMS:    400,
+			LeaderLeaseMS: 200,
+			CommitMS:      10,
+			ApplyTimeout:  2 * time.Second,
+			LogOutput:     node.log,
+		}
+		if err := node.open(); err != nil {
 			for _, node := range nodes {
 				_ = node.manager.Close()
 			}
-			t.Fatalf("open manager %s: %v", id, err)
+			t.Fatal(err)
 		}
-		shard0, ok := mgr.Shard(0)
-		if !ok || shard0 == nil {
-			_ = mgr.Close()
-			t.Fatalf("%s missing shard 0", id)
-		}
-		cat, err := catalog.New(shard0.Storage)
-		if err != nil {
-			_ = mgr.Close()
-			t.Fatalf("%s catalog: %v", id, err)
-		}
-		srv := server.NewGRPCServer(shard0.Storage, cat, shard0.Raft)
-		srv.AttachManager(mgr)
-		httpServer := server.New(shard0.Storage, cat)
-		httpServer.AttachCluster(shard0.Raft)
-		httpServer.AttachManager(mgr)
-		mux := http.NewServeMux()
-		httpServer.Routes(mux)
-		nodes = append(nodes, &multiRaftServerNode{id: id, grpcAddr: grpcAddrs[id], manager: mgr, server: srv, http: mux})
+		nodes = append(nodes, node)
 	}
 	return nodes
 }

@@ -8,22 +8,13 @@ import (
 	"github.com/CefasDb/cefasdb/pkg/types"
 )
 
-// mvScheduler iterates SCHEDULED materialized views, invoking
-// refreshComplete when each view's interval has elapsed since the
-// last refresh.
+// mvScheduler refreshes the SCHEDULED and FAST views when their interval has elapsed
+// since the last refresh, and builds the derived tables whose build did not end: the node
+// stopped, or an older version made them. It looks every 30 s. ON_DEMAND views refresh
+// only on request.
 //
-// One goroutine per server. Tick cadence is fixed at 30s; this is
-// the smallest window an operator can ask for is REFRESH EVERY 30
-// SECONDS, anything finer would burn CPU on busy polling. ON_DEMAND
-// views are not scheduled — they only refresh via the explicit RPC.
-//
-// The scheduler delegates the single-flight guard to
-// refreshSingleFlight (defined alongside refreshComplete), so a
-// long-running refresh blocks subsequent scheduled triggers for the
-// same view without blocking other views.
-//
-// Only one node refreshes the views, the one that can record that it did: the
-// leader of shard 0.
+// Only one node does this, the one that can record that it did: the leader of shard 0. A
+// new one begins at once.
 type mvScheduler struct {
 	srv      *GRPCServer
 	interval time.Duration
@@ -39,8 +30,8 @@ func newMVScheduler(srv *GRPCServer, interval time.Duration) *mvScheduler {
 	return &mvScheduler{srv: srv, interval: interval}
 }
 
-// Start kicks off the scheduler goroutine. Call it once. It ends with Stop, and at
-// the latest when the store closes.
+// Start kicks off the scheduler goroutine, which ends with Stop, and at the latest when
+// the store closes.
 func (m *mvScheduler) Start() {
 	stopped, stop := context.WithCancel(context.Background())
 	m.stop = stop
@@ -62,36 +53,54 @@ func (m *mvScheduler) Stop() {
 func (m *mvScheduler) loop(ctx context.Context) {
 	var refreshes sync.WaitGroup
 	defer refreshes.Wait()
-	ticker := time.NewTicker(m.interval)
-	defer ticker.Stop()
+	soon := min(m.interval, time.Second)
+	timer := time.NewTimer(soon)
+	defer timer.Stop()
 	for {
 		select {
 		case <-ctx.Done():
 			return
-		case <-ticker.C:
-			for _, refresh := range m.due() {
-				refreshes.Go(func() { refresh(ctx) })
-			}
+		case <-timer.C:
+		}
+		if m.leads() {
+			timer.Reset(m.interval)
+		} else {
+			timer.Reset(soon)
+		}
+		for _, refresh := range m.due() {
+			refreshes.Go(func() { refresh(ctx) })
 		}
 	}
 }
 
+func (m *mvScheduler) leads() bool { return m.srv.cluster == nil || m.srv.cluster.IsLeader() }
+
 // due returns a refresh for each view that needs one. They have their own
 // single-flight.
 func (m *mvScheduler) due() (refreshes []func(ctx context.Context)) {
-	if m.srv.cluster != nil && !m.srv.cluster.IsLeader() {
+	if !m.leads() {
 		return nil
+	}
+	rebuild := func(name string) {
+		refreshes = append(refreshes, func(ctx context.Context) { _, _ = m.srv.rebuild(ctx, name) })
 	}
 	now := time.Now().Unix()
 	for _, mv := range m.srv.cat.ListViews("") {
-		if mv.Status == types.MVStatusPaused || !dueForRefreshUnix(mv, now) {
-			continue
-		}
-		switch mv.RefreshPolicy.Mode {
-		case types.RefreshModeScheduled: // complete rescan
-			refreshes = append(refreshes, func(ctx context.Context) { _, _ = m.srv.refreshComplete(ctx, mv.Name) })
-		case types.RefreshModeFast: // incremental, from the changelog
+		d := mv.Derivation
+		switch {
+		case mv.Status == types.MVStatusPaused:
+		case mv.RefreshPolicy.Mode == types.RefreshModeEager && d.Built < max(d.Generation, 1):
+			rebuild(mv.Name)
+		case !dueForRefreshUnix(mv, now):
+		case mv.RefreshPolicy.Mode == types.RefreshModeScheduled:
+			rebuild(mv.Name)
+		case mv.RefreshPolicy.Mode == types.RefreshModeFast: // incremental, from the changelog
 			refreshes = append(refreshes, func(ctx context.Context) { _, _ = m.srv.refreshFast(ctx, mv.Name) })
+		}
+	}
+	for _, gi := range m.srv.cat.ListGlobalIndexes("") {
+		if d := gi.Derivation; !gi.Paused && d.Built < max(d.Generation, 1) {
+			rebuild(gi.Name)
 		}
 	}
 	return refreshes

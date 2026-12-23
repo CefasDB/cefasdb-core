@@ -17,7 +17,10 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
+
+	pebbledb "github.com/cockroachdb/pebble"
 
 	"github.com/CefasDb/cefasdb/internal/catalog/domain"
 	"github.com/CefasDb/cefasdb/internal/core/model"
@@ -34,8 +37,11 @@ type Catalog struct {
 	views         map[string]types.MaterializedViewDescriptor
 	serviceLevels map[string]types.ServiceLevelDescriptor
 	globalIndexes map[string]types.GlobalIndexDescriptor
+	clock         uint64 // the catalog has every change up to here
 
-	stale stale
+	stale          stale
+	derived        atomic.Pointer[derivedTables] // nil after a change of a descriptor
+	derivedCreated []func(name string)
 
 	slUpdateMu        sync.RWMutex
 	slUpdateListeners []func(name string)
@@ -73,6 +79,10 @@ func New(db *pebble.DB) (*Catalog, error) {
 // loadEverything reads all the descriptors. If it fails, those that the catalog has
 // stay.
 func (c *Catalog) loadEverything() error {
+	clock, err := c.db.Get(storage.KeyCatalogClock()) // before the rest, which can be newer
+	if err != nil && !errors.Is(err, pebble.ErrNotFound) {
+		return fmt.Errorf("catalog clock: %w", err)
+	}
 	tables, err := c.readTablesFromStorage()
 	if err != nil {
 		return fmt.Errorf("catalog load: %w", err)
@@ -90,6 +100,8 @@ func (c *Catalog) loadEverything() error {
 		return fmt.Errorf("catalog global-index load: %w", err)
 	}
 	c.tables, c.views, c.serviceLevels, c.globalIndexes = tables, views, levels, indexes
+	c.clock = max(c.clock, decodeClock(clock))
+	c.derived.Store(nil)
 	return nil
 }
 
@@ -150,6 +162,9 @@ func (c *Catalog) Create(td types.TableDescriptor) error {
 	if _, ok := c.tables[td.Name]; ok {
 		return types.ErrTableAlreadyExists
 	}
+	if err := c.derivedNameLocked(td.Name); err != nil {
+		return err
+	}
 	// Rows left by a dropped table would be served as the new table's.
 	if left, err := c.db.TableHasData(td.Name); err != nil {
 		return err
@@ -185,7 +200,7 @@ func (c *Catalog) Create(td types.TableDescriptor) error {
 			return fmt.Errorf("batch stream descriptor: %w", err)
 		}
 	}
-	if err := c.db.CommitBatch(batch); err != nil {
+	if err := c.commit(batch, c.next()); err != nil {
 		return fmt.Errorf("persist descriptors: %w", err)
 	}
 	c.tables[td.Name] = domain.CloneTableDescriptor(td)
@@ -248,6 +263,14 @@ func (c *Catalog) Describe(name string) (types.TableDescriptor, error) {
 	}
 	c.remember(storage.KeyCatalog(name))
 	return fresh, nil
+}
+
+// HasTable reports whether there is a table with a name, which a view is not.
+func (c *Catalog) HasTable(name string) bool {
+	c.rlock()
+	defer c.mu.RUnlock()
+	_, ok := c.tables[name]
+	return ok
 }
 
 // KeySchema returns the immutable primary key schema for a table
@@ -428,7 +451,7 @@ func (c *Catalog) updateTableLocked(existing types.TableDescriptor, td *types.Ta
 			return fmt.Errorf("batch stream descriptor: %w", err)
 		}
 	}
-	if err := c.db.CommitBatch(batch); err != nil {
+	if err := c.commit(batch, c.next()); err != nil {
 		return fmt.Errorf("persist descriptor: %w", err)
 	}
 	c.tables[td.Name] = domain.CloneTableDescriptor(*td)
@@ -516,9 +539,27 @@ func marshalStreamDescriptor(desc types.StreamDescriptor) ([]byte, error) {
 	return raw, nil
 }
 
-// Drop removes a table descriptor. Items under the table are NOT erased
-// here — call storage.DropTableItems separately if needed (Phase 2).
-func (c *Catalog) Drop(name string) error {
+// Drop removes a table, with its views and global indexes, and the rows that this store
+// has of them.
+func (c *Catalog) Drop(name string) error { return c.drop(name, false) }
+
+// DropSharded is Drop for a table with rows on other shards too: RowsLeft returns true
+// until RowsCleared.
+func (c *Catalog) DropSharded(name string) error { return c.drop(name, true) }
+
+// RowsLeft reports whether other shards may have rows of a dropped table with this name.
+func (c *Catalog) RowsLeft(name string) (bool, error) {
+	_, err := c.db.Get(storage.KeyDroppedTable(name))
+	if errors.Is(err, pebble.ErrNotFound) {
+		return false, nil
+	}
+	return err == nil, err
+}
+
+// RowsCleared says that no shard has rows of a dropped table any more.
+func (c *Catalog) RowsCleared(name string) error { return c.db.Delete(storage.KeyDroppedTable(name)) }
+
+func (c *Catalog) drop(name string, sharded bool) error {
 	if err := c.lockToChange(); err != nil {
 		return err
 	}
@@ -526,18 +567,53 @@ func (c *Catalog) Drop(name string) error {
 	if _, ok := c.tables[name]; !ok {
 		return types.ErrTableNotFound
 	}
+	b := c.db.Batch()
+	defer b.Close()
 	// The rows go with the descriptor, so the name can be reused empty. A
 	// table whose key range other tables' keys share keeps its rows (a
 	// table created later under its name is refused while they remain).
 	if !c.tableRangeSharedLocked(name) {
-		if err := c.db.DeleteTableData(name); err != nil {
+		lower, upper := storage.PrefixTable(name)
+		if err := b.DeleteRange(lower, upper, nil); err != nil {
 			return fmt.Errorf("delete table data: %w", err)
 		}
 	}
-	if err := c.db.Delete(storage.KeyCatalog(name)); err != nil {
+	// What derives from the table goes too: nothing would change it any more.
+	var views, indexes []string
+	for _, mv := range c.views {
+		if mv.BaseTable == name {
+			views = append(views, mv.Name)
+			if err := c.dropDerivedLocked(mv.Name, storage.KeyMaterializedView(mv.Name), b); err != nil {
+				return fmt.Errorf("delete view %q: %w", mv.Name, err)
+			}
+		}
+	}
+	for _, gi := range c.globalIndexes {
+		if gi.BaseTable == name {
+			indexes = append(indexes, gi.Name)
+			if err := c.dropDerivedLocked(gi.Name, storage.KeyGlobalIndex(gi.Name), b); err != nil {
+				return fmt.Errorf("delete global index %q: %w", gi.Name, err)
+			}
+		}
+	}
+	if err := b.Delete(storage.KeyCatalog(name), nil); err != nil {
 		return fmt.Errorf("delete descriptor: %w", err)
 	}
+	if sharded {
+		if err := b.Set(storage.KeyDroppedTable(name), nil, nil); err != nil {
+			return fmt.Errorf("batch dropped table: %w", err)
+		}
+	}
+	if err := c.commit(b, c.next()); err != nil {
+		return fmt.Errorf("drop table: %w", err)
+	}
 	delete(c.tables, name)
+	for _, name := range views {
+		delete(c.views, name)
+	}
+	for _, name := range indexes {
+		delete(c.globalIndexes, name)
+	}
 	return nil
 }
 
@@ -568,6 +644,14 @@ func (c *Catalog) tableRangeSharedLocked(name string) bool {
 }
 
 func (c *Catalog) CreateView(mv types.MaterializedViewDescriptor) (types.MaterializedViewDescriptor, error) {
+	created, err := c.createView(mv)
+	if err == nil {
+		c.tellDerivedCreated(created.Name)
+	}
+	return created, err
+}
+
+func (c *Catalog) createView(mv types.MaterializedViewDescriptor) (types.MaterializedViewDescriptor, error) {
 	if mv.Name == "" {
 		return types.MaterializedViewDescriptor{}, fmt.Errorf("view name required")
 	}
@@ -584,6 +668,9 @@ func (c *Catalog) CreateView(mv types.MaterializedViewDescriptor) (types.Materia
 	if _, exists := c.tables[mv.Name]; exists {
 		return types.MaterializedViewDescriptor{}, fmt.Errorf("name %q clashes with an existing table", mv.Name)
 	}
+	if err := c.derivedNameLocked(mv.Name); err != nil {
+		return types.MaterializedViewDescriptor{}, err
+	}
 	base, ok := c.tables[mv.BaseTable]
 	if !ok {
 		return types.MaterializedViewDescriptor{}, fmt.Errorf("base table %q: %w", mv.BaseTable, types.ErrTableNotFound)
@@ -591,12 +678,20 @@ func (c *Catalog) CreateView(mv types.MaterializedViewDescriptor) (types.Materia
 	if mv.Status == "" {
 		mv.Status = types.MVStatusBuilding
 	}
+	batch := c.db.Batch()
+	defer batch.Close()
+	now := c.next()
+	mv.Derivation = types.Derivation{Created: now, Generation: now}
+	if err := c.newDerivedLocked(mv.Name, batch); err != nil {
+		return types.MaterializedViewDescriptor{}, fmt.Errorf("materialized view %q: %w", mv.Name, err)
+	}
+	if err := batch.Delete(storage.KeyMVRefreshCursor(mv.Name), nil); err != nil {
+		return types.MaterializedViewDescriptor{}, fmt.Errorf("batch view: %w", err)
+	}
 	raw, err := json.Marshal(mv)
 	if err != nil {
 		return types.MaterializedViewDescriptor{}, fmt.Errorf("marshal view: %w", err)
 	}
-	batch := c.db.Batch()
-	defer batch.Close()
 	if err := batch.Set(storage.KeyMaterializedView(mv.Name), raw, nil); err != nil {
 		return types.MaterializedViewDescriptor{}, fmt.Errorf("batch view: %w", err)
 	}
@@ -611,7 +706,7 @@ func (c *Catalog) CreateView(mv types.MaterializedViewDescriptor) (types.Materia
 			return types.MaterializedViewDescriptor{}, fmt.Errorf("batch base: %w", err)
 		}
 	}
-	if err := c.db.CommitBatch(batch); err != nil {
+	if err := c.commit(batch, now); err != nil {
 		return types.MaterializedViewDescriptor{}, fmt.Errorf("persist view: %w", err)
 	}
 	c.views[mv.Name] = mv
@@ -652,16 +747,6 @@ func (c *Catalog) ListViews(baseTable string) []types.MaterializedViewDescriptor
 	return out
 }
 
-// UpdateView replaces a view's descriptor. It overwrites what others changed since the
-// caller read mv: use ChangeView to change some of the fields.
-func (c *Catalog) UpdateView(mv types.MaterializedViewDescriptor) error {
-	_, err := c.ChangeView(mv.Name, func(current *types.MaterializedViewDescriptor) error {
-		*current = mv
-		return nil
-	})
-	return err
-}
-
 // ChangeView changes a view's descriptor and returns what it is now. Nobody else
 // changes the descriptor meanwhile.
 func (c *Catalog) ChangeView(name string, change func(mv *types.MaterializedViewDescriptor) error) (types.MaterializedViewDescriptor, error) {
@@ -688,13 +773,25 @@ func (c *Catalog) ChangeView(name string, change func(mv *types.MaterializedView
 	if err != nil {
 		return types.MaterializedViewDescriptor{}, fmt.Errorf("marshal view: %w", err)
 	}
-	if err := c.db.Set(storage.KeyMaterializedView(name), raw); err != nil {
+	if err := c.commitOne(storage.KeyMaterializedView(name), raw); err != nil {
 		return types.MaterializedViewDescriptor{}, fmt.Errorf("persist view: %w", err)
 	}
 	c.views[name] = mv
 	return mv, nil
 }
 
+// derivedNameLocked returns an error if a view or a global index has the name.
+func (c *Catalog) derivedNameLocked(name string) error {
+	if _, ok := c.views[name]; ok {
+		return fmt.Errorf("name %q clashes with an existing materialized view", name)
+	}
+	if _, ok := c.globalIndexes[name]; ok {
+		return fmt.Errorf("name %q clashes with an existing global index", name)
+	}
+	return nil
+}
+
+// DropView removes a view, with the rows that this store has of it.
 func (c *Catalog) DropView(name string) error {
 	if err := c.lockToChange(); err != nil {
 		return err
@@ -706,7 +803,7 @@ func (c *Catalog) DropView(name string) error {
 	}
 	batch := c.db.Batch()
 	defer batch.Close()
-	if err := batch.Delete(storage.KeyMaterializedView(name), nil); err != nil {
+	if err := c.dropDerivedLocked(name, storage.KeyMaterializedView(name), batch); err != nil {
 		return fmt.Errorf("delete view: %w", err)
 	}
 	if base, baseOK := c.tables[mv.BaseTable]; baseOK {
@@ -719,17 +816,25 @@ func (c *Catalog) DropView(name string) error {
 		if err := batch.Set(storage.KeyCatalog(updated.Name), baseRaw, nil); err != nil {
 			return fmt.Errorf("batch detach: %w", err)
 		}
-		if err := c.db.CommitBatch(batch); err != nil {
+		if err := c.commit(batch, c.next()); err != nil {
 			return fmt.Errorf("persist drop: %w", err)
 		}
 		c.tables[updated.Name] = updated
 	} else {
-		if err := c.db.CommitBatch(batch); err != nil {
+		if err := c.commit(batch, c.next()); err != nil {
 			return fmt.Errorf("persist drop: %w", err)
 		}
 	}
 	delete(c.views, name)
 	return nil
+}
+
+// dropDerivedLocked makes a batch drop a view or an index.
+func (c *Catalog) dropDerivedLocked(name string, key []byte, b *pebbledb.Batch) error {
+	if err := b.Delete(key, nil); err != nil {
+		return err
+	}
+	return c.forget(name, b)
 }
 
 func mvToTableDescriptor(mv types.MaterializedViewDescriptor) types.TableDescriptor {

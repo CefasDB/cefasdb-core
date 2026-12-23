@@ -320,6 +320,9 @@ func pkHash8(serialized []byte) []byte {
 	return b[:]
 }
 
+// PrefixEnd is prefixUpper for the prefix of a part of a key.
+func PrefixEnd(p []byte) []byte { return prefixUpper(p) }
+
 // prefixUpper returns the smallest key strictly greater than every key
 // starting with p. The cefas namespace ends with ASCII-safe bytes, so
 // incrementing the last byte gives a clean exclusive upper bound. Same

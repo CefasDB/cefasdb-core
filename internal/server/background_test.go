@@ -78,7 +78,7 @@ func TestSchedulerRefreshes(t *testing.T) {
 		}
 	}
 	for _, view := range []string{"view0", "view1"} {
-		if rows, err := srv.db.ScanTable(view, 0); err != nil || len(rows) != 100 {
+		if rows, err := srv.allItems(context.Background(), view); err != nil || len(rows) != 100 {
 			t.Errorf("%s has %d rows, error %v", view, len(rows), err)
 		}
 	}

@@ -10,6 +10,7 @@ import (
 
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 
 	"github.com/CefasDb/cefasdb/internal/server"
@@ -148,7 +149,8 @@ type itemStream struct {
 	items []*cefaspb.Item
 }
 
-func (*itemStream) Context() context.Context { return context.Background() }
+func (*itemStream) Context() context.Context    { return context.Background() }
+func (*itemStream) SetHeader(metadata.MD) error { return nil }
 func (s *itemStream) Send(item *cefaspb.Item) error {
 	s.items = append(s.items, item)
 	return nil

@@ -33,6 +33,12 @@ func newHandlers(t *testing.T) (*queryhttp.Handlers, *pebble.DB, *catalog.Catalo
 	}
 	reads := queryhttp.Reads{
 		Partition: func(_ context.Context, _ []byte, _ bool, do func(*pebble.DB) error) error { return do(db) },
+		Query: func(ctx context.Context, td types.TableDescriptor, pkVal, low, high types.AttributeValue, limit int, _ bool) ([]types.Item, error) {
+			if low.T == types.AttrNull && high.T == types.AttrNull {
+				return db.QueryByPKCtx(ctx, td.Name, td.KeySchema, pkVal, limit)
+			}
+			return db.QueryByPKRangeCtx(ctx, td.Name, td.KeySchema, pkVal, low, high, limit)
+		},
 		Spatial: func(_ context.Context, td types.TableDescriptor, idxName string, q pebble.SpatialQuery) ([]types.Item, error) {
 			return db.SpatialQueryItems(td, idxName, q)
 		},
@@ -322,6 +328,9 @@ func TestReadErrors(t *testing.T) {
 	failure := errors.New("disk failure")
 	h := queryhttp.New(cat, queryhttp.Reads{
 		Partition: func(context.Context, []byte, bool, func(*pebble.DB) error) error { return failure },
+		Query: func(context.Context, types.TableDescriptor, types.AttributeValue, types.AttributeValue, types.AttributeValue, int, bool) ([]types.Item, error) {
+			return nil, failure
+		},
 		Index: func(context.Context, types.TableDescriptor, string, types.AttributeValue, pebble.QueryOptions, bool) ([]types.Item, error) {
 			return nil, failure
 		},

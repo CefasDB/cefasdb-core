@@ -7,7 +7,6 @@ import (
 	"google.golang.org/grpc/status"
 
 	"github.com/CefasDb/cefasdb/internal/auth"
-	"github.com/CefasDb/cefasdb/internal/catalog"
 	"github.com/CefasDb/cefasdb/internal/tracing"
 	cefaspb "github.com/CefasDb/cefasdb/pkg/protocol"
 	"github.com/CefasDb/cefasdb/pkg/types"
@@ -33,12 +32,12 @@ func (s *GRPCServer) PauseMaterializedView(ctx context.Context, req *cefaspb.Pau
 	if err != nil {
 		return nil, mapStorageErr(err)
 	}
+	s.waitForPeers(ctx)
 	return &cefaspb.PauseMaterializedViewResponse{}, nil
 }
 
-// ResumeMaterializedView clears the paused flag. Status drops back
-// to active; the eager hook and scheduler resume. If the view fell
-// behind during the pause, an explicit Refresh closes the gap.
+// ResumeMaterializedView clears the paused flag. The scheduler resumes. An EAGER
+// view follows the writes again, and is rebuilt because of those that it missed.
 func (s *GRPCServer) ResumeMaterializedView(ctx context.Context, req *cefaspb.ResumeMaterializedViewRequest) (*cefaspb.ResumeMaterializedViewResponse, error) {
 	ctx, span := tracing.Tracer().Start(ctx, "ResumeMaterializedView")
 	defer span.End()
@@ -48,15 +47,10 @@ func (s *GRPCServer) ResumeMaterializedView(ctx context.Context, req *cefaspb.Re
 	if req.GetName() == "" {
 		return nil, status.Error(codes.InvalidArgument, "name required")
 	}
-	_, err := s.cat.ChangeView(req.GetName(), func(mv *types.MaterializedViewDescriptor) error {
-		if mv.Status != types.MVStatusPaused {
-			return catalog.NoChange
-		}
-		mv.Status = types.MVStatusActive
-		return nil
-	})
-	if err != nil {
+	if err := s.cat.ResumeView(req.GetName()); err != nil {
 		return nil, mapStorageErr(err)
 	}
+	s.waitForPeers(ctx)
+	s.buildNew(req.GetName())
 	return &cefaspb.ResumeMaterializedViewResponse{}, nil
 }

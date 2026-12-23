@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"math/rand/v2"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -130,9 +131,6 @@ func ownedOps() []ownedOp {
 		{"batch without a prior read", true, func(db *DB, td types.TableDescriptor, id string) error {
 			plain := types.TableDescriptor{Name: td.Name, KeySchema: td.KeySchema}
 			return db.BatchWriteItem(plain, []BatchOp{{Op: BatchOpPut, Item: movableRow(id, 0, 9)}})
-		}, nil},
-		{"local batch", true, func(db *DB, td types.TableDescriptor, id string) error {
-			return db.BatchWriteItemLocal(td, []BatchOp{{Op: BatchOpPut, Item: movableRow(id, 0, 9)}})
 		}, nil},
 		{"batch, only a check", false, func(db *DB, td types.TableDescriptor, id string) error {
 			return db.BatchWriteItemCheckedCtx(ctx, td, nil, []BatchCheck{{Key: key(id), Condition: "attribute_exists(id)"}})
@@ -498,20 +496,20 @@ func TestCopyAndDropRange(t *testing.T) {
 					}
 					return n
 				}
-				n, written, err := dst.CopyRange(ctx, src, td, rng)
+				n, written, err := dst.CopyRange(ctx, src, MovedTable{TableDescriptor: td}, rng)
 				if err != nil || n != inRange() || written != n {
 					t.Fatalf("first copy: %d rows, %d written, %v; want %d", n, written, err, inRange())
 				}
 				change(40)
-				n, written, err = dst.CopyRange(ctx, src, td, rng)
+				n, written, err = dst.CopyRange(ctx, src, MovedTable{TableDescriptor: td}, rng)
 				if err != nil || n != inRange() || written > 40 {
 					t.Fatalf("second copy: %d rows, %d written, %v; want %d", n, written, err, inRange())
 				}
-				if _, written, err = dst.CopyRange(ctx, src, td, rng); err != nil || written != 0 {
+				if _, written, err = dst.CopyRange(ctx, src, MovedTable{TableDescriptor: td}, rng); err != nil || written != 0 {
 					t.Fatalf("copy without changes: %d written, %v", written, err)
 				}
 				srcLog := log(src)
-				dropped, err := src.DropRange(ctx, td, rng)
+				dropped, err := src.DropRange(ctx, MovedTable{TableDescriptor: td}, rng)
 				if err != nil || dropped != inRange() {
 					t.Fatalf("dropped %d rows, %v; want %d", dropped, err, inRange())
 				}
@@ -585,7 +583,7 @@ func TestWatchFindsEveryChange(t *testing.T) {
 	watch := src.WatchRange(upperHalf)
 	defer watch.Stop()
 	for _, td := range tables {
-		_, _, err := dst.CopyRange(ctx, src, td, upperHalf)
+		_, _, err := dst.CopyRange(ctx, src, MovedTable{TableDescriptor: td}, upperHalf)
 		requireLockTestSuccess(t, err)
 	}
 	copyChanged := func() (n int64) {
@@ -603,7 +601,7 @@ func TestWatchFindsEveryChange(t *testing.T) {
 			byTable[table] = append(byTable[table], key)
 		}
 		for _, td := range tables {
-			written, err := dst.CopyRows(ctx, src, td, byTable[td.Name])
+			written, err := dst.CopyRows(ctx, src, MovedTable{TableDescriptor: td}, byTable[td.Name])
 			requireLockTestSuccess(t, err)
 			n += written
 		}
@@ -634,9 +632,10 @@ func TestWatchFindsEveryChange(t *testing.T) {
 	if caught == 0 {
 		t.Fatal("no write went on during the copy")
 	}
-	n, sum, err := from.Digest(ctx, tables)
+	moved := []MovedTable{{TableDescriptor: tables[0]}, {TableDescriptor: tables[1]}}
+	n, sum, err := from.Digest(ctx, moved)
 	requireLockTestSuccess(t, err)
-	n2, sum2, err := to.Digest(ctx, []types.TableDescriptor{tables[1], tables[0]})
+	n2, sum2, err := to.Digest(ctx, []MovedTable{moved[1], moved[0]})
 	if err != nil || n == 0 || n != n2 || sum != sum2 {
 		t.Fatalf("digest of the source %d/%x, of the destination %d/%x, %v", n, sum, n2, sum2, err)
 	}
@@ -653,7 +652,7 @@ func TestWatchFindsEveryChange(t *testing.T) {
 	// The rows of the lower half that the last batches wrote are not in dst. Drop
 	// them from src, so that both stores must have the same keys.
 	for _, td := range tables {
-		if _, err := src.DropRange(ctx, td, placement.TokenRange{End: 1 << 63}); err != nil {
+		if _, err := src.DropRange(ctx, MovedTable{TableDescriptor: td}, placement.TokenRange{End: 1 << 63}); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -764,10 +763,10 @@ func TestMoveRowWithoutAValidTTL(t *testing.T) {
 	id := idIn(true, 0)
 	requireLockTestSuccess(t, src.PutItemWith(td, types.Item{"id": streamS(id), "exp": streamS("never")}, PutOptions{}))
 	td.TTLAttribute = "exp"
-	if n, _, err := dst.CopyRange(context.Background(), src, td, upperHalf); err != nil || n != 1 {
+	if n, _, err := dst.CopyRange(context.Background(), src, MovedTable{TableDescriptor: td}, upperHalf); err != nil || n != 1 {
 		t.Fatalf("copied %d rows, %v", n, err)
 	}
-	if n, err := src.DropRange(context.Background(), td, upperHalf); err != nil || n != 1 {
+	if n, err := src.DropRange(context.Background(), MovedTable{TableDescriptor: td}, upperHalf); err != nil || n != 1 {
 		t.Fatalf("dropped %d rows, %v", n, err)
 	}
 	requireLockTestSuccess(t, dst.PutItemWith(td, types.Item{"id": streamS(id), "exp": streamN("5")}, PutOptions{}))
@@ -949,8 +948,14 @@ func (r *mergingReplicator) Replicate(repr []byte) error {
 func TestOnApply(t *testing.T) {
 	db := openChangeLogTestDB(t)
 	var one, several []string
-	watch := func(calls *[]string) func([][]byte) {
-		return func(keys [][]byte) { *calls = append(*calls, string(bytes.Join(keys, []byte(" ")))) }
+	watch := func(calls *[]string) func([]KeyChange) {
+		return func(changes []KeyChange) {
+			var out []string
+			for _, c := range changes {
+				out = append(out, fmt.Sprintf("%s=%s", c.Key, c.Value))
+			}
+			*calls = append(*calls, strings.Join(out, " "))
+		}
 	}
 	db.OnApply(watch(&one), []byte("cefas/watched"))
 	db.OnApply(watch(&several), []byte("cefas/watched"), []byte("cefas/dir/"))
@@ -962,16 +967,16 @@ func TestOnApply(t *testing.T) {
 		requireLockTestSuccess(t, db.ApplyCommittedBatch(b.Repr()))
 	}
 	apply(func(b *pebbledb.Batch) error { return b.Set([]byte("cefas/other"), nil, nil) })
-	apply(func(b *pebbledb.Batch) error { return b.Set([]byte("cefas/watched"), nil, nil) })
+	apply(func(b *pebbledb.Batch) error { return b.Set([]byte("cefas/watched"), []byte("1"), nil) })
 	apply(func(b *pebbledb.Batch) error {
-		return errors.Join(b.Set([]byte("cefas/dir/a"), nil, nil), b.Set([]byte("cefas/dirt"), nil, nil), b.Delete([]byte("cefas/dir/b"), nil))
+		return errors.Join(b.Set([]byte("cefas/dir/a"), []byte("2"), nil), b.Set([]byte("cefas/dirt"), nil, nil), b.Delete([]byte("cefas/dir/b"), nil))
 	})
 	db.StoreReplacing()
 	requireLockTestSuccess(t, db.StoreReplaced())
-	if want := []string{"cefas/watched", ""}; !slices.Equal(one, want) {
+	if want := []string{"cefas/watched=1", ""}; !slices.Equal(one, want) {
 		t.Errorf("one key: calls %q, want %q", one, want)
 	}
-	if want := []string{"cefas/watched", "cefas/dir/a cefas/dir/b", ""}; !slices.Equal(several, want) {
+	if want := []string{"cefas/watched=1", "cefas/dir/a=2 cefas/dir/b=", ""}; !slices.Equal(several, want) {
 		t.Errorf("several prefixes: calls %q, want %q", several, want)
 	}
 }
@@ -1032,7 +1037,7 @@ func TestReadsDuringAMove(t *testing.T) {
 			for i := range each { // one row at a time, to give the reads time
 				id := idIn(true, i)
 				token := storage.TokenForPK([]byte(id))
-				if _, err := db.DropRange(context.Background(), td, placement.TokenRange{Start: token, End: token + 1}); err != nil {
+				if _, err := db.DropRange(context.Background(), MovedTable{TableDescriptor: td}, placement.TokenRange{Start: token, End: token + 1}); err != nil {
 					t.Error(err)
 				}
 				time.Sleep(time.Millisecond)
