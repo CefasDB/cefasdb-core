@@ -329,6 +329,9 @@ type scan struct {
 func (d *DB) iterate(ctx context.Context, s scan, visit func(snap pebbledb.Reader, key, value []byte) (more bool, err error)) error {
 	d.reads.RLock()
 	defer d.reads.RUnlock()
+	if s.upper != nil && bytes.Compare(s.lower, s.upper) >= 0 {
+		return s.owner(d.own()) // a client can ask for that, but Pebble does not take it
+	}
 	var (
 		snap  pebbledb.Reader = d.db
 		it    *pebbledb.Iterator

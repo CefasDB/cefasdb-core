@@ -216,3 +216,43 @@ func TestCloseStopsReads(t *testing.T) {
 		}
 	}
 }
+
+// TestInvertedRange: a client may ask for the sort keys between 5 and 1. There are none,
+// but Pebble does not take such bounds: where one of its files has the deletion of a
+// table, a build with the race detector stops the process.
+func TestInvertedRange(t *testing.T) {
+	path := t.TempDir()
+	db, err := pebble.Open(pebble.Options{Path: path})
+	if err != nil {
+		t.Fatal(err)
+	}
+	td := loadEvents(t, db, "", numbered(9)...)
+	if err := db.DeleteTableData(td.Name); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if db, err = pebble.Open(pebble.Options{Path: path}); err != nil { // writes the log to a file
+		t.Fatal(err)
+	}
+	defer db.Close()
+	for _, desc := range []bool{false, true} {
+		for _, r := range []pebble.KeyRange{
+			{Low: sAttr("00005"), High: sAttr("00001"), Desc: desc},
+			{Low: sAttr("00005"), High: sAttr("00005"), Desc: desc},
+			{Low: sAttr("9"), Desc: desc},
+			{High: sAttr("0"), Desc: desc},
+		} {
+			for name, visit := range map[string]func(pebble.RowVisitor) error{
+				"table": func(v pebble.RowVisitor) error { return db.VisitPartition(td.Name, td.KeySchema, sAttr("a"), r, v) },
+				"index": func(v pebble.RowVisitor) error { return db.VisitGSI(td, "by_kind", sAttr("k"), r, v) },
+			} {
+				rows := 0
+				if err := visit(func(_, _ []byte) (bool, error) { rows++; return true, nil }); err != nil || rows > 0 {
+					t.Errorf("%s, %+v: %d rows, error %v", name, r, rows, err)
+				}
+			}
+		}
+	}
+}
