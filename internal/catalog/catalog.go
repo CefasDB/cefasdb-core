@@ -82,34 +82,36 @@ func New(db *pebble.DB) (*Catalog, error) {
 // loadEverything reads all the descriptors. If it fails, those that the catalog has
 // stay.
 func (c *Catalog) loadEverything() error {
-	clock, err := c.db.Get(storage.KeyCatalogClock()) // before the rest, which can be newer
-	if err != nil && !errors.Is(err, pebble.ErrNotFound) {
-		return fmt.Errorf("catalog clock: %w", err)
+	now := c.storeNow()
+	defer now.Close()
+	clock, err := readClock(now)
+	if err != nil {
+		return err
 	}
-	tables, err := c.readTablesFromStorage()
+	tables, err := loadAll(now, storage.PrefixCatalog, decodeTable)
 	if err != nil {
 		return fmt.Errorf("catalog load: %w", err)
 	}
-	views, err := loadAll(c.db, storage.PrefixMaterializedViews, decodeView)
+	views, err := loadAll(now, storage.PrefixMaterializedViews, decodeView)
 	if err != nil {
 		return fmt.Errorf("catalog view load: %w", err)
 	}
-	levels, err := loadAll(c.db, storage.PrefixServiceLevels, decodeServiceLevel)
+	levels, err := loadAll(now, storage.PrefixServiceLevels, decodeServiceLevel)
 	if err != nil {
 		return fmt.Errorf("catalog service-level load: %w", err)
 	}
-	indexes, err := loadAll(c.db, storage.PrefixGlobalIndexes, decodeGlobalIndex)
+	indexes, err := loadAll(now, storage.PrefixGlobalIndexes, decodeGlobalIndex)
 	if err != nil {
 		return fmt.Errorf("catalog global-index load: %w", err)
 	}
-	c.tables, c.views, c.serviceLevels, c.globalIndexes = tables, views, levels, indexes
-	c.clock = max(c.clock, decodeClock(clock))
+	c.tables, c.views, c.serviceLevels, c.globalIndexes, c.clock = tables, views, levels, indexes, clock
 	c.derived.Store(nil)
 	return nil
 }
 
-func loadAll[D any](db *pebble.DB, within func() (lower, upper []byte), decode func(raw []byte) (string, D, error)) (map[string]D, error) {
-	it, err := db.IterNow(within()) // reads in the lane wait for the lock that the caller has
+func loadAll[D any](from *pebbledb.Snapshot, within func() (lower, upper []byte), decode func(raw []byte) (string, D, error)) (map[string]D, error) {
+	lower, upper := within()
+	it, err := from.NewIter(&pebbledb.IterOptions{LowerBound: lower, UpperBound: upper})
 	if err != nil {
 		return nil, err
 	}
@@ -123,10 +125,6 @@ func loadAll[D any](db *pebble.DB, within func() (lower, upper []byte), decode f
 		all[name] = d
 	}
 	return all, it.Error()
-}
-
-func (c *Catalog) readTablesFromStorage() (map[string]types.TableDescriptor, error) {
-	return loadAll(c.db, storage.PrefixCatalog, decodeTable)
 }
 
 // Reload drops the in-memory cache and re-reads every descriptor from
@@ -296,13 +294,16 @@ func (c *Catalog) KeySchema(name string) (types.KeySchema, error) {
 
 // List returns descriptors of every known table.
 func (c *Catalog) List() []types.TableDescriptor {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if tables, err := c.readTablesFromStorage(); err == nil {
-		c.tables = tables
+	now := c.storeNow()
+	defer now.Close()
+	tables, err := loadAll(now, storage.PrefixCatalog, decodeTable)
+	if err != nil {
+		c.rlock()
+		defer c.mu.RUnlock()
+		tables = c.tables
 	}
-	out := make([]types.TableDescriptor, 0, len(c.tables))
-	for _, td := range c.tables {
+	out := make([]types.TableDescriptor, 0, len(tables))
+	for _, td := range tables {
 		out = append(out, domain.CloneTableDescriptor(td))
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })

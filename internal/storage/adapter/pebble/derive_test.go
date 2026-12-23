@@ -25,6 +25,7 @@ type testCatalog struct {
 	clock  uint64
 	tables []*derived.Table
 	asked  func()                 // called for each write
+	told   func()                 // called after that
 	table  *types.TableDescriptor // that writes ask for, if they do not know it as it is
 	gone   bool                   // there is no table
 }
@@ -35,19 +36,22 @@ func (c *testCatalog) set(clock uint64, tables ...*derived.Table) {
 	c.clock, c.tables = clock, tables
 }
 
-func (c *testCatalog) DerivedFrom(name string, keys types.KeySchema) (*types.TableDescriptor, []*derived.Table, error) {
+func (c *testCatalog) DerivedFrom(name string, keys types.KeySchema) (*types.TableDescriptor, []*derived.Table, uint64, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.asked != nil {
 		c.asked()
 	}
+	if c.told != nil {
+		defer c.told()
+	}
 	switch {
 	case c.gone:
-		return nil, nil, types.ErrTableNotFound
+		return nil, nil, c.clock, types.ErrTableNotFound
 	case c.table != nil:
-		return c.table, c.tables, nil
+		return c.table, c.tables, c.clock, nil
 	}
-	return &types.TableDescriptor{Name: name, KeySchema: keys}, c.tables, nil
+	return &types.TableDescriptor{Name: name, KeySchema: keys}, c.tables, c.clock, nil
 }
 
 func (c *testCatalog) drop(clock uint64) {
@@ -409,6 +413,29 @@ func TestNewLeaderWaitsForItsCatalog(t *testing.T) {
 	if err := db.NoteCatalog(); !errors.Is(err, ErrCatalogBehind) {
 		t.Errorf("NoteCatalog: error %v, want ErrCatalogBehind", err)
 	}
+}
+
+// TestAnswerOfAnOlderCatalog: the catalog goes back if its store does, and it can have the
+// last changes again a moment later. A write that has asked it in between must ask again.
+func TestAnswerOfAnOlderCatalog(t *testing.T) {
+	t.Parallel()
+	db, cat := openDeriving(t)
+	lead(db, 1)
+	tables := testDerived(types.Derivation{Created: 5, Generation: 5, Built: 5}, true)
+	cat.set(5, tables...)
+	putEvents(t, db, event("a", "o", "1"))
+	questions := 0
+	cat.asked = func() {
+		if questions++; questions == 1 {
+			cat.clock, cat.tables = 4, nil
+		}
+	}
+	cat.told = func() { cat.clock, cat.tables = 5, tables }
+	putEvents(t, db, event("b", "o", "2"))
+	if questions != 2 {
+		t.Errorf("the write asked %d times, want 2", questions)
+	}
+	wantAnswers(t, "after the write", db.Owned(), tables, "all a/1 b/2; newest b/2; totals 2:3; owners a/1 b/2")
 }
 
 // TestWaitForTheCatalogStopsNobodyElse writes several times on a leader whose catalog stays

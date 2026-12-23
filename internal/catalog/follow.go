@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -64,7 +65,10 @@ func (s *stale) add(changes []pebble.KeyChange) {
 func (s *stale) again(keys [][]byte, clock uint64) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.keys, s.clock = append(s.keys, keys...), max(s.clock, clock)
+	s.keys = append(s.keys, keys...)
+	if s.clock == 0 { // otherwise there was a change since then
+		s.clock = clock
+	}
 	s.some.Store(true)
 }
 
@@ -127,19 +131,21 @@ func (c *Catalog) catchUp() {
 		}
 		return
 	}
+	now := c.storeNow()
+	defer now.Close()
 	var failed [][]byte
 	for _, key := range keys {
 		var err error
 		switch {
 		case bytes.HasPrefix(key, prefix(storage.PrefixCatalog())):
-			err = reread(c.db, c.tables, key, storage.KeyCatalog, decodeTable)
+			err = reread(now, c.tables, key, storage.KeyCatalog, decodeTable)
 		case bytes.HasPrefix(key, prefix(storage.PrefixMaterializedViews())):
-			err = reread(c.db, c.views, key, storage.KeyMaterializedView, decodeView)
+			err = reread(now, c.views, key, storage.KeyMaterializedView, decodeView)
 		case bytes.HasPrefix(key, prefix(storage.PrefixGlobalIndexes())):
-			err = reread(c.db, c.globalIndexes, key, storage.KeyGlobalIndex, decodeGlobalIndex)
+			err = reread(now, c.globalIndexes, key, storage.KeyGlobalIndex, decodeGlobalIndex)
 		default:
 			var name string
-			if name, err = rereadNamed(c.db, c.serviceLevels, key, storage.KeyServiceLevel, decodeServiceLevel); name != "" {
+			if name, err = rereadNamed(now, c.serviceLevels, key, storage.KeyServiceLevel, decodeServiceLevel); name != "" {
 				c.notifyServiceLevelChanged(name)
 			}
 		}
@@ -147,11 +153,34 @@ func (c *Catalog) catchUp() {
 			failed = append(failed, key)
 		}
 	}
-	if len(failed) > 0 {
+	at, err := readClock(now)
+	if err != nil || len(failed) > 0 {
 		c.stale.again(failed, clock)
 		return
 	}
-	c.clock = max(c.clock, clock)
+	if clock > 0 {
+		// The store can already have a later change, whose keys come next time. Or it went
+		// back, because a start applies the log again, or a snapshot does not have changes
+		// that the cluster has lost.
+		c.clock = min(clock, at)
+	}
+}
+
+// storeNow returns the store as it is now, which the caller must close. Whoever reads
+// several descriptors, or the clock with them, needs them as of one moment. It does not
+// use the lane for reads, where a read can wait for the lock of the catalog.
+func (c *Catalog) storeNow() *pebbledb.Snapshot { return c.db.Raw().NewSnapshot() }
+
+func readClock(from *pebbledb.Snapshot) (clock uint64, err error) {
+	raw, closer, err := from.Get(storage.KeyCatalogClock())
+	if errors.Is(err, pebble.ErrNotFound) {
+		return 0, nil
+	}
+	if err != nil {
+		return 0, fmt.Errorf("catalog clock: %w", err)
+	}
+	defer closer.Close()
+	return decodeClock(raw), nil
 }
 
 func decodeClock(raw []byte) uint64 {
@@ -187,20 +216,21 @@ func (c *Catalog) commitOne(key, descriptor []byte) error {
 	return c.commit(b, c.next())
 }
 
-func reread[D any](db *pebble.DB, known map[string]D, key []byte, keyOf func(name string) []byte, decode func(raw []byte) (string, D, error)) error {
-	_, err := rereadNamed(db, known, key, keyOf, decode)
+func reread[D any](from *pebbledb.Snapshot, known map[string]D, key []byte, keyOf func(name string) []byte, decode func(raw []byte) (string, D, error)) error {
+	_, err := rereadNamed(from, known, key, keyOf, decode)
 	return err
 }
 
 // rereadNamed makes the known descriptor with a key the same as the stored one, and
 // returns its name. A descriptor that cannot be decoded is not known: who asks for it
 // gets the error.
-func rereadNamed[D any](db *pebble.DB, known map[string]D, key []byte, keyOf func(name string) []byte, decode func(raw []byte) (string, D, error)) (name string, err error) {
-	raw, err := db.Get(key)
+func rereadNamed[D any](from *pebbledb.Snapshot, known map[string]D, key []byte, keyOf func(name string) []byte, decode func(raw []byte) (string, D, error)) (name string, err error) {
+	raw, closer, err := from.Get(key)
 	if err != nil && !errors.Is(err, pebble.ErrNotFound) {
 		return "", err
 	}
 	if err == nil {
+		defer closer.Close()
 		if name, d, err := decode(raw); err == nil {
 			known[name] = d
 			return name, nil

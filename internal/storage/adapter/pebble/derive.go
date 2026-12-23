@@ -28,10 +28,11 @@ import (
 type DerivedTables interface {
 	// DerivedFrom returns those that follow the writes of a table, and the table as it is
 	// now. It is cheap. It fails if there is no such table, or now one with other keys, or
-	// if it is a derived one itself, since nobody else writes its rows.
-	DerivedFrom(table string, keys types.KeySchema) (*types.TableDescriptor, []*derived.Table, error)
-	// Clock returns a number that grows with every change of the catalog. DerivedFrom
-	// already knows the changes up to it. It is cheap too.
+	// if it is a derived one itself, since nobody else writes its rows. The answer, also an
+	// error, knows all changes of the catalog up to the clock.
+	DerivedFrom(table string, keys types.KeySchema) (td *types.TableDescriptor, all []*derived.Table, clock uint64, err error)
+	// Clock returns the clock that DerivedFrom has now, a number that grows with every
+	// change of the catalog. It is cheap too.
 	Clock() uint64
 }
 
@@ -61,41 +62,39 @@ const catalogWait = 5 * time.Second
 // earlier one, whose rows it would not know how to change. The catalog follows the log of
 // another shard, so it can be behind. Therefore a leader notes the clock of its catalog in
 // the log of the shard before it writes rows, and first waits for its own catalog to have
-// what is there. noted is true if there was nothing to do, as is usual.
-func (d *DB) noteCatalog(term uint64) (noted bool, err error) {
+// what is there. Usually there is nothing to do: see hasNoted.
+func (d *DB) noteCatalog(term uint64) error {
 	from := d.derive.from.Load()
-	if from == nil || d.repl == nil {
-		return true, nil
-	}
-	has := func() (clock uint64, ok bool) {
-		clock = (*from).Clock()
-		n := d.derive.noted.Load()
-		return clock, n != nil && *n == notedClock{term, clock}
-	}
-	if _, ok := has(); ok {
-		return true, nil
+	if from == nil || d.hasNoted(term, (*from).Clock()) {
+		return nil
 	}
 	if err := d.waitForCatalog(*from); err != nil {
-		return false, err
+		return err
 	}
 	d.derive.noting.Lock()
 	defer d.derive.noting.Unlock()
-	clock, ok := has()
-	if ok {
-		return false, nil
+	clock := (*from).Clock()
+	if d.hasNoted(term, clock) {
+		return nil
 	}
 	switch need, err := d.notedClock(); {
 	case err != nil:
-		return false, err
+		return err
 	case clock < need:
-		return false, catalogBehind(clock, need)
+		return catalogBehind(clock, need)
 	case clock > need:
 		if err := d.SetInTerm(storage.KeyCatalogKnown(), binary.BigEndian.AppendUint64(nil, clock), term); err != nil {
-			return false, err
+			return err
 		}
 	}
 	d.derive.noted.Store(&notedClock{term, clock})
-	return false, nil
+	return nil
+}
+
+// hasNoted says whether this leader may write rows as a catalog with this clock knows them.
+func (d *DB) hasNoted(term, clock uint64) bool {
+	n := d.derive.noted.Load()
+	return d.repl == nil || n != nil && *n == notedClock{term, clock}
 }
 
 func catalogBehind(clock, need uint64) error {
@@ -138,7 +137,7 @@ func (d *DB) notedClock() (uint64, error) {
 func (d *DB) NoteCatalog() error {
 	term, err := d.LeadTerm()
 	if err == nil {
-		_, err = d.noteCatalog(term)
+		err = d.noteCatalog(term)
 	}
 	return err
 }
@@ -153,10 +152,11 @@ func (w *rowWrite) follow(td types.TableDescriptor) error {
 		return nil
 	}
 	for {
-		now, tables, err := (*from).DerivedFrom(td.Name, td.KeySchema)
-		if noted, err := w.d.noteCatalog(w.term); err != nil {
-			return err
-		} else if !noted {
+		now, tables, clock, err := (*from).DerivedFrom(td.Name, td.KeySchema)
+		if !w.d.hasNoted(w.term, clock) {
+			if err := w.d.noteCatalog(w.term); err != nil {
+				return err
+			}
 			continue
 		}
 		if err != nil {
@@ -233,7 +233,7 @@ func (d *DB) lockRows(td types.TableDescriptor, keys [][]byte) (w rowWrite, err 
 func (d *DB) beginWrite() (w rowWrite, err error) {
 	w.d = d
 	if w.term, err = d.LeadTerm(); err == nil {
-		_, err = d.noteCatalog(w.term)
+		err = d.noteCatalog(w.term)
 	}
 	return w, err
 }
@@ -564,7 +564,7 @@ func (r PartReader) BuildDerived(ctx context.Context, t *derived.Table) (rows in
 		return 0, err
 	}
 	// Later leaders must know the table: it will have all its rows.
-	if _, err := d.noteCatalog(term); err != nil {
+	if err := d.noteCatalog(term); err != nil {
 		return 0, err
 	}
 	job := derivedJob{d, t, term}
@@ -785,7 +785,7 @@ func (r PartReader) ClearDropped(table string, used func() bool) error {
 	}
 	// If an earlier leader wrote rows of a new table, this node knows that table now. And
 	// the later ones know of the drop.
-	if _, err := d.noteCatalog(term); err != nil {
+	if err := d.noteCatalog(term); err != nil {
 		return err
 	}
 	d.waitForWrites() // some may not know of the drop

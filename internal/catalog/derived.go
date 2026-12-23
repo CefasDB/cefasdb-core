@@ -94,19 +94,19 @@ func (c *Catalog) DerivedTables() (all []*derived.Table) {
 }
 
 // DerivedFrom makes the catalog the pebble.DerivedTables of the stores.
-func (c *Catalog) DerivedFrom(table string, keys types.KeySchema) (*types.TableDescriptor, []*derived.Table, error) {
+func (c *Catalog) DerivedFrom(table string, keys types.KeySchema) (*types.TableDescriptor, []*derived.Table, uint64, error) {
 	all := c.derivedTables()
 	if t, ok := all.byName[table]; ok {
-		return nil, nil, fmt.Errorf("%s: %w", t, types.ErrDerivedTable)
+		return nil, nil, all.clock, fmt.Errorf("%s: %w", t, types.ErrDerivedTable)
 	}
 	td := all.tables[table]
 	if td == nil {
-		return nil, nil, fmt.Errorf("%w: %s", types.ErrTableNotFound, table)
+		return nil, nil, all.clock, fmt.Errorf("%w: %s", types.ErrTableNotFound, table)
 	}
 	if !sameKeys(td.KeySchema, keys) { // it was dropped, and there is another one now
-		return nil, nil, fmt.Errorf("%w: table %q has other keys now", pebble.ErrCatalogBehind, table)
+		return nil, nil, all.clock, fmt.Errorf("%w: table %q has other keys now", pebble.ErrCatalogBehind, table)
 	}
-	return td, all.live[table], nil
+	return td, all.live[table], all.clock, nil
 }
 
 // sameKeys reports whether a row has the same key in two tables.
@@ -144,7 +144,8 @@ func (c *Catalog) tellDerivedCreated(name string) {
 }
 
 // Clock returns a number that grows with every change of a table, a view or a global
-// index. The catalog knows all changes up to it, and maybe later ones.
+// index. The catalog knows all changes up to it, and maybe later ones. If the store goes
+// back, so does the clock.
 func (c *Catalog) Clock() uint64 { return c.derivedTables().clock }
 
 // derivation returns that of a new view or index. One that is not readable is like those

@@ -1,10 +1,12 @@
 package catalog_test
 
 import (
+	"cmp"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"maps"
+	"math"
 	"math/rand/v2"
 	"regexp"
 	"slices"
@@ -82,10 +84,18 @@ func (n *replica) Replicate(repr []byte) error {
 
 func (n *replica) Barrier(time.Duration) error { return n.catchUp() }
 
-func (n *replica) catchUp() error {
+func (n *replica) catchUp() error { return n.apply(-1, math.MaxInt) }
+
+// apply applies the next entries of the log, at most as many as told. again is the first of
+// them if it was applied before, as when a node starts again, or -1.
+func (n *replica) apply(again, entries int) error {
 	n.of.mu.Lock()
 	defer n.of.mu.Unlock()
-	for ; n.applied < len(n.of.log); n.applied++ {
+	if again >= 0 {
+		n.applied = min(n.applied, again)
+	}
+	for ; n.applied < len(n.of.log) && entries > 0; n.applied++ {
+		entries--
 		if err := n.db.ApplyCommittedBatch(n.of.log[n.applied], nil); err != nil {
 			return err
 		}
@@ -328,11 +338,15 @@ func TestEveryNodeSeesEveryChange(t *testing.T) {
 					mu.Unlock()
 					for _, node := range r.nodes {
 						if node != leader {
-							switch random.IntN(6) {
+							switch random.IntN(8) {
 							case 0:
-								node.install(t, leader)
+								node.install(t, r.nodes[random.IntN(len(r.nodes))]) // it can go back
 							case 1:
 								if err := node.catchUp(); err != nil {
+									t.Fatal(err)
+								}
+							case 2:
+								if err := node.apply(random.IntN(node.applied+1), random.IntN(20)); err != nil {
 									t.Fatal(err)
 								}
 							default: // it falls behind
@@ -370,6 +384,95 @@ func reread(t *testing.T, db *pebble.DB) *catalog.Catalog {
 		t.Fatal(err)
 	}
 	return c
+}
+
+// TestClockIsNotAhead reads two tables while their node applies changes: new ones, or those
+// of its log again, as after some starts. What the catalog answers can be newer than its
+// clock says, but not older: a write that needs the last change waits for the clock.
+func TestClockIsNotAhead(t *testing.T) {
+	keys := types.KeySchema{PK: "id"}
+	tables := ddlNames[:2]
+	type answer struct {
+		clock   uint64
+		version int // of the table
+	}
+	version := func(td *types.TableDescriptor) (v int) {
+		_, _ = fmt.Sscanf(td.TTLAttribute, "ttl%d", &v)
+		return v
+	}
+	for name, again := range map[string]bool{"new changes": false, "the log again": true} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			r := openReplicas(t, 2)
+			leader, node := r.nodes[0], r.nodes[1]
+			for _, name := range tables {
+				if err := leader.cat.Create(types.TableDescriptor{Name: name, KeySchema: keys}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			changes := map[string][]answer{}
+			change := func(v int) {
+				name := tables[v%2]
+				if err := ddl["change table"](leader.cat, name, "", v); err != nil {
+					t.Error(err)
+				}
+				changes[name] = append(changes[name], answer{leader.cat.Clock(), v})
+			}
+			for v := 1; v <= 12; v++ {
+				change(v)
+			}
+			if err := node.catchUp(); err != nil {
+				t.Fatal(err)
+			}
+
+			var stop atomic.Bool
+			var wg sync.WaitGroup
+			wg.Go(func() {
+				for n := 13; !stop.Load(); n++ {
+					first := 0
+					if !again {
+						change(n)
+						first = -1
+					} else if n%2 == 0 { // then the catalog reads everything again
+						if err := node.db.StoreReplaced(); err != nil {
+							t.Error(err)
+						}
+					}
+					if err := node.apply(first, math.MaxInt); err != nil {
+						t.Error(err)
+					}
+				}
+			})
+			wg.Go(func() {
+				for !stop.Load() {
+					node.cat.List()
+				}
+			})
+			answers := map[string]map[answer]bool{tables[0]: {}, tables[1]: {}}
+			for until := time.Now().Add(time.Second); time.Now().Before(until); {
+				for _, name := range tables {
+					td, _, clock, err := node.cat.DerivedFrom(name, keys)
+					if err != nil {
+						t.Fatal(err)
+					}
+					answers[name][answer{clock, version(td)}] = true
+				}
+			}
+			stop.Store(true)
+			wg.Wait()
+			for name, got := range answers {
+				for a := range got {
+					i, _ := slices.BinarySearchFunc(changes[name], a.clock+1, func(c answer, clock uint64) int { return cmp.Compare(c.clock, clock) })
+					if i > 0 && a.version < changes[name][i-1].version {
+						t.Errorf("table %s has version %d, and had %d at the time of the clock", name, a.version, changes[name][i-1].version)
+					}
+				}
+				if len(got) < 5 {
+					t.Errorf("only %d different answers for table %s", len(got), name)
+				}
+			}
+		})
+	}
 }
 
 // TestReadersDuringChanges reads descriptors on every node while the leader changes
