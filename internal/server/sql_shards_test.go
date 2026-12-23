@@ -215,7 +215,7 @@ func randomSQL(rng *rand.Rand) (stmt string, write, ordered bool) {
 	case 7:
 		return "SELECT " + columns + " FROM events USE INDEX (by_status) WHERE status = '" + status + "'" + pick("", " AND seq < '6'", " AND note = 'n1'") + order, false, true
 	case 8:
-		return "SELECT " + pick("*", "COUNT(*)") + " FROM events USE INDEX (by_note) WHERE note = '" + note + "'" + pick("", " AND seq >= '2'") + order, false, true
+		return "SELECT " + columns + " FROM events USE INDEX (by_note) WHERE note = '" + note + "'" + pick("", " AND seq >= '2'", " AND status = 'open'") + order, false, true
 	}
 	return pick(
 		"SELECT * FROM events ALLOW SCAN LIMIT 1000",
@@ -465,7 +465,10 @@ func TestSQLWithShardsOnOtherNodes(t *testing.T) {
 		_, err := leader.server.CreateTable(ctx, &cefaspb.CreateTableRequest{Descriptor_: &cefaspb.TableDescriptor{
 			Name:      "events",
 			KeySchema: &cefaspb.KeySchema{Pk: "id"},
-			Gsis:      []*cefaspb.GSIDescriptor{{Name: "by_status", KeySchema: &cefaspb.KeySchema{Pk: "status"}}},
+			Gsis: []*cefaspb.GSIDescriptor{
+				{Name: "by_status", KeySchema: &cefaspb.KeySchema{Pk: "status"}},
+				{Name: "ids", KeySchema: &cefaspb.KeySchema{Pk: "status"}, Projection: &cefaspb.IndexProjection{Mode: "INCLUDE", Include: []string{"id"}}},
+			},
 		}})
 		return err
 	})
@@ -521,6 +524,10 @@ func TestSQLWithShardsOnOtherNodes(t *testing.T) {
 			got, err = sql(node, "SELECT COUNT(*) FROM events USE INDEX (by_status) WHERE status = 'open'")
 			if err != nil || got.GetAffectedRows() != rows {
 				t.Errorf("%s, %s: an index query counts %d rows (error: %v), want %d", when, node.id, got.GetAffectedRows(), err, rows)
+			}
+			got, err = sql(node, "SELECT COUNT(*) FROM events USE INDEX (ids) WHERE status = 'open' AND status <> 'late'")
+			if err != nil || got.GetAffectedRows() != rows {
+				t.Errorf("%s, %s: a query with a filter that the index lacks an attribute for counts %d rows (error: %v), want %d", when, node.id, got.GetAffectedRows(), err, rows)
 			}
 			found, unavailable := 0, 0
 			for i := range rows {

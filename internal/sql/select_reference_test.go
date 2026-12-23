@@ -20,7 +20,7 @@ import (
 // prefixes of others, in order.
 func TestSelectMatchesReference(t *testing.T) {
 	for _, source := range []string{
-		"disk", "memory", "colliding partitions", "index", "scan",
+		"disk", "memory", "colliding partitions", "index", "few columns in an index", "scan",
 		"ordered numbers", "ordered numbers in memory", "ordered numbers in an index", "ordered numbers of a scan",
 		"ordered texts", "ordered texts in memory", "ordered texts in an index", "ordered texts of a scan",
 	} {
@@ -33,13 +33,16 @@ func TestSelectMatchesReference(t *testing.T) {
 			pick := func(options ...string) string { return options[rng.Intn(len(options))] }
 			ordered := strings.HasPrefix(source, "ordered")
 			td := types.TableDescriptor{Name: "ev", KeySchema: types.KeySchema{PK: "u", SK: "ts", Ordered: ordered}}
-			from, scan := "ev", strings.HasSuffix(source, "scan")
+			from, scan, few := "ev", strings.HasSuffix(source, "scan"), strings.HasPrefix(source, "few")
 			switch {
 			case strings.HasSuffix(source, "memory"):
 				td.StorageClass = types.StorageClassMemory
 			case strings.HasSuffix(source, "index"):
 				td.KeySchema = types.KeySchema{PK: "id", Ordered: ordered}
 				td.GSIs = []types.GSIDescriptor{{Name: "ix", KeySchema: types.KeySchema{PK: "u", SK: "ts"}}}
+				if few { // SELECT * has only those
+					td.GSIs[0].Projection = types.IndexProjection{Mode: "INCLUDE", Include: []string{"n", "id"}}
+				}
 				from = "ev USE INDEX (ix)"
 			case scan:
 				from = "ev ALLOW SCAN"
@@ -101,7 +104,7 @@ func TestSelectMatchesReference(t *testing.T) {
 						ts()+" "+pick("=", "<>", "<", "<=", ">", ">=")+" ts",
 						"ts BETWEEN "+ts()+" AND "+ts(),
 						"begins_with(ts, "+quoted(pick(prefixes...))+")",
-						"st = 'x'", "NOT st = 'x'", "n > 10", "(st = 'x' OR n < 5)", "size(st) = 1",
+						"st = 'x'", "NOT st = 'x'", "n > 10", "(st = 'x' OR n < 5)", "size(st) = 1", "st BETWEEN 'x' AND 'y'", "'y' >= st",
 						"attribute_exists(n)", "attribute_not_exists(n)", "st <> 'x'", "u = 'a'"))
 				}
 				rng.Shuffle(len(where), func(i, j int) { where[i], where[j] = where[j], where[i] })
@@ -133,6 +136,9 @@ func TestSelectMatchesReference(t *testing.T) {
 					if err != nil {
 						t.Fatalf("%s: %v", query, err)
 					}
+					if ok && few && whole {
+						row = types.Item{"n": row["n"]}
+					}
 					if ok {
 						want = append(want, shown(row))
 					}
@@ -161,7 +167,7 @@ func TestSelectMatchesReference(t *testing.T) {
 				}
 				var got []string
 				for _, row := range res.Rows {
-					if _, ok := row["st"]; ok != whole {
+					if _, ok := row["st"]; ok != (whole && !few) {
 						t.Fatalf("%s returned the columns of %v", query, row)
 					}
 					got = append(got, shown(row))

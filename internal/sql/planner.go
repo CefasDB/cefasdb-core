@@ -289,6 +289,7 @@ func planSelect(s *SelectStmt, cat Catalog) (Plan, error) {
 	// GSI / primary range path.
 	pkAttr := td.KeySchema.PK
 	skAttr := td.KeySchema.SK
+	var projection types.IndexProjection
 	if s.IndexName != "" {
 		// Index attribute resolution. The GSI declaration tells us
 		// which attribute to look for in the WHERE clause.
@@ -298,6 +299,7 @@ func planSelect(s *SelectStmt, cat Catalog) (Plan, error) {
 		}
 		pkAttr = gsi.KeySchema.PK
 		skAttr = gsi.KeySchema.SK
+		projection = gsi.Projection
 	}
 
 	pkVal, keys, postFilter, err := extractAccessPath(s.Where, pkAttr, skAttr, td.KeySchema.Ordered)
@@ -319,13 +321,22 @@ func planSelect(s *SelectStmt, cat Catalog) (Plan, error) {
 		return nil, fmt.Errorf("ORDER BY %q is not supported: only the sort key %q orders this query", s.OrderBy, skAttr)
 	}
 
+	columns := s.Columns
+	if projection.Mode == "INCLUDE" {
+		has := func(name string) bool { return slices.Contains(projection.Include, name) }
+		lacks := func(name string) bool { return !has(name) }
+		if keys.Whole = slices.ContainsFunc(columns, lacks) || !readsOnly(postFilter, has); keys.Whole && len(columns) == 0 {
+			columns = projection.Include // SELECT * has what the index has
+		}
+	}
+
 	return &PlanQuery{
 		Table:      s.Table,
 		IndexName:  s.IndexName,
 		PKValue:    pkVal,
 		Keys:       keys,
 		Limit:      s.Limit, // 0 is unlimited
-		Project:    s.Columns,
+		Project:    columns,
 		OrderDesc:  s.OrderDesc,
 		Descriptor: td,
 		PostFilter: postFilter,
@@ -647,6 +658,25 @@ func extractAccessPath(where Expr, pkAttr, skAttr string, ordered bool) (pkVal t
 	}
 	postFilter = joinAnd(residual)
 	return
+}
+
+// readsOnly reports whether has accepts every column that an expression reads.
+func readsOnly(e Expr, has func(column string) bool) bool {
+	switch n := e.(type) {
+	case nil, *Literal:
+		return true
+	case *ColumnRef:
+		return has(n.Name)
+	case *BinaryExpr:
+		return readsOnly(n.Left, has) && readsOnly(n.Right, has)
+	case *NotExpr:
+		return readsOnly(n.Inner, has)
+	case *BetweenExpr:
+		return readsOnly(n.Value, has) && readsOnly(n.Lo, has) && readsOnly(n.Hi, has)
+	case *FuncCall:
+		return !slices.ContainsFunc(n.Args, func(arg Expr) bool { return !readsOnly(arg, has) })
+	}
+	return false
 }
 
 // columnComparison splits `column op literal`. For `literal op column` it

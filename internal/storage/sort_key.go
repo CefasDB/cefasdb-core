@@ -58,6 +58,9 @@ type KeyRange struct {
 	// Limit, if not 0, is about how many rows the reader takes. A read of several shards
 	// gets few more from them.
 	Limit int
+	// Whole, in a read of a GSI partition, asks for rows with all their attributes, also
+	// those that the index does not have. That costs one Get for each.
+	Whole bool
 }
 
 // Bounded reports whether the range has an end.

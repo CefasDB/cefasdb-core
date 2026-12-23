@@ -634,7 +634,7 @@ func (d *DB) QueryByLSICtx(ctx context.Context, td types.TableDescriptor, idxNam
 	partition, _ := storage.PrefixPrimaryByPK(td.Name, pkBytes)
 	owner := func(before owned) error { return d.checkOwner(before, partition) }
 	return collectRows(opts.Limit, func(visit RowVisitor) error {
-		return d.visitIndexCtx(ctx, td, scan{lower: lower, upper: upper, owner: owner}, nil, match, visit)
+		return d.visitIndexCtx(ctx, td, scan{lower: lower, upper: upper, owner: owner}, false, nil, match, visit)
 	})
 }
 

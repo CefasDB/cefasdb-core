@@ -1682,6 +1682,7 @@ message ReadPartRequest {
   bool           strong     = 12; // with every earlier write: UNAVAILABLE unless the node leads the shard
   bool           gsi_exclude_low  = 13;
   bool           gsi_include_high = 14;
+  bool           gsi_whole_rows   = 15; // with the attributes that the GSI does not have
 }
 
 message ReadPartResponse {

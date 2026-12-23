@@ -147,8 +147,8 @@ func (d *DB) EachGSIPart(ctx context.Context, read func(context.Context, GSIRead
 }
 
 // VisitGSI streams the rows of one GSI partition in index sort key order.
-// INCLUDE / ALL projections give the projected row; KEYS_ONLY costs one Get
-// of the primary row per entry.
+// INCLUDE / ALL projections give the projected row; KEYS_ONLY, and r.Whole with
+// INCLUDE, cost one Get of the primary row per entry.
 func (d *DB) VisitGSI(td types.TableDescriptor, idxName string, gsiPKVal types.AttributeValue, r KeyRange, visit RowVisitor) error {
 	return d.Owned().VisitGSICtx(context.Background(), td, idxName, gsiPKVal, r, visit)
 }
@@ -215,7 +215,7 @@ func (p PartReader) VisitGSICtx(ctx context.Context, td types.TableDescriptor, i
 	case r.After != nil:
 		lower = append(bytes.Clone(r.After), 0)
 	}
-	return d.visitIndexCtx(ctx, td, scan{lower: lower, upper: upper, desc: r.Desc, owner: owner}, inRange, match, visit)
+	return d.visitIndexCtx(ctx, td, scan{lower: lower, upper: upper, desc: r.Desc, owner: owner}, r.Whole, inRange, match, visit)
 }
 
 // indexMatch says whether the row that an index entry points to is one of those
@@ -224,10 +224,11 @@ type indexMatch func(snap pebbledb.Reader, ptrPK, ptrSK, row []byte) (bool, erro
 
 // visitIndexCtx streams the rows that the index entries of a scan point to, as
 // one snapshot has both. INCLUDE / ALL pointers avoid the dereference Get by
-// carrying the projected row. inRange, when set, sees each index key before that
-// Get. match drops the entries that a hashed index bucket shares with another
-// partition; it gets the pointer's primary PK/SK bytes and the row.
-func (d *DB) visitIndexCtx(ctx context.Context, td types.TableDescriptor, s scan, inRange func(key []byte) bool, match indexMatch, visit RowVisitor) error {
+// carrying the projected row, unless the caller wants whole rows. inRange, when set,
+// sees each index key before that Get. match drops the entries that a hashed index
+// bucket shares with another partition; it gets the pointer's primary PK/SK bytes
+// and the row.
+func (d *DB) visitIndexCtx(ctx context.Context, td types.TableDescriptor, s scan, whole bool, inRange func(key []byte) bool, match indexMatch, visit RowVisitor) error {
 	s.gets = true
 	return d.iterate(ctx, s, func(snap pebbledb.Reader, key, value []byte) (bool, error) {
 		if inRange != nil && !inRange(key) {
@@ -253,7 +254,7 @@ func (d *DB) visitIndexCtx(ctx context.Context, td types.TableDescriptor, s scan
 				return true, nil
 			}
 		}
-		if mode == "KEYS_ONLY" {
+		if mode == "KEYS_ONLY" || whole && mode != "ALL" {
 			row, err = d.getFrom(snap, storage.KeyPrimary(td.Name, pk, sk))
 			if errors.Is(err, ErrNotFound) {
 				return true, nil

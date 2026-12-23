@@ -14967,6 +14967,7 @@ type ReadPartRequest struct {
 	Strong         bool                   `protobuf:"varint,12,opt,name=strong,proto3" json:"strong,omitempty"` // with every earlier write: UNAVAILABLE unless the node leads the shard
 	GsiExcludeLow  bool                   `protobuf:"varint,13,opt,name=gsi_exclude_low,json=gsiExcludeLow,proto3" json:"gsi_exclude_low,omitempty"`
 	GsiIncludeHigh bool                   `protobuf:"varint,14,opt,name=gsi_include_high,json=gsiIncludeHigh,proto3" json:"gsi_include_high,omitempty"`
+	GsiWholeRows   bool                   `protobuf:"varint,15,opt,name=gsi_whole_rows,json=gsiWholeRows,proto3" json:"gsi_whole_rows,omitempty"` // with the attributes that the GSI does not have
 	unknownFields  protoimpl.UnknownFields
 	sizeCache      protoimpl.SizeCache
 }
@@ -15095,6 +15096,13 @@ func (x *ReadPartRequest) GetGsiExcludeLow() bool {
 func (x *ReadPartRequest) GetGsiIncludeHigh() bool {
 	if x != nil {
 		return x.GsiIncludeHigh
+	}
+	return false
+}
+
+func (x *ReadPartRequest) GetGsiWholeRows() bool {
+	if x != nil {
+		return x.GsiWholeRows
 	}
 	return false
 }
@@ -16757,7 +16765,7 @@ const file_cefas_proto_rawDesc = "" +
 	"\x02sk\x18\x02 \x01(\tR\x02sk\x129\n" +
 	"\n" +
 	"projection\x18\x03 \x01(\v2\x19.cefas.v1.IndexProjectionR\n" +
-	"projection\"\xd6\x03\n" +
+	"projection\"\xfc\x03\n" +
 	"\x0fReadPartRequest\x12\x19\n" +
 	"\bshard_id\x18\x01 \x01(\rR\ashardId\x12\x14\n" +
 	"\x05table\x18\x02 \x01(\tR\x05table\x12\x10\n" +
@@ -16775,7 +16783,8 @@ const file_cefas_proto_rawDesc = "" +
 	"\x05limit\x18\v \x01(\x05R\x05limit\x12\x16\n" +
 	"\x06strong\x18\f \x01(\bR\x06strong\x12&\n" +
 	"\x0fgsi_exclude_low\x18\r \x01(\bR\rgsiExcludeLow\x12(\n" +
-	"\x10gsi_include_high\x18\x0e \x01(\bR\x0egsiIncludeHigh\"M\n" +
+	"\x10gsi_include_high\x18\x0e \x01(\bR\x0egsiIncludeHigh\x12$\n" +
+	"\x0egsi_whole_rows\x18\x0f \x01(\bR\fgsiWholeRows\"M\n" +
 	"\x10ReadPartResponse\x12%\n" +
 	"\x04rows\x18\x01 \x03(\v2\x11.cefas.v1.PartRowR\x04rows\x12\x12\n" +
 	"\x04more\x18\x02 \x01(\bR\x04more\"A\n" +
