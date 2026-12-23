@@ -240,11 +240,10 @@ func (s *GRPCServer) UpdateTimeToLive(ctx context.Context, req *cefaspb.UpdateTi
 	if spec == nil {
 		return nil, status.Error(codes.InvalidArgument, "TimeToLiveSpecification required")
 	}
-	defer s.lockTables()()
 	if spec.GetEnabled() && spec.GetAttributeName() == "" {
 		return nil, status.Error(codes.InvalidArgument, "attribute_name required when enabling TTL")
 	}
-	td, err := s.cat.ChangeTable(req.GetTableName(), func(td *types.TableDescriptor) error {
+	td, err := s.changeTable(ctx, req.GetTableName(), func(td *types.TableDescriptor) error {
 		td.TTLAttribute = ""
 		if spec.GetEnabled() {
 			td.TTLAttribute = spec.GetAttributeName()
@@ -254,7 +253,6 @@ func (s *GRPCServer) UpdateTimeToLive(ctx context.Context, req *cefaspb.UpdateTi
 	if err != nil {
 		return nil, mapStorageErr(err)
 	}
-	s.updateTableOnShards(td)
 	return &cefaspb.UpdateTimeToLiveResponse{
 		TimeToLiveSpecification: &cefaspb.TimeToLiveSpecification{
 			Enabled:       td.TTLAttribute != "",
@@ -946,7 +944,7 @@ func (s *GRPCServer) RestoreTableFromBackup(ctx context.Context, req *cefaspb.Re
 		return nil, err
 	}
 	defer s.lockTables()()
-	register := func(td types.TableDescriptor) (types.TableDescriptor, error) { return s.addTable(ctx, td) }
+	register := func(td types.TableDescriptor) (types.TableDescriptor, error) { return s.restoredTable(ctx, td) }
 	var res pebble.RestoreResult
 	var err error
 	if req.GetDryRun() {

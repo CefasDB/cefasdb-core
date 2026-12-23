@@ -2,6 +2,7 @@ package server_test
 
 import (
 	"context"
+	"encoding/binary"
 	"fmt"
 	"maps"
 	"net/http"
@@ -403,5 +404,130 @@ func TestTablesOfAnUpgrade(t *testing.T) {
 	c.stop(node)
 	if !create("last") {
 		t.Errorf("the keys of a table are not ordered while %s is down, but it said before that it knows them", node.id)
+	}
+}
+
+// TestTTLReachesEveryShard sets a TTL in both ways. The sweep of each shard follows it.
+func TestTTLReachesEveryShard(t *testing.T) {
+	t.Parallel()
+	c := newTestCluster(t, 3, 4, 3, true)
+	ctx := context.Background()
+	const rows = 40
+	for api, set := range map[string]func(n *multiRaftServerNode, table string) error{
+		"gRPC": func(n *multiRaftServerNode, table string) error {
+			_, err := n.server.UpdateTimeToLive(ctx, &cefaspb.UpdateTimeToLiveRequest{TableName: table, TimeToLiveSpecification: &cefaspb.TimeToLiveSpecification{Enabled: true, AttributeName: "exp"}})
+			return err
+		},
+		"HTTP": func(n *multiRaftServerNode, table string) error {
+			return post(n.http, "/v1/UpdateTimeToLive", fmt.Sprintf(`{"table":%q,"attributeName":"exp","enabled":true}`, table), nil)
+		},
+	} {
+		table := "sessions_" + api
+		c.anywhere(t, "create "+table, func(n *multiRaftServerNode) error {
+			_, err := n.server.CreateTable(ctx, &cefaspb.CreateTableRequest{Descriptor_: &cefaspb.TableDescriptor{Name: table, KeySchema: &cefaspb.KeySchema{Pk: "id"}}})
+			return err
+		})
+		done := 0
+		for _, node := range c.nodes { // one leads, the others say that they do not
+			err := set(node, table)
+			for deadline := time.Now().Add(10 * time.Second); err != nil && notYet(err) && time.Now().Before(deadline); time.Sleep(5 * time.Millisecond) {
+				err = set(node, table)
+			}
+			if err == nil {
+				done++
+			} else if !notNow(err) {
+				t.Fatalf("%s: a TTL on %s: %v", api, node.id, err)
+			}
+		}
+		if done == 0 {
+			t.Fatalf("%s: no node sets a TTL", api)
+		}
+		for _, node := range c.nodes {
+			for _, sh := range node.manager.Shards() {
+				if !sh.Raft.IsLeader() {
+					continue
+				}
+				// A later leader has to know the change, even if this one never writes a row.
+				if known, err := sh.Storage.Get(storage.KeyCatalogKnown()); err != nil || len(known) != 8 || binary.BigEndian.Uint64(known) < node.cat.Clock() {
+					t.Errorf("%s: shard %d requires the catalog as of %x, %v; the change is %d", api, sh.ID, known, err, node.cat.Clock())
+				}
+			}
+		}
+		for i := range rows {
+			exp := "1" // long ago
+			if i%4 == 0 {
+				exp = "9999999999"
+			}
+			item := pbItem{"id": pbString(fmt.Sprintf("s%d", i)), "exp": attrPB(num(exp))}
+			c.anywhere(t, "put a row", func(n *multiRaftServerNode) error {
+				_, err := n.server.PutItem(ctx, &cefaspb.PutItemRequest{Table: table, Item: item})
+				return err
+			})
+		}
+		for _, node := range c.nodes {
+			left := -1
+			for deadline := time.Now().Add(20 * time.Second); left != rows/4 && time.Now().Before(deadline); time.Sleep(20 * time.Millisecond) {
+				stream := &itemStream{}
+				if err := node.server.Scan(&cefaspb.ScanRequest{Table: table}, stream); err != nil {
+					t.Fatal(err)
+				}
+				left = len(stream.items)
+			}
+			if left != rows/4 {
+				t.Errorf("%s: %s has %d rows after the sweeps, want %d", api, node.id, left, rows/4)
+			}
+		}
+	}
+}
+
+// TestRecreatedTable drops a table and creates one with the same name and an index, and
+// writes to it at once, through every node. No write may take it for the dropped one.
+func TestRecreatedTable(t *testing.T) {
+	t.Parallel()
+	c := newTestCluster(t, 3, 4, 3, false)
+	ctx := context.Background()
+	const rows = 30
+	for round := range 4 {
+		desc := &cefaspb.TableDescriptor{Name: "events", KeySchema: &cefaspb.KeySchema{Pk: "id"}}
+		if round%2 == 1 {
+			desc.Gsis = []*cefaspb.GSIDescriptor{{Name: "by_owner", KeySchema: &cefaspb.KeySchema{Pk: "owner"}}}
+		}
+		c.anywhere(t, "create the table", func(n *multiRaftServerNode) error {
+			_, err := n.server.CreateTable(ctx, &cefaspb.CreateTableRequest{Descriptor_: desc})
+			return err
+		})
+		for i := range rows {
+			item := eventItem("o", fmt.Sprintf("e%d", i), "v")
+			put := func(n *multiRaftServerNode) error {
+				_, err := n.server.PutItem(ctx, &cefaspb.PutItemRequest{Table: "events", Item: item})
+				return err
+			}
+			first := c.nodes[i%len(c.nodes)]
+			if err := put(first); err == nil {
+				continue
+			} else if !notNow(err) { // every node knows the table
+				t.Fatalf("round %d: put %d on %s: %v", round, i, first.id, err)
+			}
+			c.anywhere(t, "put a row", put)
+		}
+		for _, node := range c.nodes {
+			if len(desc.GetGsis()) == 0 {
+				continue
+			}
+			var got map[string]string
+			for deadline := time.Now().Add(10 * time.Second); len(got) != rows && time.Now().Before(deadline); time.Sleep(5 * time.Millisecond) { // a follower can be behind
+				var err error
+				if got, err = valuesOf(node, "events", "by_owner", "o", cefaspb.Consistency_CONSISTENCY_EVENTUAL); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if len(got) != rows {
+				t.Errorf("round %d: the index on %s has %d of %d rows", round, node.id, len(got), rows)
+			}
+		}
+		c.anywhere(t, "drop the table", func(n *multiRaftServerNode) error {
+			_, err := n.server.DropTable(ctx, &cefaspb.DropTableRequest{Name: "events"})
+			return err
+		})
 	}
 }

@@ -193,7 +193,7 @@ func (s *Server) Routes(mux *http.ServeMux) {
 		}
 		mux.Handle(path, h)
 	}
-	tableHandlers := tablehttp.New(s.cat, tablehttp.Shards{Lock: s.lockTables, Create: s.createTable, Update: s.updateTableOnShards})
+	tableHandlers := tablehttp.New(s.cat, tablehttp.Changes{Create: s.createTable, Change: s.changeTable})
 	register("/v1/tables", tableHandlers.HandleTables) // POST=create, GET=list
 	register("/v1/tables/", tableHandlers.HandleTable) // GET=describe
 	streamHandlers := streamhttp.New(
@@ -209,7 +209,7 @@ func (s *Server) Routes(mux *http.ServeMux) {
 		}
 		return nil
 	})
-	backupHandlers := backuphttp.New(s.db, s.cat, s.backupChangeStream(), s.addTable, s.compactKeys)
+	backupHandlers := backuphttp.New(s.db, s.cat, s.backupChangeStream(), s.restoredTable, s.compactKeys)
 	itemHandlers := itemhttp.New(itemhttp.Deps{
 		Cat:              s.cat,
 		Put:              s.putItem,

@@ -29,7 +29,7 @@ import (
 // updated spec. The state-machine refinement (ENABLING /
 // DISABLING) lands when a workload demands drain orchestration.
 func (s *GRPCServer) UpdateStreamSpecification(ctx context.Context, req *cefaspb.UpdateStreamSpecificationRequest) (*cefaspb.UpdateStreamSpecificationResponse, error) {
-	_, span := tracing.Tracer().Start(ctx, "UpdateStreamSpecification")
+	ctx, span := tracing.Tracer().Start(ctx, "UpdateStreamSpecification")
 	defer span.End()
 	if err := requireTableScope(ctx, auth.ScopeTableCreate, req.GetTableName()); err != nil {
 		return nil, err
@@ -37,7 +37,6 @@ func (s *GRPCServer) UpdateStreamSpecification(ctx context.Context, req *cefaspb
 	if req.GetTableName() == "" {
 		return nil, status.Error(codes.InvalidArgument, "table_name required")
 	}
-	defer s.lockTables()()
 	spec := pbToStreamSpecification(req.GetStreamSpecification())
 	withoutStream := func(td *types.TableDescriptor) {
 		td.StreamSpecification = nil
@@ -50,18 +49,14 @@ func (s *GRPCServer) UpdateStreamSpecification(ctx context.Context, req *cefaspb
 	// an explicit disable → re-enable transition when the view
 	// actually changes. ARN / label continuity is sacrificed here
 	// in exchange for the lifecycle flexibility.
-	_, err := s.cat.ChangeTable(req.GetTableName(), func(td *types.TableDescriptor) error {
+	td, err := s.changeTable(ctx, req.GetTableName(), func(td *types.TableDescriptor) error {
 		enabled := td.StreamSpecification != nil && td.StreamSpecification.StreamEnabled
 		if !enabled || spec == nil || td.StreamSpecification.StreamViewType == spec.StreamViewType {
 			return catalog.NoChange
 		}
 		withoutStream(td)
 		return nil
-	})
-	if err != nil {
-		return nil, mapStorageErr(err)
-	}
-	td, err := s.cat.ChangeTable(req.GetTableName(), func(td *types.TableDescriptor) error {
+	}, func(td *types.TableDescriptor) error {
 		if spec == nil {
 			withoutStream(td)
 		} else {
@@ -72,7 +67,6 @@ func (s *GRPCServer) UpdateStreamSpecification(ctx context.Context, req *cefaspb
 	if err != nil {
 		return nil, mapStorageErr(err)
 	}
-	s.updateTableOnShards(td)
 	resp := &cefaspb.UpdateStreamSpecificationResponse{
 		LatestStreamArn:   td.LatestStreamArn,
 		LatestStreamLabel: td.LatestStreamLabel,

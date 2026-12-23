@@ -143,11 +143,12 @@ func (d *DB) AtomicUpdate(td types.TableDescriptor, keyAttrs types.Item, opts At
 	}
 
 	d.memoryKeep(td)
-	w, err := d.lockRow(td.Name, primaryKey)
+	w, err := d.lockRow(td, primaryKey)
 	if err != nil {
 		return AtomicResult{}, err
 	}
 	defer w.unlock()
+	td = w.table
 	// Reserved immediately before the sequence allocation below and
 	// released after the commit returned.
 	var stream nativeStreamReservation

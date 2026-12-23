@@ -24,7 +24,8 @@ type testCatalog struct {
 	mu     sync.Mutex
 	clock  uint64
 	tables []*derived.Table
-	asked  func() // called for each write
+	asked  func()                 // called for each write
+	table  *types.TableDescriptor // that writes ask for, if they do not know it as it is
 }
 
 func (c *testCatalog) set(clock uint64, tables ...*derived.Table) {
@@ -33,13 +34,13 @@ func (c *testCatalog) set(clock uint64, tables ...*derived.Table) {
 	c.clock, c.tables = clock, tables
 }
 
-func (c *testCatalog) DerivedFrom(string) ([]*derived.Table, error) {
+func (c *testCatalog) DerivedFrom(string, types.KeySchema) (*types.TableDescriptor, []*derived.Table, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.asked != nil {
 		c.asked()
 	}
-	return c.tables, nil
+	return c.table, c.tables, nil
 }
 
 func (c *testCatalog) Clock() uint64 {
@@ -813,6 +814,120 @@ func TestRebuildWhileRowsMove(t *testing.T) {
 					wantAnswers(t, "after the next rebuild", db.Owned(), []*derived.Table{table}, fmt.Sprintf("totals %d:%d", lower, lower))
 				}
 			})
+		}
+	}
+}
+
+// TestWritesFollowTheTableAsItIs: a node learns a change of a table from another one, and can
+// have read the older description just before a write. The rows would never expire, or be
+// missing in an index or a stream.
+func TestWritesFollowTheTableAsItIs(t *testing.T) {
+	was, is := eventsTable, eventsTable
+	is.TTLAttribute = "n"
+	is.GSIs = []types.GSIDescriptor{{Name: "by_owner", KeySchema: types.KeySchema{PK: "owner"}}}
+	is.StreamSpecification = &types.StreamSpecification{StreamEnabled: true, StreamViewType: "NEW_AND_OLD_IMAGES"}
+	item, key := event("a", "o", "5"), types.Item{"id": streamS("a")}
+	puts := map[string]func(db *DB) error{
+		"PutItemWith": func(db *DB) error { return db.PutItemWith(was, item, PutOptions{}) },
+		"PutItemFunc": func(db *DB) error {
+			_, err := db.PutItemFunc(was, item, PutOptions{}, nil)
+			return err
+		},
+		"UpdateItemFunc": func(db *DB) error {
+			_, _, err := db.UpdateItemFunc(was, key, func(types.Item) (types.Item, error) { return item, nil })
+			return err
+		},
+		"AtomicUpdate": func(db *DB) error {
+			_, err := db.AtomicUpdate(was, key, AtomicOptions{Actions: []AtomicAction{
+				{Kind: AtomicActionSet, Attribute: "owner", Value: item["owner"]}, {Kind: AtomicActionSet, Attribute: "n", Value: item["n"]},
+			}})
+			return err
+		},
+		"BatchWriteItem": func(db *DB) error {
+			return db.BatchWriteItem(was, []BatchOp{{Op: BatchOpPut, Item: item}, {Op: BatchOpDelete, Key: types.Item{"id": streamS("b")}}})
+		},
+	}
+	deletes := map[string]func(db *DB) error{
+		"DeleteItemWith": func(db *DB) error { return db.DeleteItemWith(was, key, DeleteOptions{}) },
+		"DeleteItemFunc": func(db *DB) error {
+			_, err := db.DeleteItemFunc(was, key, nil)
+			return err
+		},
+		"BatchWriteItem": func(db *DB) error { return db.BatchWriteItem(was, []BatchOp{{Op: BatchOpDelete, Key: key}}) },
+		"a sweep": func(db *DB) error {
+			sweep := ttlSweep{r: NewReaper(db, nil, nil, ReaperConfig{}), td: was, now: time.Now()}
+			victims, err := sweep.r.collectVictims(context.Background(), was, uint64(sweep.now.Unix()))
+			if err != nil {
+				return err
+			}
+			return sweep.group(context.Background(), victims, [][]byte{storage.KeyPrimary("events", []byte("a"), nil)})
+		},
+	}
+	has := func(t *testing.T, db *DB, what string, rows int) {
+		t.Helper()
+		count := func(lower, upper []byte) (n int) {
+			it, err := db.Iter(lower, upper)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer it.Close()
+			for ok := it.First(); ok; ok = it.Next() {
+				n++
+			}
+			return n
+		}
+		got := [3]int{count(storage.PrefixPrimaryAll("events")), count(storage.PrefixGSIByPK("events", "by_owner", []byte("o"))), count(storage.PrefixTTLBefore("events", 1<<40))}
+		if got != [3]int{rows, rows, rows} {
+			t.Errorf("%s: %d rows, %d entries of the index, %d of the TTL; want %d of each", what, got[0], got[1], got[2], rows)
+		}
+	}
+	for put, do := range puts {
+		for del, undo := range deletes {
+			t.Run(put+", "+del, func(t *testing.T) {
+				db := openChangeLogTestDBWithOptions(t, Options{ChangeLogMode: ChangeLogModeStreamsOnly})
+				cat := &testCatalog{table: &is}
+				db.SetDerivedTables(cat)
+				if err := do(db); err != nil {
+					t.Fatal(err)
+				}
+				has(t, db, "after "+put, 1)
+				if err := undo(db); err != nil {
+					t.Fatal(err)
+				}
+				has(t, db, "after "+del, 0)
+				records := 2
+				if put == "BatchWriteItem" {
+					records++ // of the row that is not there
+				}
+				if got, err := db.CurrentChangeIndex(); err != nil || got > uint64(records) || got < 2 {
+					t.Errorf("the stream has %d records, %v; want 2", got, err)
+				}
+			})
+		}
+	}
+}
+
+// TestSweepAfterAnotherTTL: the old pointers say when a row expires by an attribute that does
+// not count any more. The value of the new one is not even a time in some rows.
+func TestSweepAfterAnotherTTL(t *testing.T) {
+	db := openChangeLogTestDBWithOptions(t, Options{})
+	td := eventsTable
+	td.TTLAttribute = "n"
+	if err := db.PutItemWith(td, event("a", "o", "5"), PutOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	for _, attribute := range []string{"owner", ""} { // a text; no TTL
+		now := td
+		now.TTLAttribute = attribute
+		sweep := ttlSweep{r: NewReaper(db, nil, nil, ReaperConfig{}), td: now, now: time.Now()}
+		if err := sweep.r.sweepTable(context.Background(), now, sweep.now); err != nil {
+			t.Fatalf("TTL %q: %v", attribute, err)
+		}
+		if left, err := sweep.r.collectVictims(context.Background(), now, uint64(sweep.now.Unix())); err != nil || len(left) > 0 {
+			t.Errorf("TTL %q: %d pointers are left, %v", attribute, len(left), err)
+		}
+		if _, err := db.GetItem("events", td.KeySchema, types.Item{"id": streamS("a")}); err != nil {
+			t.Errorf("TTL %q: the row is gone: %v", attribute, err)
 		}
 	}
 }

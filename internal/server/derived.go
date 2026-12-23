@@ -263,7 +263,7 @@ func leaderChanged(err error) bool {
 // ChangePart is the peer side of changePart.
 func (s *GRPCServer) ChangePart(ctx context.Context, req *cefaspb.ChangePartRequest) (*cefaspb.ChangePartResponse, error) {
 	if req.GetChange() == cefaspb.ChangePartRequest_CHANGE_UNSPECIFIED {
-		return &cefaspb.ChangePartResponse{}, partErr(s.catalogReaches(ctx, req.GetClock()))
+		return &cefaspb.ChangePartResponse{}, partErr(s.knows(ctx, req.GetClock()))
 	}
 	sh, part, err := s.askedPart(ctx, req.GetShardId())
 	if err != nil {

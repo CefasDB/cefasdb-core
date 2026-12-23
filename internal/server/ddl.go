@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -25,14 +26,46 @@ import (
 // Tables, views and indexes are created and dropped in the catalog, which is on shard 0.
 // These functions do it whatever API asks for it, with what the other shards need.
 
-func (c *core) createTable(ctx context.Context, td types.TableDescriptor) (types.TableDescriptor, error) {
-	defer c.lockTables()()
+func (c *core) createTable(ctx context.Context, td types.TableDescriptor) (created types.TableDescriptor, err error) {
+	unlock := c.lockTables()
 	td.KeySchema.Ordered = true
-	return c.addTable(ctx, td)
+	created, err = c.addTable(ctx, td)
+	unlock()
+	if err == nil {
+		c.tellPeers(ctx)
+	}
+	return created, err
 }
 
-// addTable is createTable for who has locked the tables. A table that is restored keeps the
-// order of its keys: two rows that differ only in how a number is written stay two.
+// restoredTable is createTable for a table from a backup, whose caller has locked the tables.
+// It keeps the order of its keys: two rows that differ only in how a number is written stay
+// two.
+func (c *core) restoredTable(ctx context.Context, td types.TableDescriptor) (created types.TableDescriptor, err error) {
+	if created, err = c.addTable(ctx, td); err == nil {
+		c.tellPeers(ctx)
+	}
+	return created, err
+}
+
+// changeTable changes the descriptor of a table in some steps. The writes that begin after
+// it has returned follow the change, on every node.
+func (c *core) changeTable(ctx context.Context, name string, steps ...func(*types.TableDescriptor) error) (td types.TableDescriptor, err error) {
+	unlock := c.lockTables()
+	for _, step := range steps {
+		if td, err = c.cat.ChangeTable(name, step); err != nil {
+			break
+		}
+	}
+	if err == nil {
+		c.updateTableOnShards(td)
+	}
+	unlock()
+	if err == nil {
+		c.tellPeers(ctx)
+	}
+	return td, err
+}
+
 func (c *core) addTable(ctx context.Context, td types.TableDescriptor) (created types.TableDescriptor, err error) {
 	if c.manager != nil {
 		// Only the leader of the catalog knows that there is no table with this name.
@@ -236,7 +269,7 @@ func (c *core) createView(ctx context.Context, mv types.MaterializedViewDescript
 	created, err = c.cat.CreateView(mv)
 	unlock()
 	if err == nil {
-		c.waitForPeers(ctx)
+		c.tellPeers(ctx)
 	}
 	return created, err
 }
@@ -255,7 +288,7 @@ func (c *core) createGlobalIndex(ctx context.Context, gi types.GlobalIndexDescri
 	created, err = c.cat.CreateGlobalIndex(gi)
 	unlock()
 	if err == nil {
-		c.waitForPeers(ctx)
+		c.tellPeers(ctx)
 	}
 	return created, err
 }
@@ -269,20 +302,53 @@ func (c *core) dropGlobalIndex(name string) error {
 	return nil
 }
 
-// waitForPeers waits until the catalogs of the other nodes have the last change that this
-// one has. They follow the log of shard 0, which takes a moment. A node that does not
-// answer in time, as in catalogTimeout, may still not have it.
-func (c *core) waitForPeers(ctx context.Context) {
+// tellPeers waits until every node writes and answers with the last change of the catalog.
+// The others follow the log of shard 0, which takes them a moment. A node that does not
+// answer in time, as in catalogTimeout, may still not have it. If it comes to lead a shard
+// later, it does not write there before it does.
+func (c *core) tellPeers(ctx context.Context) {
 	if c.manager == nil {
 		return
 	}
 	ctx, cancel := context.WithTimeout(ctx, catalogTimeout)
 	defer cancel()
 	req := &cefaspb.ChangePartRequest{Clock: c.cat.Clock()}
+	var here sync.WaitGroup
+	here.Go(func() { _ = c.knows(ctx, req.GetClock()) })
 	_ = c.manager.EachPeer(ctx, func(ctx context.Context, _ string, peer *grpc.ClientConn) error {
 		_, err := cefaspb.NewReplicaClient(peer).ChangePart(ctx, req)
 		return err
 	})
+	here.Wait()
+}
+
+// knows waits until this node has a change of the catalog. No later leader of the shards
+// that this node leads writes without it.
+func (c *core) knows(ctx context.Context, clock uint64) error {
+	if err := c.catalogReaches(ctx, clock); err != nil || clock == 0 || c.manager == nil {
+		return err
+	}
+	notes := make(chan error)
+	shards := slices.DeleteFunc(c.manager.Shards(), func(sh *cluster.Shard) bool { return sh.Raft == nil || !sh.Raft.IsLeader() })
+	for _, sh := range shards {
+		c.db.Go(func(ctx context.Context) {
+			select {
+			case notes <- sh.Storage.NoteCatalog():
+			case <-ctx.Done():
+			}
+		})
+	}
+	for range shards {
+		select {
+		case err := <-notes:
+			if err != nil && !leaderChanged(err) { // the next leader has another node to tell it
+				return err
+			}
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	return nil
 }
 
 // forget deletes the rows of dropped views and global indexes on the other shards, in the

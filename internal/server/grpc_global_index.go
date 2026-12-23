@@ -70,7 +70,7 @@ func (s *GRPCServer) PauseGlobalIndex(ctx context.Context, req *cefaspb.PauseGlo
 	if err != nil {
 		return nil, mapStorageErr(err)
 	}
-	s.waitForPeers(ctx)
+	s.tellPeers(ctx)
 	return &cefaspb.PauseGlobalIndexResponse{Descriptor_: globalIndexDescriptorToPB(updated)}, nil
 }
 
@@ -87,7 +87,7 @@ func (s *GRPCServer) ResumeGlobalIndex(ctx context.Context, req *cefaspb.ResumeG
 	if err != nil {
 		return nil, mapStorageErr(err)
 	}
-	s.waitForPeers(ctx)
+	s.tellPeers(ctx)
 	s.buildNew(req.GetName())
 	return &cefaspb.ResumeGlobalIndexResponse{Descriptor_: globalIndexDescriptorToPB(updated)}, nil
 }

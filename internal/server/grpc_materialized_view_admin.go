@@ -32,7 +32,7 @@ func (s *GRPCServer) PauseMaterializedView(ctx context.Context, req *cefaspb.Pau
 	if err != nil {
 		return nil, mapStorageErr(err)
 	}
-	s.waitForPeers(ctx)
+	s.tellPeers(ctx)
 	return &cefaspb.PauseMaterializedViewResponse{}, nil
 }
 
@@ -50,7 +50,7 @@ func (s *GRPCServer) ResumeMaterializedView(ctx context.Context, req *cefaspb.Re
 	if err := s.cat.ResumeView(req.GetName()); err != nil {
 		return nil, mapStorageErr(err)
 	}
-	s.waitForPeers(ctx)
+	s.tellPeers(ctx)
 	s.buildNew(req.GetName())
 	return &cefaspb.ResumeMaterializedViewResponse{}, nil
 }

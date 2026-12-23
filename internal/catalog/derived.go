@@ -21,7 +21,8 @@ type derivedTables struct {
 	byName map[string]*derived.Table
 	from   map[string][]*derived.Table // by base table
 	live   map[string][]*derived.Table // those that follow its writes
-	clock  uint64                      // these are all, up to here
+	tables map[string]*types.TableDescriptor
+	clock  uint64 // these are all, up to here
 }
 
 // derivedTables is cheap unless a descriptor changed: every write of a row asks for it.
@@ -34,7 +35,10 @@ func (c *Catalog) derivedTables() *derivedTables {
 	if known := c.derived.Load(); known != nil {
 		return known
 	}
-	all := &derivedTables{map[string]*derived.Table{}, map[string][]*derived.Table{}, map[string][]*derived.Table{}, c.clock}
+	all := &derivedTables{map[string]*derived.Table{}, map[string][]*derived.Table{}, map[string][]*derived.Table{}, map[string]*types.TableDescriptor{}, c.clock}
+	for name, td := range c.tables {
+		all.tables[name] = &td
+	}
 	add := func(t *derived.Table) {
 		if _, hides := c.tables[t.Name]; hides {
 			return // nobody can read it
@@ -80,12 +84,21 @@ func (c *Catalog) DerivedTables() (all []*derived.Table) {
 }
 
 // DerivedFrom makes the catalog the pebble.DerivedTables of the stores.
-func (c *Catalog) DerivedFrom(table string) ([]*derived.Table, error) {
+func (c *Catalog) DerivedFrom(table string, keys types.KeySchema) (*types.TableDescriptor, []*derived.Table, error) {
 	all := c.derivedTables()
 	if t, ok := all.byName[table]; ok {
-		return nil, fmt.Errorf("%s: %w", t, types.ErrDerivedTable)
+		return nil, nil, fmt.Errorf("%s: %w", t, types.ErrDerivedTable)
 	}
-	return all.live[table], nil
+	td := all.tables[table]
+	if td != nil && !sameKeys(td.KeySchema, keys) { // it was dropped, and there is another one now
+		return nil, nil, fmt.Errorf("%w: table %q has other keys now", pebble.ErrCatalogBehind, table)
+	}
+	return td, all.live[table], nil
+}
+
+// sameKeys reports whether a row has the same key in two tables.
+func sameKeys(a, b types.KeySchema) bool {
+	return a.PK == b.PK && a.SK == b.SK && (a.SK == "" || a.Ordered == b.Ordered)
 }
 
 // Moved returns a table as those who move its rows need it: with the derived tables that

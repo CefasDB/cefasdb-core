@@ -26,9 +26,10 @@ import (
 
 // DerivedTables knows the derived tables of the catalog.
 type DerivedTables interface {
-	// DerivedFrom returns those that follow the writes of a table. It is cheap. It fails if
-	// the table is a derived one itself: nobody else writes its rows.
-	DerivedFrom(table string) ([]*derived.Table, error)
+	// DerivedFrom returns those that follow the writes of a table, and the table as it is
+	// now, or nil if the catalog does not have it. It is cheap. It fails if the table is a
+	// derived one itself, since nobody else writes its rows, or if it now has other keys.
+	DerivedFrom(table string, keys types.KeySchema) (*types.TableDescriptor, []*derived.Table, error)
 	// Clock returns a number that grows with every change of the catalog. DerivedFrom
 	// already knows the changes up to it. It is cheap too.
 	Clock() uint64
@@ -122,20 +123,29 @@ func (d *DB) NoteCatalog() error {
 	return err
 }
 
-// derivedFrom returns the derived tables that a write of a table must change.
-func (d *DB) derivedFrom(table string, term uint64) ([]*derived.Table, error) {
-	from := d.derive.from.Load()
+// follow finds what a write has to change besides the rows of a table, as the catalog says
+// now: the indexes, the stream and the TTL of the table, and the derived tables. The
+// caller of the write can have read an older description of the table.
+func (w *rowWrite) follow(td types.TableDescriptor) error {
+	w.table = td
+	from := w.d.derive.from.Load()
 	if from == nil {
-		return nil, nil
+		return nil
 	}
 	for {
-		tables, err := (*from).DerivedFrom(table)
+		now, tables, err := (*from).DerivedFrom(td.Name, td.KeySchema)
 		if err != nil {
-			return nil, err
+			return err
 		}
-		if noted, err := d.noteCatalog(term); noted || err != nil {
-			return tables, err
+		if noted, err := w.d.noteCatalog(w.term); err != nil {
+			return err
+		} else if !noted {
+			continue
 		}
+		if w.derived = tables; now != nil {
+			w.table = *now
+		}
+		return nil
 	}
 }
 
@@ -166,34 +176,36 @@ type rowWrite struct {
 	d       *DB
 	term    uint64
 	guard   primaryGuard
-	rows    func()           // unlocks them, instead of guard
-	derived []*derived.Table // those that the write must change too
+	rows    func()                // unlocks them, instead of guard
+	table   types.TableDescriptor // as it is now
+	derived []*derived.Table      // those that the write must change too
 	ops     []derived.Op
 }
 
 // lockRow locks a row for a write, which must unlock it. All that it reads in between is
-// current. The derived tables are those of a catalog that the write finds when it has the
-// lock, so the first build of a table can wait for the writes that do not know it.
-func (d *DB) lockRow(table string, key []byte) (w rowWrite, err error) {
+// current. The table and its derived tables are those of a catalog that the write finds when
+// it has the lock, so the first build of a derived table can wait for the writes that do not
+// know it.
+func (d *DB) lockRow(td types.TableDescriptor, key []byte) (w rowWrite, err error) {
 	w.d = d
 	if w.term, err = d.leadTerm(); err != nil {
 		return w, err
 	}
 	w.guard = d.lockPrimaryKey(key)
-	if w.derived, err = d.derivedFrom(table, w.term); err != nil {
+	if err = w.follow(td); err != nil {
 		w.unlock()
 	}
 	return w, err
 }
 
 // lockRows is lockRow for several rows.
-func (d *DB) lockRows(table string, keys [][]byte) (w rowWrite, err error) {
+func (d *DB) lockRows(td types.TableDescriptor, keys [][]byte) (w rowWrite, err error) {
 	w.d = d
 	if w.term, err = d.leadTerm(); err != nil {
 		return w, err
 	}
 	w.rows = d.lockPrimaryKeys(keys)
-	if w.derived, err = d.derivedFrom(table, w.term); err != nil {
+	if err = w.follow(td); err != nil {
 		w.unlock()
 	}
 	return w, err

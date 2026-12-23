@@ -220,8 +220,50 @@ func TestCreateLikeAnotherTable(t *testing.T) {
 	if err := c.Drop("copy"); err != nil {
 		t.Fatal(err)
 	}
-	if from, err := c.DerivedFrom("source"); err != nil || len(from) != 2 {
-		t.Errorf("after the drop of the new table, %v derive from the source, %v", from, err)
+	if td, from, err := c.DerivedFrom("source", source.KeySchema); err != nil || len(from) != 2 || td == nil || td.Name != "source" {
+		t.Errorf("after the drop of the new table, %v derive from %v, %v", from, td, err)
+	}
+}
+
+// TestTableAsItIs: a write can have read the description of a table that was dropped or
+// changed since.
+func TestTableAsItIs(t *testing.T) {
+	c := openCat(t)
+	was := types.TableDescriptor{Name: "events", KeySchema: types.KeySchema{PK: "id"}}
+	if err := c.Create(was); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.ChangeTable("events", func(td *types.TableDescriptor) error {
+		td.TTLAttribute = "exp"
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	for _, ordered := range []bool{false, true} { // which says nothing without a sort key
+		if td, _, err := c.DerivedFrom("events", types.KeySchema{PK: "id", Ordered: ordered}); err != nil || td.TTLAttribute != "exp" {
+			t.Errorf("a write follows %+v, %v; want the TTL", td, err)
+		}
+	}
+	if err := c.Drop("events"); err != nil {
+		t.Fatal(err)
+	}
+	if td, _, err := c.DerivedFrom("events", was.KeySchema); err != nil || td != nil {
+		t.Errorf("a write follows the dropped table %+v, %v", td, err)
+	}
+	other := was
+	other.KeySchema.SK = "at"
+	if err := c.Create(other); err != nil {
+		t.Fatal(err)
+	}
+	if td, _, err := c.DerivedFrom("events", was.KeySchema); !errors.Is(err, pebble.ErrCatalogBehind) {
+		t.Errorf("a write with other keys follows %+v, %v; want an error", td, err)
+	}
+	if td, _, err := c.DerivedFrom("events", other.KeySchema); err != nil || td.KeySchema != other.KeySchema {
+		t.Errorf("a write follows %+v, %v; want the new table", td, err)
+	}
+	other.KeySchema.Ordered = true
+	if td, _, err := c.DerivedFrom("events", other.KeySchema); !errors.Is(err, pebble.ErrCatalogBehind) {
+		t.Errorf("a write with ordered sort keys follows %+v, %v; want an error", td, err)
 	}
 }
 

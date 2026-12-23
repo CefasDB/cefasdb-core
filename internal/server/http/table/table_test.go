@@ -25,7 +25,7 @@ func newHandlers(t *testing.T) (*tablehttp.Handlers, *pebble.DB, *catalog.Catalo
 	if err != nil {
 		t.Fatalf("catalog: %v", err)
 	}
-	return tablehttp.New(cat, tablehttp.Shards{}), db, cat, func() { _ = db.Close() }
+	return tablehttp.New(cat, tablehttp.Changes{}), db, cat, func() { _ = db.Close() }
 }
 
 func TestHandleTablesCreateRoundTrip(t *testing.T) {
@@ -189,7 +189,7 @@ func TestHandleTablesCreateFansOut(t *testing.T) {
 	}
 
 	var fanned types.TableDescriptor
-	h := tablehttp.New(cat, tablehttp.Shards{Create: func(_ context.Context, td types.TableDescriptor) (types.TableDescriptor, error) {
+	h := tablehttp.New(cat, tablehttp.Changes{Create: func(_ context.Context, td types.TableDescriptor) (types.TableDescriptor, error) {
 		fanned = td
 		return td, cat.Create(td)
 	}})

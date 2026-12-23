@@ -113,13 +113,13 @@ func (d *DB) putItemWithNoLane(td types.TableDescriptor, item types.Item, opts P
 		return err
 	}
 	started := d.writeStats.Start()
-	w, err := d.lockRow(td.Name, primaryKey)
+	w, err := d.lockRow(td, primaryKey)
 	if err != nil {
 		return err
 	}
 	defer w.unlock()
 	d.writeStats.Since(writestats.Lock, started)
-	return d.putItemLocked(&w, td, item, opts, primaryKey, pk)
+	return d.putItemLocked(&w, item, opts, primaryKey, pk)
 }
 
 // writeBarrier is for a write with a condition, if any. The condition can fail, and
@@ -133,7 +133,8 @@ func (d *DB) writeBarrier(condition string) error {
 
 // putItemLocked is the body of a put. w has the row's lock, and the caller has
 // validated item.
-func (d *DB) putItemLocked(w *rowWrite, td types.TableDescriptor, item types.Item, opts PutOptions, primaryKey, pk []byte) error {
+func (d *DB) putItemLocked(w *rowWrite, item types.Item, opts PutOptions, primaryKey, pk []byte) error {
+	td := w.table
 	prepared := d.writeStats.Start()
 	// The native-stream reservation is taken immediately before the
 	// sequence allocation below and released after the commit returned.
@@ -295,16 +296,17 @@ func (d *DB) deleteItemWithNoLane(td types.TableDescriptor, keyAttrs types.Item,
 	if err := d.writeBarrier(opts.Condition); err != nil {
 		return err
 	}
-	w, err := d.lockRow(td.Name, primaryKey)
+	w, err := d.lockRow(td, primaryKey)
 	if err != nil {
 		return err
 	}
 	defer w.unlock()
-	return d.deleteItemLocked(&w, td, keyAttrs, opts, primaryKey, pk)
+	return d.deleteItemLocked(&w, keyAttrs, opts, primaryKey, pk)
 }
 
 // deleteItemLocked is the body of a delete. w has the row's lock.
-func (d *DB) deleteItemLocked(w *rowWrite, td types.TableDescriptor, keyAttrs types.Item, opts DeleteOptions, primaryKey, pk []byte) error {
+func (d *DB) deleteItemLocked(w *rowWrite, keyAttrs types.Item, opts DeleteOptions, primaryKey, pk []byte) error {
+	td := w.table
 	// The native-stream reservation is taken immediately before the
 	// sequence allocation below and released after the commit returned.
 	var stream nativeStreamReservation
@@ -762,11 +764,12 @@ func (d *DB) batchWriteItemImpl(td types.TableDescriptor, ops []BatchOp, checks 
 		}
 	}
 	started := d.writeStats.Start()
-	w, err := d.lockRows(td.Name, slices.Concat(keys, checkKeys))
+	w, err := d.lockRows(td, slices.Concat(keys, checkKeys))
 	if err != nil {
 		return err
 	}
 	defer w.unlock()
+	td = w.table
 	d.writeStats.Since(writestats.Lock, started)
 	prepared := d.writeStats.Start()
 	// Reserved at the first sequence allocation below, released after the

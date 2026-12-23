@@ -31,7 +31,7 @@ func (d *DB) UpdateItemFunc(td types.TableDescriptor, keyAttrs types.Item, fn fu
 	if err := d.rmwReadBarrier(); err != nil {
 		return nil, nil, err
 	}
-	w, err := d.lockRow(td.Name, primaryKey)
+	w, err := d.lockRow(td, primaryKey)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -58,7 +58,7 @@ func (d *DB) UpdateItemFunc(td types.TableDescriptor, keyAttrs types.Item, fn fu
 	if err := validateDescriptorItem(td, next); err != nil {
 		return prior, nil, err
 	}
-	if err := d.putItemLocked(&w, td, next, PutOptions{AllowCounterWrite: true}, primaryKey, pk); err != nil {
+	if err := d.putItemLocked(&w, next, PutOptions{AllowCounterWrite: true}, primaryKey, pk); err != nil {
 		return prior, nil, err
 	}
 	return prior, next, nil
@@ -88,7 +88,7 @@ func (d *DB) PutItemFunc(td types.TableDescriptor, item types.Item, opts PutOpti
 	if err := d.rmwReadBarrier(); err != nil {
 		return nil, err
 	}
-	w, err := d.lockRow(td.Name, primaryKey)
+	w, err := d.lockRow(td, primaryKey)
 	if err != nil {
 		return nil, err
 	}
@@ -103,7 +103,7 @@ func (d *DB) PutItemFunc(td types.TableDescriptor, item types.Item, opts PutOpti
 			return prior, err
 		}
 	}
-	if err := d.putItemLocked(&w, td, item, opts, primaryKey, pk); err != nil {
+	if err := d.putItemLocked(&w, item, opts, primaryKey, pk); err != nil {
 		return prior, err
 	}
 	return prior, nil
@@ -124,7 +124,7 @@ func (d *DB) DeleteItemFunc(td types.TableDescriptor, keyAttrs types.Item, check
 	if err := d.rmwReadBarrier(); err != nil {
 		return nil, err
 	}
-	w, err := d.lockRow(td.Name, primaryKey)
+	w, err := d.lockRow(td, primaryKey)
 	if err != nil {
 		return nil, err
 	}
@@ -139,7 +139,7 @@ func (d *DB) DeleteItemFunc(td types.TableDescriptor, keyAttrs types.Item, check
 			return prior, err
 		}
 	}
-	if err := d.deleteItemLocked(&w, td, keyAttrs, DeleteOptions{}, primaryKey, pk); err != nil {
+	if err := d.deleteItemLocked(&w, keyAttrs, DeleteOptions{}, primaryKey, pk); err != nil {
 		return prior, err
 	}
 	return prior, nil

@@ -330,11 +330,12 @@ func (c *ttlChunk) empty() bool {
 // ttlReaperMaxChunkBytes (a single victim larger than that commits alone).
 func (sw *ttlSweep) group(ctx context.Context, victims []ttlVictim, keys [][]byte) (err error) {
 	db := sw.r.db
-	w, err := db.lockRows(sw.td.Name, keys)
+	w, err := db.lockRows(sw.td, keys)
 	if err != nil {
 		return err
 	}
 	defer w.unlock()
+	sw.td = w.table
 	chunk := &ttlChunk{b: db.Batch()}
 	defer func() { _ = chunk.b.Close() }()
 	scratch := db.Batch()
@@ -408,12 +409,10 @@ func (sw *ttlSweep) planVictim(b *pebbledb.Batch, v ttlVictim, primaryKey []byte
 	if err := b.Delete(v.ttlKey, nil); err != nil {
 		return nil, ChangeRecord{}, false, err
 	}
-	currentKey, err := ttlKey(td.Name, td.KeySchema, td.TTLAttribute, oldItem)
-	if err != nil {
-		return nil, ChangeRecord{}, false, err
-	}
-	// A renewed/replaced row can leave an older pointer after recovery.
+	// A renewed/replaced row can leave an older pointer after recovery, or the table has
+	// another TTL attribute now, whose value may not even be a time.
 	// Clean that pointer, but never delete a different current generation.
+	currentKey, _ := ttlKey(td.Name, td.KeySchema, td.TTLAttribute, oldItem)
 	if oldItem == nil || !bytes.Equal(currentKey, v.ttlKey) || !itemExpired(td, oldItem, sw.now) {
 		return nil, ChangeRecord{}, false, nil
 	}

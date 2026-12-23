@@ -9,50 +9,52 @@ import (
 
 	"github.com/CefasDb/cefasdb/internal/auth"
 	"github.com/CefasDb/cefasdb/internal/catalog"
+	"github.com/CefasDb/cefasdb/internal/replication"
 	"github.com/CefasDb/cefasdb/internal/server/http/httpx"
 	pebble "github.com/CefasDb/cefasdb/internal/storage/adapter/pebble"
 	"github.com/CefasDb/cefasdb/internal/tracing"
 	"github.com/CefasDb/cefasdb/pkg/types"
 )
 
-// Shards keeps the copies of the table descriptors on every shard but the first,
-// where the catalog is. The table package never knows how many shards exist — that
-// detail stays in internal/server where the cluster.Manager lives. In
-// single-shard / dev mode the zero value will do.
-type Shards struct {
-	// Lock keeps splits and range moves from a table that is being changed.
-	Lock func() (unlock func())
-	// Create creates a table on every shard, and returns its descriptor.
+// Changes are those of the tables. The table package never knows how many shards
+// and nodes exist — that detail stays in internal/server where the cluster.Manager
+// lives. For a catalog without other nodes the zero value will do.
+type Changes struct {
+	// Create creates a table, and returns its descriptor.
 	Create func(context.Context, types.TableDescriptor) (types.TableDescriptor, error)
-	Update func(types.TableDescriptor)
+	// Change changes the descriptor of a table, and returns what it is now.
+	Change func(ctx context.Context, table string, steps ...func(*types.TableDescriptor) error) (types.TableDescriptor, error)
 }
 
 // Handlers carries the dependencies every table handler needs. Build
 // it once during pkg/api.Server.Routes and let the server register
 // the methods with its existing middleware stack.
 type Handlers struct {
-	cat    *catalog.Catalog
-	shards Shards
+	cat     *catalog.Catalog
+	changes Changes
 }
 
 // New constructs the handler set.
-func New(cat *catalog.Catalog, shards Shards) *Handlers {
-	if shards.Create == nil {
-		shards.Create = func(_ context.Context, td types.TableDescriptor) (types.TableDescriptor, error) {
+func New(cat *catalog.Catalog, changes Changes) *Handlers {
+	if changes.Create == nil {
+		changes.Create = func(_ context.Context, td types.TableDescriptor) (types.TableDescriptor, error) {
 			if err := cat.Create(td); err != nil {
 				return td, err
 			}
 			return cat.Describe(td.Name)
 		}
 	}
-	return &Handlers{cat: cat, shards: shards}
-}
-
-func (h *Handlers) lock() (unlock func()) {
-	if h.shards.Lock == nil {
-		return func() {}
+	if changes.Change == nil {
+		changes.Change = func(_ context.Context, table string, steps ...func(*types.TableDescriptor) error) (td types.TableDescriptor, err error) {
+			for _, step := range steps {
+				if td, err = cat.ChangeTable(table, step); err != nil {
+					return td, err
+				}
+			}
+			return td, nil
+		}
 	}
-	return h.shards.Lock()
+	return &Handlers{cat: cat, changes: changes}
 }
 
 type createTableRequest struct {
@@ -131,19 +133,28 @@ func (h *Handlers) create(w http.ResponseWriter, r *http.Request) {
 		StorageClass:        req.StorageClass,
 		StreamSpecification: req.StreamSpecification,
 	}
-	created, err := h.shards.Create(r.Context(), td)
+	created, err := h.changes.Create(r.Context(), td)
 	if err != nil {
-		status := http.StatusBadRequest
-		if errors.Is(err, types.ErrTableAlreadyExists) {
-			status = http.StatusConflict
-		}
-		if errors.Is(err, pebble.ErrNotLeader) || errors.Is(err, pebble.ErrDraining) {
-			status = http.StatusServiceUnavailable
-		}
-		httpx.WriteErr(w, status, err)
+		httpx.WriteErr(w, statusOf(err), err)
 		return
 	}
 	httpx.WriteJSON(w, http.StatusCreated, created)
+}
+
+var errImmutableTTL = errors.New("existing TTL attribute is immutable through this operation")
+
+// statusOf returns the status for a change of a table that failed.
+func statusOf(err error) int {
+	switch {
+	case errors.Is(err, types.ErrTableNotFound):
+		return http.StatusNotFound
+	case errors.Is(err, types.ErrTableAlreadyExists), errors.Is(err, errImmutableTTL):
+		return http.StatusConflict
+	case errors.Is(err, pebble.ErrNotLeader), errors.Is(err, replication.ErrNotLeader),
+		errors.Is(err, pebble.ErrDraining), errors.Is(err, types.ErrRowsLeft): // later, or on another node
+		return http.StatusServiceUnavailable
+	}
+	return http.StatusBadRequest
 }
 
 func (h *Handlers) list(w http.ResponseWriter, r *http.Request) {
@@ -174,7 +185,6 @@ func (h *Handlers) HandleUpdateTimeToLive(w http.ResponseWriter, r *http.Request
 	if !auth.RequireAnyScope(w, r, auth.TableScopes(auth.ScopeTableCreate, req.Table)...) {
 		return
 	}
-	defer h.lock()()
 	if _, err := h.cat.Describe(req.Table); err != nil {
 		httpx.WriteErr(w, http.StatusNotFound, err)
 		return
@@ -187,27 +197,19 @@ func (h *Handlers) HandleUpdateTimeToLive(w http.ResponseWriter, r *http.Request
 	if req.Enabled {
 		attribute = req.AttributeName
 	}
-	immutable := errors.New("existing TTL attribute is immutable through this operation")
-	changed := false
-	td, err := h.cat.ChangeTable(req.Table, func(td *types.TableDescriptor) error {
+	td, err := h.changes.Change(r.Context(), req.Table, func(td *types.TableDescriptor) error {
 		switch {
 		case td.TTLAttribute == attribute:
 			return catalog.NoChange
 		case td.TTLAttribute != "" || len(td.TextIndexes) > 0:
-			return immutable
+			return errImmutableTTL
 		}
-		td.TTLAttribute, changed = attribute, true
+		td.TTLAttribute = attribute
 		return nil
 	})
-	switch {
-	case errors.Is(err, immutable):
-		httpx.WriteErr(w, http.StatusConflict, err)
+	if err != nil {
+		httpx.WriteErr(w, statusOf(err), err)
 		return
-	case err != nil:
-		httpx.WriteErr(w, http.StatusBadRequest, err)
-		return
-	case changed && h.shards.Update != nil:
-		h.shards.Update(td)
 	}
 	httpx.WriteJSON(w, http.StatusOK, map[string]string{"ttlAttribute": td.TTLAttribute})
 }
