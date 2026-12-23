@@ -1698,7 +1698,8 @@ message PartRow {
 
 message ChangePartRequest {
   enum Change {
-    CHANGE_UNSPECIFIED = 0; // only wait until the catalog of the node reaches the clock
+    CHANGE_UNSPECIFIED = 0; // wait until the catalog of the node reaches the clock, and
+                            // note that in the logs of the shards that the node leads
     CHANGE_BUILD       = 1; // write the rows of a view or a global index again
     CHANGE_FORGET      = 2; // delete the rows of a dropped view or global index
     CHANGE_CLEAR       = 3; // delete the rows of a dropped table
@@ -1710,5 +1711,6 @@ message ChangePartRequest {
 }
 
 message ChangePartResponse {
-  int64 rows = 1; // of the base table that give a row
+  int64 rows            = 1; // of the base table that give a row
+  repeated uint32 noted = 2; // the shards whose log has the clock now
 }

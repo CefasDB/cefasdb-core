@@ -38,6 +38,9 @@ type wantedPart struct {
 func (m *Manager) AskPeer(ctx context.Context, sh *Shard, part pebble.Part, call func(context.Context, cefaspb.ReplicaClient) (final bool, err error)) error {
 	peers := m.candidatePeersForShard(sh)
 	if len(peers) == 0 {
+		if leader := leaderOf(sh); sh.Raft != nil && (leader == "" || leader == m.cfg.SelfID) {
+			return status.Errorf(codes.Unavailable, "cluster: shard %d has no leader yet", sh.ID) // it can be this node in a moment
+		}
 		return fmt.Errorf("cluster: shard %d has no reachable peer (voters=%v nonVoters=%v)", sh.ID, sh.Voters, sh.NonVoters)
 	}
 	ctx, cancel := context.WithCancel(ctx)

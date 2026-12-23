@@ -5,11 +5,13 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/CefasDb/cefasdb/internal/cluster"
 	"github.com/CefasDb/cefasdb/internal/storage"
 	pebble "github.com/CefasDb/cefasdb/internal/storage/adapter/pebble"
 	cefaspb "github.com/CefasDb/cefasdb/pkg/protocol"
@@ -186,4 +188,27 @@ func TestWritesWhileTheNodesStart(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestRebuildWaitsForALeader rebuilds a view as soon as the catalog has a leader. No other node
+// has replicas of the shards that do not lead yet, so there is nobody to ask instead.
+func TestRebuildWaitsForALeader(t *testing.T) {
+	t.Parallel()
+	c := newTestCluster(t, 1, 8, 0, false)
+	createEvents(t, c)
+	createEventViews(t, c)
+	node := c.nodes[0]
+	for range 20 {
+		c.stop(node)
+		c.start(t, node)
+		waitShardLeader(t, c.nodes, 0)
+		electing := slices.ContainsFunc(node.manager.Shards(), func(sh *cluster.Shard) bool { return !sh.Raft.IsLeader() })
+		if _, err := node.server.RefreshMaterializedView(context.Background(), &cefaspb.RefreshMaterializedViewRequest{Name: eventsView}); err != nil {
+			t.Fatalf("a rebuild while a shard elects its leader (%t): %v", electing, err)
+		}
+		if electing {
+			return
+		}
+	}
+	t.Fatal("every shard has a leader before shard 0")
 }

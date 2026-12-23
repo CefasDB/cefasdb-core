@@ -183,7 +183,7 @@ func TestMultiRaftCreateTableReplicatesMetadataShard(t *testing.T) {
 		if err != nil {
 			t.Fatalf("CreateTable via %s: %v", leader.id, err)
 		}
-	case <-time.After(5 * time.Second):
+	case <-time.After(20 * time.Second): // it waits some seconds for the shards that have no leader yet
 		t.Fatalf("CreateTable via %s timed out", leader.id)
 	}
 

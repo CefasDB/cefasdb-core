@@ -415,10 +415,11 @@ func (BatchWriteOp_Kind) EnumDescriptor() ([]byte, []int) {
 type ChangePartRequest_Change int32
 
 const (
-	ChangePartRequest_CHANGE_UNSPECIFIED ChangePartRequest_Change = 0 // only wait until the catalog of the node reaches the clock
-	ChangePartRequest_CHANGE_BUILD       ChangePartRequest_Change = 1 // write the rows of a view or a global index again
-	ChangePartRequest_CHANGE_FORGET      ChangePartRequest_Change = 2 // delete the rows of a dropped view or global index
-	ChangePartRequest_CHANGE_CLEAR       ChangePartRequest_Change = 3 // delete the rows of a dropped table
+	ChangePartRequest_CHANGE_UNSPECIFIED ChangePartRequest_Change = 0 // wait until the catalog of the node reaches the clock, and
+	// note that in the logs of the shards that the node leads
+	ChangePartRequest_CHANGE_BUILD  ChangePartRequest_Change = 1 // write the rows of a view or a global index again
+	ChangePartRequest_CHANGE_FORGET ChangePartRequest_Change = 2 // delete the rows of a dropped view or global index
+	ChangePartRequest_CHANGE_CLEAR  ChangePartRequest_Change = 3 // delete the rows of a dropped table
 )
 
 // Enum value maps for ChangePartRequest_Change.
@@ -15289,7 +15290,8 @@ func (x *ChangePartRequest) GetClock() uint64 {
 
 type ChangePartResponse struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
-	Rows          int64                  `protobuf:"varint,1,opt,name=rows,proto3" json:"rows,omitempty"` // of the base table that give a row
+	Rows          int64                  `protobuf:"varint,1,opt,name=rows,proto3" json:"rows,omitempty"`          // of the base table that give a row
+	Noted         []uint32               `protobuf:"varint,2,rep,packed,name=noted,proto3" json:"noted,omitempty"` // the shards whose log has the clock now
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -15329,6 +15331,13 @@ func (x *ChangePartResponse) GetRows() int64 {
 		return x.Rows
 	}
 	return 0
+}
+
+func (x *ChangePartResponse) GetNoted() []uint32 {
+	if x != nil {
+		return x.Noted
+	}
+	return nil
 }
 
 type TransactWriteOp_Put struct {
@@ -16801,9 +16810,10 @@ const file_cefas_proto_rawDesc = "" +
 	"\x12CHANGE_UNSPECIFIED\x10\x00\x12\x10\n" +
 	"\fCHANGE_BUILD\x10\x01\x12\x11\n" +
 	"\rCHANGE_FORGET\x10\x02\x12\x10\n" +
-	"\fCHANGE_CLEAR\x10\x03\"(\n" +
+	"\fCHANGE_CLEAR\x10\x03\">\n" +
 	"\x12ChangePartResponse\x12\x12\n" +
-	"\x04rows\x18\x01 \x01(\x03R\x04rows*\\\n" +
+	"\x04rows\x18\x01 \x01(\x03R\x04rows\x12\x14\n" +
+	"\x05noted\x18\x02 \x03(\rR\x05noted*\\\n" +
 	"\vConsistency\x12\x1b\n" +
 	"\x17CONSISTENCY_UNSPECIFIED\x10\x00\x12\x18\n" +
 	"\x14CONSISTENCY_EVENTUAL\x10\x01\x12\x16\n" +

@@ -438,7 +438,12 @@ func TestViewsDuringAnUpgrade(t *testing.T) {
 		}
 	}
 	put(0, 20)
+	c.lead(t, 1, c.nodes[1])
+	begin := time.Now()
 	createEventViews(t, c)
+	if took := time.Since(begin); took > 4*time.Second {
+		t.Errorf("the changes take %s: they wait for the leader of shard 1, but it is of an earlier version", took)
+	}
 	put(20, 40)
 	for _, node := range c.nodes {
 		reads := map[string]func() error{
@@ -511,10 +516,15 @@ func TestNodeWithoutAnAddress(t *testing.T) {
 	if create(leader, "without") {
 		t.Errorf("the keys of a table are ordered, but nobody can ask %s for its version", last.id)
 	}
+	c.lead(t, 1, last)
+	begin := time.Now()
 	if _, err := leader.server.CreateMaterializedView(ctx, &cefaspb.CreateMaterializedViewRequest{Descriptor_: &cefaspb.MaterializedViewDescriptor{
 		Name: "owners", BaseTable: "events", KeySchema: &cefaspb.KeySchema{Pk: "owner", Sk: "id"}, RefreshPolicy: &cefaspb.RefreshPolicy{Mode: cefaspb.RefreshPolicy_EAGER},
 	}}); err != nil {
 		t.Fatal(err)
+	}
+	if took := time.Since(begin); took > 4*time.Second {
+		t.Errorf("a change takes %s: it waits for the leader of shard 1, but nobody can ask that", took)
 	}
 	_, err := leader.server.RefreshMaterializedView(ctx, &cefaspb.RefreshMaterializedViewRequest{Name: "owners"})
 	if want := "node " + last.id + " has no address in cluster.grpcPeers"; status.Code(err) != codes.FailedPrecondition || !strings.Contains(err.Error(), want) {
@@ -599,6 +609,90 @@ func TestTTLReachesEveryShard(t *testing.T) {
 				t.Errorf("%s: %s has %d rows after the sweeps, want %d", api, node.id, left, rows/4)
 			}
 		}
+	}
+}
+
+// TestTTLWhileAShardElects sets a TTL just after the leader of a shard is gone. The next one
+// can be a node that does not have the change yet, so the log of the shard must say it.
+func TestTTLWhileAShardElects(t *testing.T) {
+	t.Parallel()
+	c := newTestCluster(t, 3, 2, 3, false)
+	c.lead(t, 0, c.nodes[0])
+	c.lead(t, 1, c.nodes[1])
+	c.createTable(t, &cefaspb.TableDescriptor{Name: "sessions", KeySchema: &cefaspb.KeySchema{Pk: "id"}})
+	gone := make(chan struct{})
+	go func() {
+		defer close(gone)
+		c.stop(c.nodes[1])
+	}()
+	old, _ := c.nodes[1].manager.Shard(1)
+	for old.Raft.IsLeader() {
+		time.Sleep(time.Millisecond)
+	}
+	begin := time.Now()
+	_, err := c.nodes[0].server.UpdateTimeToLive(context.Background(), &cefaspb.UpdateTimeToLiveRequest{
+		TableName: "sessions", TimeToLiveSpecification: &cefaspb.TimeToLiveSpecification{Enabled: true, AttributeName: "exp"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if took := time.Since(begin); took > 4*time.Second {
+		t.Errorf("the change takes %s, although the shard has a leader again", took)
+	}
+	<-gone
+	left := []*multiRaftServerNode{c.nodes[0], c.nodes[2]}
+	next, _ := waitShardLeader(t, left, 1).manager.Shard(1)
+	if _, err := next.Storage.LeadTerm(); err != nil {
+		t.Fatal(err)
+	}
+	known, err := next.Storage.Get(storage.KeyCatalogKnown())
+	if want := c.nodes[0].cat.Clock(); err != nil || binary.BigEndian.Uint64(known) < want {
+		t.Errorf("shard 1 requires the catalog as of %x (%v), but the TTL came with change %d", known, err, want)
+	}
+}
+
+// TestChangesAnswerInTime changes tables while the only replica of some rows is down. A client
+// with a short deadline still learns that its change is made: only the wait for the others
+// ends sooner.
+func TestChangesAnswerInTime(t *testing.T) {
+	t.Parallel()
+	c := newTestCluster(t, 3, 4, 1, false)
+	table := func(name string) *cefaspb.CreateTableRequest {
+		return &cefaspb.CreateTableRequest{Descriptor_: &cefaspb.TableDescriptor{Name: name, KeySchema: &cefaspb.KeySchema{Pk: "id"}}}
+	}
+	c.createTable(t, table("events").Descriptor_) // and every node has said that it is upgraded
+	shard, _ := c.nodes[0].manager.Shard(1)
+	down := c.nodes[slices.IndexFunc(c.nodes, func(n *multiRaftServerNode) bool { return n.id == shard.Voters[0] })]
+	node := c.nodes[slices.IndexFunc(c.nodes, func(n *multiRaftServerNode) bool { return n != down })]
+	c.lead(t, 0, node)
+	c.stop(down)
+	for _, change := range []struct {
+		name string
+		do   func(context.Context) error
+	}{
+		{"create a table", func(ctx context.Context) error {
+			_, err := node.server.CreateTable(ctx, table("more"))
+			return err
+		}},
+		{"set a TTL", func(ctx context.Context) error {
+			_, err := node.server.UpdateTimeToLive(ctx, &cefaspb.UpdateTimeToLiveRequest{
+				TableName: "events", TimeToLiveSpecification: &cefaspb.TimeToLiveSpecification{Enabled: true, AttributeName: "exp"}})
+			return err
+		}},
+		{"create a view", func(ctx context.Context) error {
+			_, err := node.server.CreateMaterializedView(ctx, &cefaspb.CreateMaterializedViewRequest{Descriptor_: &cefaspb.MaterializedViewDescriptor{
+				Name: "events_by_owner", BaseTable: "events", KeySchema: &cefaspb.KeySchema{Pk: "owner", Sk: "id"}, RefreshPolicy: &cefaspb.RefreshPolicy{Mode: cefaspb.RefreshPolicy_EAGER}}})
+			return err
+		}},
+		{"drop a table", func(ctx context.Context) error {
+			_, err := node.server.DropTable(ctx, &cefaspb.DropTableRequest{Name: "more"})
+			return err
+		}},
+	} {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		if err := change.do(ctx); err != nil || ctx.Err() != nil {
+			t.Errorf("%s: %v, and the client has the answer in time: %v", change.name, err, ctx.Err() == nil)
+		}
+		cancel()
 	}
 }
 

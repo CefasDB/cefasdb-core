@@ -86,6 +86,16 @@ func (m *Manager) EachPeer(ctx context.Context, do func(ctx context.Context, pee
 	return errs
 }
 
+// EveryPeerHasAddr says whether EachPeer can ask every other node.
+func (m *Manager) EveryPeerHasAddr() bool {
+	for _, addr := range m.peers() {
+		if addr == "" {
+			return false
+		}
+	}
+	return true
+}
+
 // peers returns the gRPC addresses of the other nodes, "" if the configuration has none.
 func (m *Manager) peers() map[string]string {
 	addrs := make(map[string]string)

@@ -229,6 +229,31 @@ func TestScanPeerStops(t *testing.T) {
 	}
 }
 
+// TestNobodyToAsk asks about a shard whose other replica is on a node without an address. The
+// caller should try again only as long as this node can lead the shard.
+func TestNobodyToAsk(t *testing.T) {
+	t.Parallel()
+	c := openRaftNodes(t, 2, 1, 2)
+	c.lead(t, 0, 0)
+	ask := func(node int, leader string, want codes.Code) {
+		t.Helper()
+		sh, _ := c.nodes[node].Shard(0)
+		for range 500 {
+			if leaderOf(sh) == leader {
+				break
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		if err := c.nodes[node].AskPeer(context.Background(), sh, pebble.Part{}, nil); status.Code(err) != want {
+			t.Errorf("n%d says %v while %q leads, want %s", node, err, leader, want)
+		}
+	}
+	ask(0, "n0", codes.Unavailable) // it may have come to lead after the caller tried
+	ask(1, "n0", codes.Unknown)
+	c.stop(t, 0)
+	ask(1, "", codes.Unavailable)
+}
+
 // TestWantedPart sends the request for a part to a peer that is in step, behind or
 // ahead, or that has no such header.
 func TestWantedPart(t *testing.T) {

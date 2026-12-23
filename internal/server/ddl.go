@@ -227,7 +227,7 @@ func (c *core) dropTable(ctx context.Context, name string) error {
 		return err
 	}
 	c.dropPluginIndexes(func(desc index.Descriptor) bool { return desc.Table == name })
-	ctx, cancel := context.WithTimeout(ctx, clearTimeout)
+	ctx, cancel := forOthers(ctx, clearTimeout)
 	defer cancel()
 	_ = c.clearDropped(ctx, name) // what is left goes before a table gets this name again
 	return nil
@@ -236,6 +236,15 @@ func (c *core) dropTable(ctx context.Context, name string) error {
 // clearTimeout bounds how long a drop waits for the shards to delete the rows, and the
 // creation of a table for those that have none, as far as the catalog knows.
 const clearTimeout = 2 * time.Second
+
+// forOthers bounds how long a change of the catalog waits for the others, which is not
+// needed for the change itself: the caller must still get the answer before its deadline.
+func forOthers(ctx context.Context, limit time.Duration) (context.Context, context.CancelFunc) {
+	if deadline, ok := ctx.Deadline(); ok {
+		limit = min(limit, time.Until(deadline)/2)
+	}
+	return context.WithTimeout(ctx, limit)
+}
 
 // clearDropped deletes the rows of a dropped table that the drop left: those on the other
 // shards, and those of writes that began before it. They would be rows of a new table with
@@ -253,7 +262,7 @@ func (c *core) clearDropped(ctx context.Context, table string) error {
 	}
 	if drop == 0 { // no other shard has rows, unless an older version dropped the table
 		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(ctx, clearTimeout)
+		ctx, cancel = forOthers(ctx, clearTimeout)
 		defer cancel()
 	}
 	err = c.tellParts(ctx, cefaspb.ChangePartRequest_CHANGE_CLEAR, table, c.cat.Clock())
@@ -319,45 +328,106 @@ func (c *core) dropGlobalIndex(name string) error {
 // tellPeers waits until every node writes and answers with the last change of the catalog.
 // The others follow the log of shard 0, which takes them a moment. A node that does not
 // answer in time, as in catalogTimeout, may still not have it. If it comes to lead a shard
-// later, it does not write there before it does.
+// later, it does not write there before it does: the leaders note the change in the logs of
+// their shards. If a shard has none now, its next leader is asked too.
 func (c *core) tellPeers(ctx context.Context) {
 	if c.manager == nil {
 		return
 	}
-	ctx, cancel := context.WithTimeout(ctx, catalogTimeout)
+	ctx, cancel := forOthers(ctx, catalogTimeout)
 	defer cancel()
 	req := &cefaspb.ChangePartRequest{Clock: c.cat.Clock()}
+	noted := newNotes(c.manager)
 	var here sync.WaitGroup
-	here.Go(func() { _ = c.knows(ctx, req.GetClock()) })
+	here.Go(func() {
+		_ = noted.ask(ctx, func() ([]uint32, error) {
+			shards, err := c.knows(ctx, req.GetClock())
+			return shards, partErr(err)
+		})
+	})
 	c.manager.EachPeer(ctx, func(ctx context.Context, peer *grpc.ClientConn) error {
-		_, err := cefaspb.NewReplicaClient(peer).ChangePart(ctx, req)
-		return err
+		return noted.ask(ctx, func() ([]uint32, error) {
+			resp, err := cefaspb.NewReplicaClient(peer).ChangePart(ctx, req)
+			return resp.GetNoted(), err
+		})
 	})
 	here.Wait()
 }
 
-// knows waits until this node has a change of the catalog. No later leader of the shards
-// that this node leads writes without it.
-func (c *core) knows(ctx context.Context, clock uint64) error {
+// notes says which shards do not have a change of the catalog in their log yet.
+type notes struct {
+	mu      sync.Mutex
+	missing map[uint32]bool
+	end     func()
+	ended   <-chan struct{} // none is missing, or nobody can say so
+}
+
+func newNotes(m *cluster.Manager) *notes {
+	ended, end := context.WithCancel(context.Background())
+	n := &notes{missing: make(map[uint32]bool), end: end, ended: ended.Done()}
+	for _, sh := range m.Shards() {
+		if sh.Raft != nil || !sh.HasReplica() {
+			n.missing[sh.ID] = true
+		}
+	}
+	if !m.EveryPeerHasAddr() {
+		end()
+	}
+	return n
+}
+
+// ask asks a node, and again as long as a shard is missing: the node can have come to lead
+// it. A node of an earlier version, or one that refuses the call, never says what it leads.
+func (n *notes) ask(ctx context.Context, knows func() (shards []uint32, err error)) error {
+	for {
+		shards, err := knows()
+		n.mu.Lock()
+		for _, id := range shards {
+			delete(n.missing, id)
+		}
+		if code := status.Code(err); len(n.missing) == 0 || code != codes.OK && code != codes.Unavailable {
+			n.end()
+		}
+		n.mu.Unlock()
+		select {
+		case <-n.ended:
+			return err
+		case <-ctx.Done():
+			return err
+		case <-time.After(50 * time.Millisecond):
+		}
+	}
+}
+
+// knows waits until this node has a change of the catalog, and notes that in the logs of the
+// shards that it leads, which it returns: no later leader of them writes without it.
+func (c *core) knows(ctx context.Context, clock uint64) (noted []uint32, err error) {
 	if err := c.catalogReaches(ctx, clock); err != nil || clock == 0 || c.manager == nil {
-		return err
+		return nil, err
+	}
+	type note struct {
+		shard uint32
+		err   error
 	}
 	shards := slices.DeleteFunc(c.manager.Shards(), func(sh *cluster.Shard) bool { return sh.Raft == nil || !sh.Raft.IsLeader() })
-	notes := make(chan error, len(shards)) // nobody may be waiting any more
+	done := make(chan note, len(shards)) // nobody may be waiting any more
 	for _, sh := range shards {
-		c.db.Go(func(context.Context) { notes <- sh.Storage.NoteCatalog() })
+		c.db.Go(func(context.Context) { done <- note{sh.ID, sh.Storage.NoteCatalog()} })
 	}
 	for range shards {
 		select {
-		case err := <-notes:
-			if err != nil && !leaderChanged(err) { // the next leader has another node to tell it
-				return err
+		case n := <-done:
+			switch {
+			case n.err == nil:
+				noted = append(noted, n.shard)
+			case !leaderChanged(n.err):
+				return noted, n.err
 			}
 		case <-ctx.Done():
-			return ctx.Err()
+			return noted, ctx.Err()
 		}
 	}
-	return nil
+	return noted, nil
 }
 
 // forget deletes the rows of dropped views and global indexes that the drop left, in the
