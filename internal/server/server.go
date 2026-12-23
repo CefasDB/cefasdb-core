@@ -460,7 +460,7 @@ func mapWriteErr(err error) int {
 	if errors.Is(err, craft.ErrNotLeader) {
 		return http.StatusServiceUnavailable
 	}
-	if errors.Is(err, pebble.ErrDraining) {
+	if errors.Is(err, pebble.ErrDraining) || errors.Is(err, pebble.ErrClosed) {
 		return http.StatusServiceUnavailable
 	}
 	if errors.Is(err, pebble.ErrThrottled) {

@@ -39,6 +39,9 @@ var _ storage.Engine = (*DB)(nil)
 // carrying the leader's HTTP URL when known.
 var ErrNotLeader = errors.New("cefas/storage: not leader")
 
+// ErrClosed is returned for work that a store can no longer do because it closes.
+var ErrClosed = errors.New("cefas/storage: closed")
+
 // ErrDraining is returned by caller-facing write APIs after the
 // process has entered shutdown drain. Raft FSM apply paths bypass this
 // gate so already-committed entries can still flush cleanly.

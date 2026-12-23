@@ -1,10 +1,14 @@
 package pebble
 
 import (
+	"errors"
+	"math"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/CefasDb/cefasdb/pkg/types"
 )
 
 // TestLaneExecutor_DRRSharesRatio is the foundation acceptance test
@@ -67,10 +71,10 @@ func TestLaneExecutor_DRRSharesRatio(t *testing.T) {
 	wantOlap := float64(olapShares) / float64(olapShares+oltpShares)
 	wantOltp := float64(oltpShares) / float64(olapShares+oltpShares)
 
-	if abs(olapRatio-wantOlap) > tolerance {
+	if math.Abs(olapRatio-wantOlap) > tolerance {
 		t.Errorf("olap ratio %.3f off target %.3f (±%.3f)", olapRatio, wantOlap, tolerance)
 	}
-	if abs(oltpRatio-wantOltp) > tolerance {
+	if math.Abs(oltpRatio-wantOltp) > tolerance {
 		t.Errorf("oltp ratio %.3f off target %.3f (±%.3f)", oltpRatio, wantOltp, tolerance)
 	}
 }
@@ -96,6 +100,83 @@ func TestLaneExecutor_FastPathOnly(t *testing.T) {
 	}
 }
 
+// TestLaneExecutor_NoLevelStarves keeps the default level and a named one busy. The
+// default level has one share: that is what it must get, and all that it may get.
+func TestLaneExecutor_NoLevelStarves(t *testing.T) {
+	for _, shares := range []int{1, 4} {
+		l := newLaneExecutor("test", 2, 64)
+		served := map[string]*atomic.Int64{types.DefaultServiceLevelName: {}, "named": {}}
+		stop := make(chan struct{})
+		var wg sync.WaitGroup
+		for name, n := range served {
+			for range 32 {
+				wg.Go(func() {
+					for {
+						select {
+						case <-stop:
+							return
+						default:
+						}
+						if err := l.submitSL(name, shares, func() error {
+							n.Add(1)
+							time.Sleep(100 * time.Microsecond)
+							return nil
+						}); err != nil {
+							t.Error(err)
+							return
+						}
+					}
+				})
+			}
+		}
+		time.Sleep(300 * time.Millisecond)
+		close(stop)
+		wg.Wait()
+		l.Close()
+		byDefault, named := float64(served[types.DefaultServiceLevelName].Load()), float64(served["named"].Load())
+		if got := named / (named + byDefault); math.Abs(got-float64(shares)/float64(shares+1)) > 0.08 {
+			t.Errorf("with %d shares the named level got %.2f of the turns: %v of %v", shares, got, named, named+byDefault)
+		}
+	}
+}
+
+// TestLaneExecutor_CloseAnswersEveryJob closes an executor that many goroutines use.
+// Each job must run or fail, and none may wait forever.
+func TestLaneExecutor_CloseAnswersEveryJob(t *testing.T) {
+	for round := range 200 {
+		l := newLaneExecutor("test", 2, 4)
+		var ran, done atomic.Int64
+		var wg sync.WaitGroup
+		for i := range 16 {
+			wg.Go(func() {
+				for {
+					err := l.submitSL([]string{"", "a", "b"}[i%3], 2, func() error {
+						ran.Add(1)
+						return nil
+					})
+					if errors.Is(err, ErrClosed) {
+						return
+					}
+					if err != nil {
+						t.Error(err)
+						return
+					}
+					done.Add(1)
+				}
+			})
+		}
+		time.Sleep(time.Duration(round) * time.Microsecond)
+		l.Close()
+		wg.Wait()
+		if ran.Load() != done.Load() {
+			t.Fatalf("%d jobs ran, %d callers know", ran.Load(), done.Load())
+		}
+		if n := l.snapshot().QueueDepth; n != 0 {
+			t.Fatalf("%d jobs left in the queue", n)
+		}
+	}
+}
+
 // TestLaneExecutor_SnapshotIncludesPerSL verifies the per-SL view
 // surfaces once a non-default SL has been used.
 func TestLaneExecutor_SnapshotIncludesPerSL(t *testing.T) {
@@ -117,11 +198,4 @@ func TestLaneExecutor_SnapshotIncludesPerSL(t *testing.T) {
 	if sl.Served < 5 {
 		t.Errorf("Served = %d, want >= 5", sl.Served)
 	}
-}
-
-func abs(x float64) float64 {
-	if x < 0 {
-		return -x
-	}
-	return x
 }

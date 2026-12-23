@@ -1855,7 +1855,7 @@ func mapStorageErr(err error) error {
 		return status.Error(codes.FailedPrecondition, err.Error())
 	case errors.Is(err, craft.ErrNotLeader):
 		return status.Error(codes.FailedPrecondition, err.Error())
-	case errors.Is(err, pebble.ErrDraining), errors.Is(err, pebble.ErrReadUnavailable):
+	case errors.Is(err, pebble.ErrDraining), errors.Is(err, pebble.ErrReadUnavailable), errors.Is(err, pebble.ErrClosed):
 		return status.Error(codes.Unavailable, err.Error())
 	case errors.Is(err, pebble.ErrThrottled):
 		return status.Error(codes.ResourceExhausted, err.Error())
