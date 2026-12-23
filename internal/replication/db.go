@@ -8,6 +8,7 @@ import (
 	"net"
 	"os"
 	"slices"
+	"sync"
 	"time"
 
 	pebbledb "github.com/cockroachdb/pebble"
@@ -166,6 +167,9 @@ type DB struct {
 	leaderCh chan bool
 	stopCh   chan struct{}
 
+	doubt    chan struct{} // the log has lost its end: see settleLoop
+	settling sync.WaitGroup
+
 	// Apply coalescer: Replicate submits to applyCh; one loop pops
 	// requests, merges concurrent ones into a single pebble.Batch,
 	// and submits a single raft.Apply with the merged Repr. Collapses
@@ -234,6 +238,7 @@ func Open(ctx context.Context, cfg Config, pdb *pebbledb.DB, raftStores ...*pebb
 		payloadEncoder: payloadEncoder,
 		leaderCh:       make(chan bool, 8),
 		stopCh:         make(chan struct{}),
+		doubt:          make(chan struct{}, 1),
 		applyCh:        make(chan *applyReq, raftApplyChanBuf),
 		applyStopped:   make(chan struct{}),
 	}
@@ -257,7 +262,13 @@ func Open(ctx context.Context, cfg Config, pdb *pebbledb.DB, raftStores ...*pebb
 	if d.fsm.history, err = openHistory(logs, stable, snaps, pdb); err != nil {
 		return nil, fmt.Errorf("raft log: %w", err)
 	}
-	logs.cut = func() { d.fsm.cuts.Add(1) }
+	logs.cut = func() {
+		d.fsm.cuts.Add(1)
+		select {
+		case d.doubt <- struct{}{}:
+		default:
+		}
+	}
 
 	t := &transport{}
 	if cfg.StreamLayer != nil {
@@ -319,6 +330,7 @@ func Open(ctx context.Context, cfg Config, pdb *pebbledb.DB, raftStores ...*pebb
 
 	go d.forwardLeaderChanges()
 	go d.applyLoop()
+	d.settling.Go(d.settleLoop)
 
 	_ = ctx
 	return d, nil
@@ -356,6 +368,32 @@ func (d *DB) forwardLeaderChanges() {
 	}
 }
 
+// settleLoop ends the doubt of the store after the log has lost its end. The next command
+// ends it too, but there may be none for long, and until then this node answers with writes
+// that the others do not have.
+func (d *DB) settleLoop() {
+	said := ""
+	for {
+		for wait := 25 * time.Millisecond; d.fsm.inDoubt(); wait = min(2*wait, time.Second) {
+			err := d.fsm.settleNow(max(d.raft.CommitIndex(), d.raft.AppliedIndex()))
+			if err != nil && err.Error() != said {
+				said = err.Error()
+				fmt.Fprintf(d.fsm.out, "raft: compare the store with the log: %v\n", err)
+			}
+			select {
+			case <-d.stopCh:
+				return
+			case <-time.After(wait):
+			}
+		}
+		select {
+		case <-d.stopCh:
+			return
+		case <-d.doubt:
+		}
+	}
+}
+
 // Close stops raft and the transport. Does NOT close the Pebble store
 // — the storage layer keeps ownership.
 func (d *DB) Close() error {
@@ -367,6 +405,7 @@ func (d *DB) Close() error {
 	default:
 		close(d.stopCh)
 	}
+	d.settling.Wait()
 	if d.raft != nil {
 		if err := d.raft.Shutdown().Error(); err != nil {
 			return fmt.Errorf("raft shutdown: %w", err)
@@ -656,10 +695,28 @@ func (d *DB) Barrier(timeout time.Duration) error {
 		return fmt.Errorf("raft: not initialised")
 	}
 	if d.fsm.inDoubt() {
+		if err := d.outgrow(timeout); err != nil {
+			return err
+		}
 		// The store may have to change even if no command follows. A barrier does not reach it.
 		return applyResult(d.raft.Apply(nil, timeout))
 	}
 	return mapApplyError(d.raft.Barrier(timeout).Error())
+}
+
+// outgrow makes the log of this leader as long as what Raft has applied here. If the other
+// voters lost their last entries in a crash, and this one gave up its own for theirs, the log
+// can be shorter. Raft never answers for the entries that take the place of applied ones.
+func (d *DB) outgrow(timeout time.Duration) error {
+	for until := time.Now().Add(timeout); d.raft.LastIndex() < d.raft.AppliedIndex(); d.raft.Apply(nil, timeout) {
+		if !d.IsLeader() {
+			return ErrNotLeader
+		}
+		if time.Now().After(until) {
+			return fmt.Errorf("raft: the log is still shorter than what is applied, after %s", timeout)
+		}
+	}
+	return nil
 }
 
 // canPropose returns nil on a leader whose store is what the log says. A new entry is made

@@ -225,6 +225,8 @@ func TestStoreServesOnlyItsPartitions(t *testing.T) {
 				db.StoreReplacing()
 				if !op.write {
 					expect("loading a snapshot", mine, ErrLoading)
+					applyRecord(t, db, ownsLowerHalf(t))
+					expect("following the log after it", mine, ErrLoading)
 				}
 				requireLockTestSuccess(t, db.StoreReplaced())
 				expect("after loading", mine, op.want)
@@ -232,6 +234,17 @@ func TestStoreServesOnlyItsPartitions(t *testing.T) {
 			})
 		}
 	}
+}
+
+// applyRecord gives a store a record as the log does.
+func applyRecord(t *testing.T, db *DB, o *Ownership) {
+	t.Helper()
+	raw, err := encodeOwnership(o)
+	requireLockTestSuccess(t, err)
+	b := db.Batch()
+	defer b.Close()
+	requireLockTestSuccess(t, b.Set(storage.OwnershipKey, raw, nil))
+	requireLockTestSuccess(t, db.ApplyCommittedBatch(b.Repr(), nil))
 }
 
 // The error says where the partition is, and the record survives a restart.
@@ -386,10 +399,15 @@ func TestPartReads(t *testing.T) {
 			}
 		}
 		db.StoreReplacing()
+		applyRecord(t, db, ownsLowerHalf(t))
 		for _, read := range manyReads() {
 			if _, err := read.run(db.Part(lower), td); !errors.Is(err, ErrLoading) {
 				t.Errorf("%s, %s: err = %v, want ErrLoading", class, read.name, err)
 			}
+		}
+		requireLockTestSuccess(t, db.StoreReplaced())
+		for _, read := range manyReads() {
+			check("lower, after a snapshot", read, db.Part(lower), 20, isLower)
 		}
 	}
 }
@@ -972,6 +990,7 @@ func TestOnApply(t *testing.T) {
 		return errors.Join(b.Set([]byte("cefas/dir/a"), []byte("2"), nil), b.Set([]byte("cefas/dirt"), nil, nil), b.Delete([]byte("cefas/dir/b"), nil))
 	})
 	db.StoreReplacing()
+	apply(func(b *pebbledb.Batch) error { return b.Set([]byte("cefas/watched"), []byte("3"), nil) }) // readers do not see it yet
 	requireLockTestSuccess(t, db.StoreReplaced())
 	if want := []string{"cefas/watched=1", ""}; !slices.Equal(one, want) {
 		t.Errorf("one key: calls %q, want %q", one, want)

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 
 	"github.com/cespare/xxhash/v2"
 	pebbledb "github.com/cockroachdb/pebble"
@@ -24,7 +25,7 @@ import (
 // set, neither of them waits for the disk, and each loses another number of last writes.
 // Then the store has writes that the log does not know. If the other voters still have
 // them, they come again. If not, the store must not keep them: the next entries were made
-// without them. See settle.
+// without them. See follow.
 
 // logID tells a log from another one that takes its place, for instance because somebody
 // has deleted the files of the first.
@@ -48,8 +49,14 @@ func (m mark) is(entry *hraft.Log) bool {
 	return m.index == entry.Index && m.term == entry.Term && (m.entry == 0 || m.entry == digest(entry))
 }
 
-// digest tells entries with the same index and term from each other. A crash can take the
-// last term from every voter, and then they use it again, maybe for the same write.
+// after says whether the entry of a mark is the more recent one. A leader has a higher term
+// than those before it, also if its first entries take the place of theirs.
+func (m mark) after(other mark) bool {
+	return m.term > other.term || m.term == other.term && m.index > other.index
+}
+
+// digest tells entries with the same index and term from each other. There are none as long
+// as the voters remember their votes, for which they wait for the disk.
 func digest(entry *hraft.Log) uint64 {
 	return xxhash.Sum64(entry.Data) ^ uint64(entry.AppendedAt.UnixNano())
 }
@@ -136,6 +143,27 @@ func (h *history) newest() (hraft.SnapshotMeta, error) {
 	return *all[0], nil
 }
 
+// end returns the last entry of the log, or that of a snapshot which knows more. A snapshot
+// can also have writes of an earlier term that the voters have lost since.
+func (h *history) end() (index, term uint64, err error) {
+	snapshot, err := h.newest()
+	if err != nil {
+		return 0, 0, err
+	}
+	last, err := h.logs.LastIndex()
+	if err != nil {
+		return 0, 0, err
+	}
+	var entry hraft.Log
+	if _, err := h.get(last, &entry); err != nil {
+		return 0, 0, err
+	}
+	if last >= snapshot.Index || entry.Term > snapshot.Term {
+		return last, entry.Term, nil
+	}
+	return snapshot.Index, snapshot.Term, nil
+}
+
 func (h *history) get(index uint64, entry *hraft.Log) (found bool, err error) {
 	*entry = hraft.Log{}
 	err = h.logs.GetLog(index, entry)
@@ -182,14 +210,14 @@ func (h *history) alone(self hraft.ServerID, snapshot hraft.SnapshotMeta, last u
 	return alone, nil
 }
 
-// leads says whether the log leads from the state after an entry to the entry next. It does
-// not if it lost that entry, or one in between.
-func (h *history) leads(index, term uint64, next *hraft.Log) (bool, error) {
+// leads says whether the log leads from the state after an entry to that after the entry to.
+// It does not if it lost the first, or one in between.
+func (h *history) leads(index, term, to uint64) (bool, error) {
 	var entry hraft.Log
-	if found, err := h.get(index, &entry); err != nil || index >= next.Index || found && entry.Term != term {
+	if found, err := h.get(index, &entry); err != nil || index > to || found && entry.Term != term {
 		return false, err
 	}
-	for i := index + 1; i < next.Index; i++ {
+	for i := index + 1; i <= to; i++ {
 		if found, err := h.get(i, &entry); err != nil || !found {
 			return false, err
 		}
@@ -214,13 +242,13 @@ func (f *fsm) resume(self hraft.ServerID) (bool, error) {
 	if covers, err := f.history.covers(m, snapshot.Index); err != nil || !covers {
 		return false, err
 	}
-	f.last, f.seen = m, snapshot.Index
+	f.last, f.seen, f.told = m, snapshot.Index, m
 	last, err := f.history.logs.LastIndex()
 	if err != nil {
 		return false, err
 	}
 	if last = max(last, snapshot.Index); m.index <= last {
-		return true, nil
+		return true, f.settleNow(snapshot.Index)
 	}
 	if alone, err := f.history.alone(self, snapshot, last); err != nil || !alone {
 		return true, err
@@ -235,7 +263,10 @@ func (f *fsm) resume(self hraft.ServerID) (bool, error) {
 	} else if found {
 		f.last = markOf(f.history.log, &entry)
 	}
-	return true, f.pebble.Set(storage.AppliedKey, f.last.encode(), pebbledb.Sync)
+	if err := f.pebble.Set(storage.AppliedKey, f.last.encode(), pebbledb.Sync); err != nil {
+		return false, err
+	}
+	return true, f.settleNow(snapshot.Index)
 }
 
 // inDoubt says whether the log lost its end since the store last compared itself with it.
@@ -249,63 +280,110 @@ func (f *fsm) settle(next *hraft.Log) (bool, error) {
 	if found, err := f.history.get(next.Index, &entry); err != nil || !found || !markOf(f.history.log, next).is(&entry) {
 		return false, err // it was waiting here when the log lost it
 	}
-	from := f.last.index
-	found, err := f.history.get(from, &entry)
-	switch {
-	case err != nil:
-		return false, err
-	case found && f.last.is(&entry):
-	case !found && from < next.Index:
-		// The log begins later, after a snapshot that the store has.
-		first, err := f.history.logs.FirstIndex()
-		if err != nil {
-			return false, err
-		}
-		from = max(from, first-1)
-	case !found && next.Term <= f.last.term && len(next.Data) > 0:
-		return false, nil // The other voters send again what the store has, this entry included.
-	default:
-		if from, err = f.restart(next); err != nil {
-			return false, err
-		}
+	known := next.Term
+	if len(next.Data) == 0 { // the first command of a leader that does not wait for what its log lost
+		known = math.MaxUint64
 	}
-	for i := from + 1; i < next.Index; i++ { // those that Raft believes to be applied
-		if err := f.history.logs.GetLog(i, &entry); err != nil {
-			return false, err
-		}
-		f.apply(&entry)
+	follows, err := f.follow(next.Index, known, next.Index-1)
+	if err != nil || !follows {
+		return false, err
 	}
 	f.settled.Store(cuts)
 	return true, nil
 }
 
-// restart takes the store back to a state from which the log leads to the entry next, and
-// returns the last entry of that state.
-func (f *fsm) restart(next *hraft.Log) (uint64, error) {
+// settleNow is settle if no command comes: there may be none for long. Raft has passed on
+// the entries up to raftHas, or will do so. If the log has fewer now, it does not pass on those
+// that take their place, so the store stays in doubt until it has got them here.
+func (f *fsm) settleNow(raftHas uint64) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	cuts := f.cuts.Load()
+	if cuts == f.settled.Load() {
+		return nil
+	}
+	last, term, err := f.history.end()
+	if err != nil {
+		return err
+	}
+	to := last
+	if raftHas < last {
+		var entry hraft.Log
+		if _, err := f.history.get(raftHas, &entry); err != nil {
+			return err
+		}
+		to, term = raftHas, entry.Term
+	}
+	if follows, err := f.follow(to, term, to); err != nil || !follows || last < raftHas {
+		return err
+	}
+	f.settled.Store(cuts)
+	return nil
+}
+
+// follow makes the store what the log says after the entry to. It returns false if that is
+// not certain yet: the entry known, of the given term, is the last one that is known not to
+// change, and the others can still send again what this log lost.
+func (f *fsm) follow(known, term, to uint64) (bool, error) {
+	first, err1 := f.history.logs.FirstIndex()
+	last, err2 := f.history.logs.LastIndex()
+	var entry hraft.Log
+	from := f.last.index
+	found, err3 := f.history.get(from, &entry)
+	if err := errors.Join(err1, err2, err3); err != nil {
+		return false, err
+	}
+	switch {
+	case found && f.last.is(&entry):
+	case !found && from < last && !f.partial:
+		from = max(from, first-1) // the log begins later, after a snapshot that the store has
+	case term > f.last.term, from <= known && (found || f.partial):
+		var err error
+		if from, err = f.restart(to); err != nil {
+			return false, err
+		}
+	default:
+		return false, nil
+	}
+	for i := from + 1; i <= to; i++ {
+		if err := f.history.logs.GetLog(i, &entry); err != nil {
+			return false, err
+		}
+		f.apply(&entry)
+	}
+	f.has = max(from, to)
+	if f.partial {
+		return true, f.loaded()
+	}
+	return true, nil
+}
+
+// restart takes the store back to a state from which the log leads to that after the entry
+// to, and returns the last entry of that state.
+func (f *fsm) restart(to uint64) (uint64, error) {
 	fmt.Fprintf(f.out, "raft: the store has writes up to entry %d that the log lost. It begins again.\n", f.last.index)
 	snapshots, err := f.history.snaps.List() // the newest first
 	if err != nil {
 		return 0, err
 	}
 	for _, snapshot := range snapshots {
-		if leads, err := f.history.leads(snapshot.Index, snapshot.Term, next); err != nil {
+		if leads, err := f.history.leads(snapshot.Index, snapshot.Term, to); err != nil {
 			return 0, err
 		} else if leads {
 			_, source, err := f.history.snaps.Open(snapshot.ID)
 			if err != nil {
 				return 0, err
 			}
-			return snapshot.Index, f.Restore(source)
+			return snapshot.Index, f.load(source)
 		}
 	}
-	if leads, err := f.history.leads(0, 0, next); err != nil {
+	if leads, err := f.history.leads(0, 0, to); err != nil {
 		return 0, err
 	} else if leads && f.history.whole {
-		return 0, f.Restore(io.NopCloser(bytes.NewReader(emptySnapshot())))
+		return 0, f.load(io.NopCloser(bytes.NewReader(emptySnapshot())))
 	}
 	fmt.Fprintf(f.out, "raft: nothing to begin with: the store can differ from those of the other voters.\n")
-	f.last = mark{log: f.history.log, index: next.Index - 1}
-	return f.last.index, nil
+	return to, nil
 }
 
 // snapshotStore lets the state machine know which snapshot it restores.

@@ -9,6 +9,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"io"
+	"sync"
 	"sync/atomic"
 
 	pebbledb "github.com/cockroachdb/pebble"
@@ -37,10 +38,15 @@ type fsm struct {
 
 	history history
 	out     io.Writer     // for what the operator should know
-	last    mark          // up to where the store has the log
-	seen    uint64        // the last entry from Raft, which is before last after a start
 	cuts    atomic.Uint64 // how often the log has lost its end, or may have
 	settled atomic.Uint64 // up to which of these cuts the store agrees with the log
+
+	mu      sync.Mutex // Raft calls one after the other, but settleNow comes from elsewhere
+	last    mark       // the last entry that the store has
+	has     uint64     // up to where it has the log, unless in doubt: entries after last can be without effect
+	seen    uint64     // the last entry from Raft, which is before last after a start
+	told    mark       // the last entry that subscribers got: a store that begins again does not repeat them
+	partial bool       // between load and loaded
 }
 
 // inTerm is the Extensions of a log entry that takes effect only in one term.
@@ -68,6 +74,8 @@ func (f *fsm) Apply(log *hraft.Log) any {
 	if log == nil || log.Type != hraft.LogCommand {
 		return nil
 	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	if f.inDoubt() {
 		if apply, err := f.settle(log); err != nil {
 			fmt.Fprintf(f.out, "raft: apply entry %d: %v\n", log.Index, err)
@@ -77,9 +85,10 @@ func (f *fsm) Apply(log *hraft.Log) any {
 		}
 	}
 	f.seen = log.Index
-	if log.Index <= f.last.index {
+	if log.Index <= f.has {
 		return nil
 	}
+	f.has = log.Index
 	return f.apply(log)
 }
 
@@ -96,8 +105,12 @@ func (f *fsm) apply(log *hraft.Log) any {
 	}
 	f.last = markOf(f.history.log, log)
 	applied := f.last.encode()
+	isNew := f.last.after(f.told)
+	if isNew {
+		f.told = f.last
+	}
 
-	if f.publisher != nil {
+	if f.publisher != nil && isNew {
 		if err := applyAndPublish(f.pebble, repr, applied, log.Index, f.publisher, f.applier); err != nil {
 			return fmt.Errorf("fsm apply (cdc): %w", err)
 		}
@@ -132,6 +145,8 @@ func (f *fsm) apply(log *hraft.Log) any {
 // Raft labels it with the last entry that it has passed on. The store must not have
 // later ones.
 func (f *fsm) Snapshot() (hraft.FSMSnapshot, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	if f.inDoubt() || f.seen < f.last.index {
 		return nil, hraft.ErrNothingNewToSnapshot
 	}
@@ -142,32 +157,50 @@ func (f *fsm) Snapshot() (hraft.FSMSnapshot, error) {
 // Restore wipes the local cefas/ range and re-populates it from rc.
 // Called by raft on startup or after an install_snapshot RPC.
 func (f *fsm) Restore(rc io.ReadCloser) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if err := f.load(rc); err != nil {
+		return err
+	}
+	return f.loaded()
+}
+
+// load replaces the store. Until loaded runs, the store refuses reads: they must not see it
+// half replaced.
+func (f *fsm) load(rc io.ReadCloser) error {
 	defer rc.Close()
-	// The applier keeps parts of the store in memory, and its reads must not see
-	// a store that is half replaced.
-	store, _ := f.applier.(interface {
-		StoreReplacing()
-		StoreReplaced() error
-	})
-	if store != nil {
+	f.partial = true
+	if store, ok := f.applier.(replaceable); ok {
 		store.StoreReplacing()
 	}
 	if err := readSnapshot(rc, f.pebble); err != nil {
 		return fmt.Errorf("fsm restore: %w", err)
 	}
-	f.last, f.seen = mark{log: f.history.log}, 0
+	f.last, f.has, f.seen = mark{log: f.history.log}, 0, 0
 	if snapshot, ok := snapshotOf(rc); ok {
-		f.last.index, f.last.term, f.seen = snapshot.Index, snapshot.Term, snapshot.Index
+		f.last.index, f.last.term = snapshot.Index, snapshot.Term
+		f.has, f.seen = snapshot.Index, snapshot.Index
 		if err := f.pebble.Set(storage.AppliedKey, f.last.encode(), pebbledb.NoSync); err != nil {
 			return fmt.Errorf("fsm restore: %w", err)
 		}
 	}
-	if store != nil {
+	return nil
+}
+
+func (f *fsm) loaded() error {
+	if store, ok := f.applier.(replaceable); ok {
 		if err := store.StoreReplaced(); err != nil {
 			return fmt.Errorf("fsm restore: %w", err)
 		}
 	}
+	f.partial = false
 	return nil
+}
+
+// replaceable is an applier that keeps parts of the store in memory.
+type replaceable interface {
+	StoreReplacing()
+	StoreReplaced() error
 }
 
 type fsmSnapshot struct {

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"maps"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -31,10 +32,26 @@ type replica struct {
 
 	passed  uint64 // the last entry that Raft has passed on
 	batches int    // how many the store got
+	seen    int    // how many of them a reader could see come
+	loading bool
+	onBatch func() // runs before the store gets one
+}
+
+func (r *replica) StoreReplacing() { r.loading = true }
+
+func (r *replica) StoreReplaced() error {
+	r.loading = false
+	return nil
 }
 
 func (r *replica) ApplyCommittedBatch(repr, applied []byte) error {
 	r.batches++
+	if !r.loading {
+		r.seen++
+	}
+	if r.onBatch != nil {
+		r.onBatch()
+	}
 	b := r.store.NewBatch()
 	defer b.Close()
 	if err := b.SetRepr(bytes.Clone(repr)); err != nil {
@@ -187,14 +204,39 @@ func (r *replica) want(batches int, before map[string]uint64, from, to uint64) {
 	if r.batches != batches {
 		r.t.Errorf("the store got %d batches, want %d", r.batches, batches)
 	}
+	if r.loading {
+		r.t.Error("the store refuses reads")
+	}
 	r.batches = 0
 }
 
+// settle is what a DB does when the store is in doubt and no command comes.
+func (r *replica) settle(raftHas uint64) {
+	r.t.Helper()
+	if err := r.fsm.settleNow(raftHas); err != nil {
+		r.t.Fatal(err)
+	}
+}
+
+func (r *replica) noop(index, term uint64) {
+	r.t.Helper()
+	if err := r.logs.StoreLog(&hraft.Log{Index: index, Term: term, Type: hraft.LogNoop}); err != nil {
+		r.t.Fatal(err)
+	}
+}
+
+func (r *replica) wantSettled(want bool) {
+	r.t.Helper()
+	if got := !r.fsm.inDoubt(); got != want {
+		r.t.Errorf("settled: %v, want %v", got, want)
+	}
+}
+
+// wantDoubt is also for whether Raft can have a snapshot: not before it has passed on what
+// the store has.
 func (r *replica) wantDoubt(want bool) {
 	r.t.Helper()
-	if got := r.fsm.inDoubt(); got != want {
-		r.t.Errorf("in doubt: %v, want %v", got, want)
-	}
+	r.wantSettled(!want)
 	_, err := r.fsm.Snapshot()
 	if refused := err != nil; refused != want {
 		r.t.Errorf("snapshot: %v", err)
@@ -245,9 +287,14 @@ func TestStoreFollowsItsLog(t *testing.T) {
 		if !r.start() {
 			t.Error("the store does not go on")
 		}
-		r.commit(4)
-		if _, err := r.fsm.Snapshot(); err == nil {
-			t.Error("a snapshot of ten writes for entry 4")
+		if r.fsm.inDoubt() {
+			t.Error("the log has the last entry that the store has")
+		}
+		for _, passed := range []uint64{0, 4} {
+			r.commit(passed)
+			if _, err := r.fsm.Snapshot(); err == nil {
+				t.Errorf("a snapshot of ten writes for entry %d", passed)
+			}
 		}
 		r.commit(10)
 		r.want(0, nil, 1, 10)
@@ -321,6 +368,18 @@ func TestStoreFollowsItsLog(t *testing.T) {
 		r.want(2, before, 7, 8) // no snapshot has the row, so the store must stay
 		r.wantSaid("can differ")
 		r.wantDoubt(false)
+
+		had := testContents(t, r.store)
+		r.crash(7)
+		r.start()
+		r.noop(8, 3)
+		r.settle(8)
+		r.want(0, had, 1, 0) // the same without a command
+		r.wantSaid("can differ")
+		r.writes(9, 9, 3, 100)
+		r.commit(9)
+		r.want(1, had, 9, 9)
+		r.wantDoubt(false)
 	})
 	t.Run("a store that gets such rows from a snapshot", func(t *testing.T) {
 		from := newReplica(t)
@@ -365,10 +424,179 @@ func TestStoreFollowsItsLog(t *testing.T) {
 	t.Run("another end", func(t *testing.T) {
 		r := lostEnd(t)
 		r.writes(7, 8, 2, 100)
+		r.seen = 0
 		r.commit(8)
 		r.want(8, nil, 1, 8)
 		r.wantDoubt(false)
 		r.wantSaid("begins again")
+		if r.seen != 2 { // the last ones, that Raft passed on
+			t.Errorf("a reader sees the store go through %d batches, want 2", r.seen)
+		}
+	})
+	t.Run("another end, and no command", func(t *testing.T) {
+		r := lostEnd(t)
+		had := testContents(t, r.store)
+		r.settle(0)
+		r.noop(7, 2)
+		r.settle(6)
+		r.want(0, had, 1, 0) // a leader sends the new entry, but it may not last
+		r.wantSettled(false)
+		r.seen = 0
+		r.settle(7)
+		r.want(6, nil, 1, 6)
+		r.wantSettled(true)
+		if r.seen != 0 {
+			t.Errorf("a reader sees the store go through %d batches", r.seen)
+		}
+		r.commit(7)
+		r.writes(8, 9, 2, 100)
+		r.commit(9)
+		r.want(2, nil, 1, 9)
+	})
+	t.Run("the lost end comes again, and no command after it", func(t *testing.T) {
+		r := lostEnd(t)
+		had := testContents(t, r.store)
+		r.writes(7, 9, 1, 0)
+		r.settle(9)
+		r.want(0, had, 1, 0)
+		r.wantSettled(false)
+		r.writes(10, 10, 1, 0)
+		r.settle(9)
+		r.want(0, nil, 1, 10)
+		r.wantSettled(true)
+		r.writes(11, 11, 2, 0)
+		r.commit(11)
+		r.want(1, nil, 1, 11)
+		r.wantSaid("")
+	})
+	t.Run("another end, and the log goes on without a command", func(t *testing.T) {
+		r := lostEnd(t)
+		for i := uint64(7); i <= 12; i++ {
+			r.noop(i, 2)
+		}
+		r.settle(8)
+		r.want(6, nil, 1, 6)
+		r.wantSettled(true)
+	})
+	t.Run("subscribers get each write once", func(t *testing.T) {
+		r := newReplica(t)
+		r.start()
+		subscribers := NewPublisher(100)
+		r.fsm.AttachPublisher(subscribers)
+		events, cancel := subscribers.Subscribe(t.Context())
+		defer cancel()
+		want := func(what string, writes ...uint64) {
+			t.Helper()
+			var got []uint64
+			for len(events) > 0 {
+				if event := <-events; strings.HasPrefix(string(event.Key), testRows+"only/") {
+					got = append(got, binary.BigEndian.Uint64(event.Value))
+				}
+			}
+			if !slices.Equal(got, writes) {
+				t.Errorf("%s: a subscriber gets the writes %v, want %v", what, got, writes)
+			}
+		}
+		r.writes(1, 5, 1, 0)
+		r.commit(5)
+		want("five writes", 1, 2, 3, 4, 5)
+		if err := r.logs.DeleteRange(3, 5); err != nil {
+			t.Fatal(err)
+		}
+		r.writes(3, 4, 2, 100)
+		r.settle(5)
+		want("another end", 103, 104)
+		r.writes(5, 7, 2, 100)
+		r.settle(5)
+		want("the entry that Raft does not pass on", 105)
+		r.commit(7)
+		want("the next entries", 106, 107)
+		r.want(5+4+3, nil, 1, 7)
+
+		r.start()
+		r.fsm.AttachPublisher(subscribers)
+		r.writes(8, 8, 2, 100)
+		r.commit(8)
+		want("a start", 108)
+		r.crash(5)
+		r.start()
+		r.fsm.AttachPublisher(subscribers)
+		r.writes(6, 7, 3, 200)
+		r.commit(7)
+		want("another end after a crash", 206, 207)
+	})
+	t.Run("a crash brings back entries of an earlier term", func(t *testing.T) {
+		r := newReplica(t)
+		r.start()
+		r.writes(1, 6, 1, 0)
+		r.writes(7, 9, 3, 0)
+		r.commit(9)
+		had := testContents(t, r.store)
+		r.crash(6)
+		r.writes(7, 9, 2, 100) // no majority ever had these
+		r.start()
+		r.batches = 0
+		r.settle(6)
+		r.want(0, had, 1, 0) // the others can still have what the store has
+		r.wantSettled(false)
+		if err := r.logs.DeleteRange(7, 9); err != nil {
+			t.Fatal(err)
+		}
+		r.writes(7, 9, 3, 0)
+		r.settle(9)
+		r.want(0, nil, 1, 9)
+		r.wantSettled(true)
+		r.wantSaid("")
+	})
+	t.Run("a crash brings back what the store had before a snapshot", func(t *testing.T) {
+		from := newReplica(t)
+		from.start()
+		from.writes(1, 8, 3, 200)
+		from.commit(8)
+		from.snapshot(8, 3)
+		r := tenWrites(t)
+		r.snaps = from.snaps
+		r.crash(0) // Raft has deleted the log once the store had the snapshot
+		r.start()
+		r.settle(8)
+		if got, want := testContents(t, r.store), testContents(t, from.store); !maps.Equal(got, want) || r.loading {
+			t.Errorf("the store has %v, and refuses reads: %v; want %v", got, r.loading, want)
+		}
+		r.wantSettled(true)
+	})
+	t.Run("a snapshot is newer than the log", func(t *testing.T) {
+		for _, again := range []bool{true, false} {
+			r := tenWrites(t)
+			had := testContents(t, r.store)
+			r.snapshot(10, 1)
+			r.crash(6)
+			if !r.start() {
+				t.Error("the store has the snapshot")
+			}
+			r.settle(10)
+			r.want(0, had, 1, 0) // the others can have less
+			r.wantSettled(false)
+			if again {
+				r.writes(7, 11, 1, 0)
+				r.settle(10)
+				r.want(0, nil, 1, 10)
+				r.wantSettled(true)
+				r.commit(11)
+				r.want(1, nil, 1, 11)
+				continue
+			}
+			r.writes(7, 8, 2, 100)
+			r.settle(10)
+			r.want(8, nil, 1, 8)
+			r.wantSettled(false) // Raft goes by the snapshot, and will not pass on 9 and 10
+			r.writes(9, 10, 2, 100)
+			r.settle(10)
+			r.want(2, nil, 1, 10)
+			r.wantSettled(true)
+			r.writes(11, 11, 2, 100)
+			r.commit(11)
+			r.want(1, nil, 1, 11)
+		}
 	})
 	t.Run("another end in the same term", func(t *testing.T) {
 		r := lostEnd(t)
@@ -480,6 +708,79 @@ func TestStoreFollowsItsLog(t *testing.T) {
 		r.want(2, before, 12, 13)
 		r.wantDoubt(false)
 	})
+	t.Run("Raft does not pass on the new end, and no command comes", func(t *testing.T) {
+		r := tenWrites(t)
+		if err := r.logs.DeleteRange(7, 10); err != nil {
+			t.Fatal(err)
+		}
+		r.writes(7, 7, 2, 100)
+		for i := uint64(7); i <= 9; i++ {
+			r.settle(10)
+			r.want(map[uint64]int{7: 7}[i]+min(int(i-7), 1), nil, 1, i)
+			r.wantSettled(false)
+			r.writes(i+1, i+1, 2, 100)
+		}
+		r.settle(10)
+		r.want(1, nil, 1, 10)
+		r.wantSettled(true)
+	})
+	t.Run("entries that the log lost wait until the store has settled", func(t *testing.T) {
+		r := tenWrites(t)
+		r.writes(11, 12, 1, 0)
+		waiting := []*hraft.Log{r.command(11, 1, 11), r.command(12, 1, 12)}
+		if err := r.logs.DeleteRange(11, 12); err != nil {
+			t.Fatal(err)
+		}
+		r.noop(11, 2)
+		r.noop(12, 2)
+		r.settle(12)
+		r.wantSettled(true)
+		for _, entry := range waiting {
+			if err, _ := r.fsm.Apply(entry).(error); err != nil {
+				t.Fatal(err)
+			}
+		}
+		r.want(0, nil, 1, 10)
+	})
+	for _, n := range []int{2, 3} { // the last entry before the gap is of the old term, or of the new one
+		t.Run(fmt.Sprintf("the log loses its beginning when the store has %d entries again", n), func(t *testing.T) {
+			r := tenWrites(t)
+			r.snapshot(4, 1)
+			r.crash(6)
+			r.start()
+			r.writes(7, 9, 2, 100)
+			batches := 0
+			r.onBatch = func() {
+				if batches++; batches == n { // a snapshot that began before is there now
+					other := newReplica(t)
+					other.log = r.log
+					other.start()
+					other.commit(8)
+					other.snaps = r.snaps
+					other.snapshot(8, 2)
+					if err := r.logs.DeleteRange(1, uint64(n+5)); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			if err := r.fsm.settleNow(9); err == nil {
+				t.Error("the store begins again without all of the log")
+			}
+			if !r.loading {
+				t.Error("a reader can see a store that lacks the end of the log")
+			}
+			r.onBatch, r.batches = nil, 0
+			before := testContents(t, r.store)
+			r.settle(9)
+			if r.batches != 1 || r.loading { // entry 9, after the snapshot
+				t.Errorf("the store got %d batches, and refuses reads: %v", r.batches, r.loading)
+			}
+			r.wantSettled(true)
+			if got := testContents(t, r.store); maps.Equal(got, before) || got["only/109"] != 109 || got["only/107"] != 107 || got["only/7"] != 0 {
+				t.Errorf("the store has %v", got)
+			}
+		})
+	}
 	t.Run("Raft does not pass on the new end", func(t *testing.T) {
 		r := tenWrites(t)
 		if err := r.logs.DeleteRange(7, 10); err != nil {

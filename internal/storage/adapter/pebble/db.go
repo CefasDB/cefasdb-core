@@ -612,9 +612,10 @@ func (d *DB) commitLocal(b *pebbledb.Batch, opts *pebbledb.WriteOptions) error {
 type KeyChange struct{ Key, Value []byte }
 
 // OnApply runs changed after each log entry that sets or deletes keys with one of
-// the prefixes, with those keys, and without any after a snapshot replaces the
-// store. It runs in the replication's apply path, so it must not block. The changes
-// are valid only during the call. Nobody can watch the keys of table rows.
+// the prefixes, with those keys, and without any after something else replaces the
+// store (see StoreReplaced). It runs in the replication's apply path, so it must not
+// block. The changes are valid only during the call. Nobody can watch the keys of table
+// rows.
 func (d *DB) OnApply(changed func([]KeyChange), prefixes ...[]byte) {
 	for {
 		old := d.watched.Load()
@@ -725,7 +726,7 @@ func (d *DB) ApplyCommittedBatch(repr, applied []byte) error {
 			d.setRecord(next)
 		}
 		for i, some := range changed {
-			if len(some) > 0 {
+			if len(some) > 0 && !d.own().loading { // else StoreReplaced says it
 				watches[i].changed(some)
 			}
 		}

@@ -150,7 +150,7 @@ func (d *DB) own() owned {
 
 func (d *DB) setRecord(record *Ownership) {
 	o := d.own()
-	o.record, o.loading = record, false
+	o.record = record
 	d.owned.Store(&o)
 }
 
@@ -172,7 +172,8 @@ func (d *DB) loadRecord() error {
 }
 
 // StoreReplacing refuses reads until StoreReplaced. A Raft snapshot is about to
-// replace the store, a part at a time.
+// replace the store, a part at a time. Log entries can follow before the store is what it
+// should be.
 func (d *DB) StoreReplacing() {
 	o := d.own()
 	o.loading = true
@@ -191,6 +192,9 @@ func (d *DB) StoreReplaced() error {
 	if err := d.loadRecord(); err != nil {
 		return err
 	}
+	o := d.own()
+	o.loading = false
+	d.owned.Store(&o)
 	for _, w := range d.watches() {
 		w.changed(nil)
 	}

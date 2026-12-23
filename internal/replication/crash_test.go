@@ -47,8 +47,9 @@ type testServer struct {
 		Raw() *pebbledb.DB
 		Close() error
 	}
-	raft *DB
-	line *line
+	raft  *DB
+	line  *line
+	voted string // see crash
 }
 
 type rawStore struct{ *pebbledb.DB }
@@ -165,6 +166,35 @@ func (s *testServer) stop() {
 	}
 }
 
+// crash stops the server, and leaves it the copies in dir. A vote waits for the disk, which
+// then has the whole log before it. So a copy of the log from before the last vote is not what
+// a crash leaves.
+func (s *testServer) crash(dir string) {
+	s.t.Helper()
+	s.copyFiles(filesOfSnapshots, dir)
+	err := s.raft.Close()
+	if s.vote() != s.voted {
+		err = errors.Join(err, os.RemoveAll(filepath.Join(dir, filesOfLog)))
+		s.copyFiles(filesOfLog, dir)
+	}
+	if err := errors.Join(err, s.log.Close(), s.store.Close()); err != nil {
+		s.t.Fatal(err)
+	}
+	s.raft, s.dir = nil, dir
+}
+
+// vote returns the last vote of the server.
+func (s *testServer) vote() string {
+	s.t.Helper()
+	votes := newStableStore(s.log.Raw(), nil)
+	term, err1 := votes.GetUint64([]byte("LastVoteTerm")) // the names are those of Raft
+	candidate, err2 := votes.Get([]byte("LastVoteCand"))
+	if err := errors.Join(err1, err2); err != nil || term == 0 && s.raft.IsLeader() {
+		s.t.Fatalf("%s: vote in term %d, error %v", s.id, term, err)
+	}
+	return fmt.Sprintf("%s in term %d", candidate, term)
+}
+
 // copyFiles copies some files of the server as they are now.
 func (s *testServer) copyFiles(files, to string) {
 	s.t.Helper()
@@ -174,6 +204,7 @@ func (s *testServer) copyFiles(files, to string) {
 	case filesOfStore:
 		err = errors.Join(err, s.store.Raw().Checkpoint(to, pebbledb.WithFlushedWAL()))
 	case filesOfLog:
+		s.voted = s.vote()
 		err = errors.Join(err, s.log.Raw().Checkpoint(to, pebbledb.WithFlushedWAL()))
 	default:
 		err = errors.Join(err, os.CopyFS(to, os.DirFS(filepath.Join(s.dir, files))))
@@ -259,8 +290,18 @@ func (s *testServer) lastWrite() uint64 {
 	return binary.BigEndian.Uint64(raw)
 }
 
+func (s *testServer) state() string {
+	f, r := s.raft.fsm, s.raft.raft
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return fmt.Sprintf("%s: %v in term %d; the log goes up to %d, committed %d, applied %d; the store has %d of term %d, in doubt %v", s.id, r.State(), r.CurrentTerm(),
+		r.LastIndex(), r.CommitIndex(), r.AppliedIndex(), f.last.index, f.last.term, f.inDoubt())
+}
+
+// takeSnapshot does nothing on a server whose store is not where Raft believes it to be, as
+// for a while after a crash.
 func (s *testServer) takeSnapshot() {
-	if err := s.raft.raft.Snapshot().Error(); err != nil {
+	if err := s.raft.raft.Snapshot().Error(); err != nil && !errors.Is(err, hraft.ErrNothingNewToSnapshot) {
 		s.t.Errorf("snapshot on %s: %v", s.id, err)
 	}
 }
@@ -343,16 +384,14 @@ func TestKilledServer(t *testing.T) {
 						t.Fatal(err)
 					}
 				}
-				s.copyFiles(filesOfSnapshots, killed)
-				s.stop()
-				s.dir = killed
+				s.crash(killed)
 			}
 		})
 	}
 }
 
 // TestFirstWriteOfALeader: what a write is made of can come from the store, so that must be
-// what the log says before the write gets there.
+// what the log says before the write gets there, if the log can have lost its end.
 func TestFirstWriteOfALeader(t *testing.T) {
 	for name, replicate := range map[string]func(*DB, []byte) error{
 		"any term": (*DB).Replicate,
@@ -376,6 +415,7 @@ func TestFirstWriteOfALeader(t *testing.T) {
 			}); err != nil {
 				t.Fatal(err)
 			}
+			s.raft.fsm.cuts.Add(1)
 			for _, want := range []uint64{2, 1} { // entries of the log
 				before := s.raft.raft.LastIndex()
 				if err := replicate(s.raft, b.Repr()); err != nil {
@@ -503,12 +543,104 @@ func TestTermIsUsedOnce(t *testing.T) {
 	}
 }
 
+// TestLongEndIsLost crashes two of three voters, which lose many entries. The third has
+// applied these, and gets the lead with the short log of the others. Raft does not answer
+// for new entries until the log is as long as before.
+func TestLongEndIsLost(t *testing.T) {
+	t.Parallel()
+	const lost = 8000
+	addrs := freeAddrs(t, 3)
+	all := make([]*testServer, len(addrs))
+	for i := range all {
+		all[i] = &testServer{t: t, id: fmt.Sprintf("n%d", i), dir: t.TempDir(), addrs: addrs}
+		all[i].start(nil)
+	}
+	defer func() {
+		for _, s := range all {
+			s.stop()
+		}
+	}()
+	two, third := all[:2], all[2]
+	onLeader := func(servers []*testServer, what string, do func(s *testServer) error) {
+		t.Helper()
+		if err := waitUntil(func() error {
+			for _, s := range servers {
+				if s.raft.IsLeader() {
+					return do(s)
+				}
+			}
+			return ErrNotLeader
+		}); err != nil {
+			t.Fatalf("%s: %v", what, err)
+		}
+	}
+	n := uint64(0)
+	write := func(servers []*testServer) {
+		t.Helper()
+		n++
+		onLeader(servers, fmt.Sprintf("write %d", n), func(s *testServer) error { return s.write(n) })
+		for _, s := range servers {
+			if err := waitUntil(func() error {
+				if got := s.lastWrite(); got != n {
+					return fmt.Errorf("it has write %d", got)
+				}
+				return nil
+			}); err != nil {
+				t.Fatalf("%s never gets write %d: %v", s.id, n, err)
+			}
+		}
+	}
+	write(all)
+	dirs := map[*testServer]string{}
+	for _, s := range two {
+		dirs[s] = t.TempDir()
+		s.copyFiles(filesOfStore, dirs[s])
+		s.copyFiles(filesOfLog, dirs[s])
+	}
+	onLeader(all, "many entries", func(s *testServer) error {
+		for range lost {
+			s.raft.raft.Apply(nil, time.Minute)
+		}
+		return nil
+	})
+	write(all)
+
+	third.line.cut(true)
+	for _, s := range two {
+		s.crash(dirs[s])
+	}
+	for _, s := range two {
+		s.start(nil)
+	}
+	write(two)
+	third.line.cut(false)
+	begin := time.Now()
+	onLeader(two, "move the lead", func(s *testServer) error {
+		return s.raft.raft.LeadershipTransferToServer(hraft.ServerID(third.id), hraft.ServerAddress(addrs[third.id])).Error()
+	})
+	moved := time.Now()
+	if log, applied := third.raft.raft.LastIndex(), third.raft.raft.AppliedIndex(); log+lost/2 > applied {
+		t.Fatalf("the log of %s goes up to %d, and Raft has applied %d", third.id, log, applied)
+	}
+	write(all)
+	if took := time.Since(moved); took > 5*time.Second {
+		t.Errorf("the first write of the new leader takes %s", took)
+	}
+	t.Logf("the move takes %s, and the first write %s", moved.Sub(begin), time.Since(moved))
+	for _, s := range all {
+		checkTestRows(t, s.id, s.contents())
+		if got, want := s.contents(), all[0].contents(); !maps.Equal(got, want) {
+			t.Errorf("%s and %s are not the same", s.id, all[0].id)
+		}
+	}
+}
+
 // TestKilledVoters kills some of three voters, or all. A write must survive if a majority
 // of the logs still has it. Afterwards, all the stores must be the same, also those that
-// have applied writes that are lost. A voter that goes on alone does not always reach the
-// others at once: then they decide without it what is lost. Half of the clusters keep only
-// the end of the log after a snapshot, so a voter that was away gets the snapshot of another
-// one.
+// have applied writes that are lost, and also if nobody writes any more. A voter that goes
+// on alone does not always reach the others at once: then they decide without it what is
+// lost, and it may have to lead them right after that. Half of the clusters keep only the
+// end of the log after a snapshot, so a voter that was away gets the snapshot of another one.
 func TestKilledVoters(t *testing.T) {
 	for _, seed := range crashSeeds(t, 6) {
 		t.Run(fmt.Sprint(seed), func(t *testing.T) {
@@ -593,11 +725,11 @@ func TestKilledVoters(t *testing.T) {
 				}
 				for _, s := range killed {
 					dirs[s] = t.TempDir()
-					at := first + writes - rng.Uint64N(60)
-					moments[at] = append(moments[at], moment{s, filesOfLog})
-					logs = append(logs, at)
-					at = first + writes - rng.Uint64N(60)
-					moments[at] = append(moments[at], moment{s, filesOfStore})
+					logged, stored := first+writes-rng.Uint64N(60), first+writes-rng.Uint64N(60)
+					moments[logged] = append(moments[logged], moment{s, filesOfLog})
+					moments[stored] = append(moments[stored], moment{s, filesOfStore})
+					logs = append(logs, logged)
+					t.Logf("%s, %d writes: %s is killed; its log keeps %d of them, its store %d", what, first+writes, s.id, logged, stored)
 				}
 				slices.Sort(logs)
 				snapshot := first + 1 + rng.Uint64N(2*writes) // if there are so many
@@ -615,6 +747,7 @@ func TestKilledVoters(t *testing.T) {
 						s := all[rng.IntN(len(all))]
 						has(s, what, n)
 						s.takeSnapshot()
+						t.Logf("%s: snapshot on %s after write %d", what, s.id, n)
 					}
 				}
 				for _, s := range all {
@@ -629,9 +762,7 @@ func TestKilledVoters(t *testing.T) {
 				}
 
 				for _, s := range killed {
-					s.copyFiles(filesOfSnapshots, dirs[s])
-					s.stop()
-					s.raft = nil
+					s.crash(dirs[s])
 				}
 				if sure = logs[1]; len(killed) == 1 && rng.IntN(2) == 0 {
 					more := 1 + rng.IntN(20) // the others go on
@@ -648,6 +779,7 @@ func TestKilledVoters(t *testing.T) {
 						}
 					}
 					sure = n
+					t.Logf("%s: the others go on up to write %d, and take snapshots", what, n)
 				}
 				var away *testServer
 				if len(killed) == 2 && rng.IntN(2) == 0 {
@@ -655,14 +787,46 @@ func TestKilledVoters(t *testing.T) {
 					away.line.cut(true)
 				}
 				for _, s := range killed {
-					s.dir = dirs[s]
 					start(s)
 				}
 				if away != nil {
 					for range 1 + rng.IntN(40) {
 						write(what + ", without " + away.id)
 					}
+					t.Logf("%s: %s hears of nothing up to write %d", what, away.id, n)
 					away.line.cut(false)
+					if rng.IntN(2) == 0 {
+						if err := waitUntil(func() error {
+							for _, s := range all {
+								if s.raft.IsLeader() && s != away {
+									return s.raft.raft.LeadershipTransferToServer(hraft.ServerID(away.id), hraft.ServerAddress(addrs[away.id])).Error()
+								}
+							}
+							if !away.raft.IsLeader() {
+								return errors.New("no leader")
+							}
+							return nil
+						}); err != nil {
+							t.Fatalf("%s: %s does not lead: %v", what, away.id, err)
+						}
+						write(what + ", led by " + away.id)
+					}
+				}
+				if rng.IntN(2) == 0 {
+					continue
+				}
+				if err := waitUntil(func() error {
+					for _, s := range all {
+						if got, want := s.contents(), all[0].contents(); !maps.Equal(got, want) {
+							return fmt.Errorf("%s has write %d, and %s has write %d", s.id, got["last"], all[0].id, want["last"])
+						}
+					}
+					return nil
+				}); err != nil {
+					for _, s := range all {
+						t.Log(s.state())
+					}
+					t.Fatalf("%s: without more writes, the stores stay different: %v", what, err)
 				}
 			}
 		})
