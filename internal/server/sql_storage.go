@@ -38,13 +38,18 @@ func (s *sqlStorage) GetItem(table string, ks types.KeySchema, key types.Item) (
 
 func (s *sqlStorage) VisitPartition(table string, ks types.KeySchema, pkVal types.AttributeValue, r pebble.KeyRange, visit pebble.RowVisitor) error {
 	if t, ok := s.view(table); ok {
-		return s.visitView(s.ctx, t, pkVal, r, 0, false, func(_ types.Item, row []byte) (bool, error) { return visit(nil, row) })
+		return s.visitView(s.ctx, t, pkVal, r, r.Limit, false, func(_ types.Item, row []byte) (bool, error) { return visit(nil, row) })
 	}
 	pk, err := storage.AttrCanonicalBytes(pkVal)
 	if err != nil {
 		return fmt.Errorf("PK %q: %w", ks.PK, err)
 	}
 	return s.on(s.ctx, pk, func(db *pebble.DB) error { return db.VisitPartition(table, ks, pkVal, r, visit) })
+}
+
+func (s *sqlStorage) VisitGSI(td types.TableDescriptor, idxName string, pkVal types.AttributeValue, r pebble.KeyRange, visit pebble.RowVisitor) error {
+	q := ordered{desc: r.Desc, of: td, gsi: idxName, pk: pkVal, keys: r}
+	return s.visitInOrder(s.ctx, q, r.Limit, false, func(key []byte, row storage.Derived) (bool, error) { return visit(key, row.Row) })
 }
 
 func (s *sqlStorage) EachGSIPart(ctx context.Context, read func(context.Context, pebble.GSIReader) error) error {

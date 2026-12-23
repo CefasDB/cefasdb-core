@@ -55,6 +55,9 @@ type KeyRange struct {
 	// After, in a read of a GSI partition, leaves out what comes before a key that an
 	// earlier visit got, and this key.
 	After []byte
+	// Limit, if not 0, is about how many rows the reader takes. A read of several shards
+	// gets few more from them.
+	Limit int
 }
 
 // Bounded reports whether the range has an end.

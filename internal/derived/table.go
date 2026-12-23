@@ -29,8 +29,11 @@ type Table struct {
 	// the views with aggregations have any.
 	Sums []string
 
+	// Unique says that hardly any two base rows give a row with the same key: only those
+	// with keys that are equal numbers, like 1 and 1.0.
+	Unique bool
+
 	base         types.KeySchema
-	unique       bool // no two base rows give a row with the same key
 	all          bool // the rows have every attribute of their base row
 	attributes   []string
 	aggregations []types.MaterializedViewAggregation
@@ -53,7 +56,7 @@ func View(mv types.MaterializedViewDescriptor, base types.KeySchema) *Table {
 		t.Sums = append(t.Sums, a.TargetAttribute)
 	}
 	has := func(name string) bool { return name == "" || name == t.Keys.PK || name == t.Keys.SK }
-	t.unique = len(t.Sums) == 0 && has(base.PK) && has(base.SK)
+	t.Unique = len(t.Sums) == 0 && has(base.PK) && has(base.SK)
 	return t
 }
 
@@ -67,7 +70,7 @@ func Index(gi types.GlobalIndexDescriptor, base types.KeySchema) *Table {
 		Live:       !gi.Paused,
 		Index:      true,
 		base:       base,
-		unique:     true,
+		Unique:     true,
 		attributes: append([]string{gi.IndexedColumn, base.PK, base.SK}, gi.ProjectedColumns...),
 	}
 }

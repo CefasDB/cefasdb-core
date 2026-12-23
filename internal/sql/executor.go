@@ -38,6 +38,8 @@ type Result struct {
 type Reader interface {
 	GetItem(table string, ks types.KeySchema, key types.Item) (types.Item, error)
 	VisitPartition(table string, ks types.KeySchema, pkVal types.AttributeValue, r pebble.KeyRange, visit pebble.RowVisitor) error
+	// VisitGSI visits the entries of all shards in order.
+	pebble.GSIReader
 	// EachGSIPart runs read, maybe at the same time, for readers that together
 	// have every entry of the GSIs once. It can run read again after an error,
 	// for the same entries.
@@ -560,11 +562,18 @@ func (e *Executor) execGet(ctx context.Context, p *PlanGetItem) (*Result, error)
 func (e *Executor) execQuery(ctx context.Context, p *PlanQuery) (*Result, error) {
 	r := p.Keys
 	r.Desc = p.OrderDesc
-	sink := rowSink{ctx: ctx, where: p.PostFilter, count: p.Count, project: p.Project, limit: p.Limit}
-	if p.IndexName == "" {
-		return sink.result(e.Storage.VisitPartition(p.Table, p.Descriptor.KeySchema, p.PKValue, r, sink.visit))
+	if p.PostFilter == nil {
+		r.Limit = p.Limit
 	}
-	// Any part can have the first rows, so each one is read up to LIMIT.
+	sink := rowSink{ctx: ctx, where: p.PostFilter, count: p.Count, project: p.Project, limit: p.Limit}
+	switch {
+	case p.IndexName == "":
+		return sink.result(e.Storage.VisitPartition(p.Table, p.Descriptor.KeySchema, p.PKValue, r, sink.visit))
+	case r.Limit > 0:
+		return sink.result(e.Storage.VisitGSI(p.Descriptor, p.IndexName, p.PKValue, r, sink.visit))
+	}
+	// The filter runs on each part. Any of them can have the first rows, so each one is
+	// read up to LIMIT.
 	sink.keepKeys = true
 	var mu sync.Mutex
 	var sinks []*rowSink

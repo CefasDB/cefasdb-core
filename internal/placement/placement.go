@@ -79,6 +79,14 @@ func (r TokenRange) Contains(token uint64) bool {
 	return token >= r.Start || token < r.End
 }
 
+// Share returns how much of the token space is in r, from 0 to 1.
+func (r TokenRange) Share() float64 {
+	if r.Start == r.End {
+		return 1
+	}
+	return float64(r.End-r.Start) / (1 << 64)
+}
+
 // Unwrap returns the ranges that r is made of when none may go past the end of the
 // token space. An End of 0 is that end.
 func (r TokenRange) Unwrap() []TokenRange {

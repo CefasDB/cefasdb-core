@@ -122,7 +122,7 @@ func TestOrderOverManyPages(t *testing.T) {
 				t.Error("the first node has every shard")
 			}
 		}
-		for _, limit := range []int{0, 1, 255, 256, 257, 1500, 5000} {
+		for _, limit := range []int{0, 1, 40, 256, 257, 1500, 5000} {
 			query := func(table, index, low, high string) func() ([]string, error) {
 				req := &cefaspb.QueryRequest{Table: table, IndexName: index, PkValue: pbString("o"), Limit: int32(limit)}
 				if low != "" {

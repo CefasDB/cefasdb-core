@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"math"
 	"slices"
 	"sync"
 
@@ -96,20 +97,47 @@ func (q ordered) page(ctx context.Context, r pebble.PartReader, n int) (rows []p
 	return rows, more, err
 }
 
-// visitInOrder visits the rows of all shards as if one store had them. It reads few more
-// than limit, if that is not 0. A strong read has every earlier write.
+// firstPage returns how many rows to read first of a part, one of several, when a reader
+// takes about limit rows. The hashes of the partition keys spread the rows of the table, so
+// a part has about its share of any of them. It gets some more, so that hardly any read needs
+// a second page.
+func (q ordered) firstPage(part pebble.Part, parts, limit int) int {
+	limit = min(limit, maxPageRows)
+	if q.table != nil && !q.table.Unique {
+		return limit // each part can have something of every row
+	}
+	share := 1 / float64(max(parts, 1))
+	if part.Owns == nil {
+		share = 0
+		for _, r := range part.Ranges {
+			share += r.Share() / q.within.Share()
+		}
+	}
+	rows := share * float64(limit)
+	return min(limit, int(rows+2.5*math.Sqrt(rows))+2)
+}
+
+// visitInOrder visits the rows of all shards as if one store had them. limit, if not 0, is
+// about how many rows visit takes: it reads few more. A strong read has every earlier write.
 func (c *core) visitInOrder(ctx context.Context, q ordered, limit int, strong bool, visit partVisitor) error {
 	if c.manager == nil {
 		return q.visit(ctx, c.db.Owned(), visit) // the handler has seen to a strong read
 	}
-	n := firstPageRows
-	if limit > 0 {
-		n = min(limit, maxPageRows)
+	size := firstPageRows
+	page := func(pebble.Part) int { return size }
+	if limit = max(limit, 0); limit > 0 {
+		size = min(limit, maxPageRows)
+		parts := len(c.manager.Placement().Shards)
+		page = func(part pebble.Part) int { return q.firstPage(part, parts, limit) }
 	}
-	add := visit
+	visited := 0
+	add := func(key []byte, row storage.Derived) (more bool, err error) {
+		visited++
+		return visit(key, row)
+	}
 	end := func() (more bool, err error) { return true, nil }
 	if q.table != nil {
-		merge := derived.Merger{Table: q.table, Visit: visit}
+		merge := derived.Merger{Table: q.table, Visit: add}
 		add, end = merge.Add, merge.End
 	}
 	for {
@@ -117,7 +145,7 @@ func (c *core) visitInOrder(ctx context.Context, q ordered, limit int, strong bo
 		var rows []partRow
 		var last []byte // a shard can have more rows after this key
 		err := c.manager.EachPartOf(ctx, q.within, true, func(ctx context.Context, sh *cluster.Shard, part pebble.Part) error {
-			some, more, err := c.readPart(ctx, sh, part, q, n, strong)
+			some, more, err := c.readPart(ctx, sh, part, q, page(part), strong)
 			if err != nil {
 				return err
 			}
@@ -145,7 +173,13 @@ func (c *core) visitInOrder(ctx context.Context, q ordered, limit int, strong bo
 		if more, err = end(); err != nil || !more || last == nil {
 			return err
 		}
-		q, n = q.after(last), min(2*n, maxPageRows)
+		q = q.after(last)
+		n := min(limit-visited, maxPageRows) // one part can have them all
+		if n <= 0 {
+			size = min(2*size, maxPageRows)
+			n = size
+		}
+		page = func(pebble.Part) int { return n }
 	}
 }
 
