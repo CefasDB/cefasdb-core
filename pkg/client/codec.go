@@ -211,7 +211,7 @@ func tdFromPB(pb *cefaspb.TableDescriptor) types.TableDescriptor {
 		}
 	}
 	if ks := pb.GetKeySchema(); ks != nil {
-		out.KeySchema = types.KeySchema{PK: ks.GetPk(), SK: ks.GetSk()}
+		out.KeySchema = types.KeySchema{PK: ks.GetPk(), SK: ks.GetSk(), Ordered: ks.GetOrdered()}
 	}
 	for _, g := range pb.GetGsis() {
 		gd := types.GSIDescriptor{

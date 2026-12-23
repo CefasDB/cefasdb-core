@@ -28,7 +28,7 @@ import (
 )
 
 // A derivedModel knows the rows of some tables, because every write goes through it. So it
-// knows what every read of their views, global indexes and plugin indexes must return.
+// knows what every read of them and of their views and indexes must return.
 type derivedModel struct {
 	nodes   []*multiRaftServerNode
 	rng     *rand.Rand
@@ -41,6 +41,7 @@ type derivedModel struct {
 	expires bool           // some items expire at once, and a sweep deletes them soon
 	used    map[string]int // calls by API
 	compare int            // answers that were compared
+	refused int            // questions for the rows of a partition to nodes that do not have it
 	history []string       // of the writes and of what else happened
 }
 
@@ -76,6 +77,16 @@ type modelTable struct {
 	values map[string]func(rng *rand.Rand) types.AttributeValue
 	rows   map[string]types.Item // by shownKey
 	odd    bool                  // some rows have vectors that no index takes
+	old    bool                  // an earlier version made it: its keys sort like texts
+	sorted []*modelSorted
+}
+
+// modelSorted is a GSI or an LSI.
+type modelSorted struct {
+	name    string
+	local   bool
+	keys    types.KeySchema
+	project []string // nil: every attribute
 }
 
 type modelView struct {
@@ -147,7 +158,31 @@ func only(item types.Item, attributes ...string) types.Item {
 	return out
 }
 
-// newDerivedModel creates tables with views and global indexes of every kind. The rows of
+// respell writes a number, which has one decimal at most, in one of several ways.
+func respell(rng *rand.Rand, v types.AttributeValue) types.AttributeValue {
+	if n, ok := new(big.Rat).SetString(v.N); ok && v.T == types.AttrN {
+		text := n.FloatString(1)
+		v.N = []string{text, text + "0", text + "e0", text + "0E+0", strings.TrimSuffix(text, ".0"), strings.TrimSuffix(text, ".0")}[rng.IntN(6)]
+	}
+	return v
+}
+
+// sortKey returns one of a few sort keys: numbers, and texts. Neither the texts of the numbers
+// nor the texts with something after them sort like the values.
+func sortKey(rng *rand.Rand) types.AttributeValue {
+	if rng.IntN(3) == 0 {
+		return str([]string{"", "\x00", "1", "10", "9", "a", "a\x00", "ab", "é"}[rng.IntN(9)])
+	}
+	return respell(rng, num([]string{"-12", "-3", "-0.5", "0", "2", "9", "10", "23"}[rng.IntN(8)]))
+}
+
+// oldSortKey returns a sort key for a table of an earlier version, where a number is another
+// one for each way to write it, but the same one as its text.
+func oldSortKey(rng *rand.Rand) types.AttributeValue {
+	return []types.AttributeValue{num("-12"), num("-3"), num("0"), num("2"), num("9"), num("10"), num("23"), str("a"), str("ab"), str("é")}[rng.IntN(10)]
+}
+
+// newDerivedModel creates tables with views and indexes of every kind. The rows of
 // a table can be there before those.
 func newDerivedModel(t *testing.T, seed uint64, expires bool, class string, nodes ...*multiRaftServerNode) *derivedModel {
 	t.Helper()
@@ -184,11 +219,25 @@ func newDerivedModel(t *testing.T, seed uint64, expires bool, class string, node
 		"loc": func(rng *rand.Rand) types.AttributeValue { return place(randomPlace(rng)) },
 	}
 	events := &modelTable{name: "events", keys: types.KeySchema{PK: "id"}, values: values, rows: map[string]types.Item{},
-		key: func(rng *rand.Rand) types.Item { return types.Item{"id": str(fmt.Sprintf("e%d", rng.IntN(40)))} }}
-	notes := &modelTable{name: "notes", keys: types.KeySchema{PK: "id", SK: "at"}, class: class, values: values, rows: map[string]types.Item{},
-		key: func(rng *rand.Rand) types.Item {
-			return types.Item{"id": str(fmt.Sprintf("n%d", rng.IntN(8))), "at": num(fmt.Sprint(rng.IntN(9) - 4))}
+		key: func(rng *rand.Rand) types.Item { return types.Item{"id": str(fmt.Sprintf("e%d", rng.IntN(40)))} },
+		sorted: []*modelSorted{
+			{name: "events_owner", keys: types.KeySchema{PK: "owner", SK: "v"}},
+			{name: "events_kinds", keys: types.KeySchema{PK: "kind"}, project: []string{"id", "kind", "n"}},
 		}}
+	notes := &modelTable{name: "notes", keys: types.KeySchema{PK: "id", SK: "at"}, class: class, values: values, rows: map[string]types.Item{},
+		sorted: []*modelSorted{
+			{name: "notes_local_n", local: true, keys: types.KeySchema{PK: "id", SK: "n"}},
+			{name: "notes_local_v", local: true, keys: types.KeySchema{PK: "id", SK: "v"}, project: []string{"id", "at", "v", "n"}},
+			{name: "notes_owner", keys: types.KeySchema{PK: "owner", SK: "n"}},
+			{name: "notes_kind", keys: types.KeySchema{PK: "kind", SK: "at"}, project: []string{"id", "at", "kind"}},
+		}}
+	notes.key = func(rng *rand.Rand) types.Item {
+		at := sortKey
+		if notes.old {
+			at = oldSortKey
+		}
+		return types.Item{"id": str(fmt.Sprintf("n%d", rng.IntN(8))), "at": at(rng)}
+	}
 	m.tables = []*modelTable{events, notes}
 	m.views = []*modelView{
 		{name: "events_by_owner", base: events, keys: types.KeySchema{PK: "owner", SK: "id"}},
@@ -215,12 +264,61 @@ func newDerivedModel(t *testing.T, seed uint64, expires bool, class string, node
 
 func (m *derivedModel) createTable(t *testing.T, table *modelTable) {
 	t.Helper()
+	desc := &cefaspb.TableDescriptor{
+		Name: table.name, KeySchema: &cefaspb.KeySchema{Pk: table.keys.PK, Sk: table.keys.SK}, TtlAttribute: "exp", StorageClass: table.class,
+	}
+	for _, x := range table.sorted {
+		projection := &cefaspb.IndexProjection{Mode: "ALL"}
+		if x.project != nil {
+			projection = &cefaspb.IndexProjection{Mode: "INCLUDE", Include: x.project}
+		}
+		if x.local {
+			desc.Lsis = append(desc.Lsis, &cefaspb.LSIDescriptor{Name: x.name, Sk: x.keys.SK, Projection: projection})
+		} else {
+			desc.Gsis = append(desc.Gsis, &cefaspb.GSIDescriptor{Name: x.name, KeySchema: &cefaspb.KeySchema{Pk: x.keys.PK, Sk: x.keys.SK}, Projection: projection})
+		}
+	}
 	m.once(t, "create "+table.name, codes.AlreadyExists, func(n *multiRaftServerNode) error {
-		_, err := n.server.CreateTable(context.Background(), &cefaspb.CreateTableRequest{Descriptor_: &cefaspb.TableDescriptor{
-			Name: table.name, KeySchema: &cefaspb.KeySchema{Pk: table.keys.PK, Sk: table.keys.SK}, TtlAttribute: "exp", StorageClass: table.class,
-		}})
+		_, err := n.server.CreateTable(context.Background(), &cefaspb.CreateTableRequest{Descriptor_: desc})
 		return err
 	})
+}
+
+// olden replaces the tables by those that an earlier version would have made, and restarts
+// the nodes with them.
+func (m *derivedModel) olden(t *testing.T, c *testCluster) {
+	t.Helper()
+	for _, table := range m.tables {
+		var desc types.TableDescriptor
+		m.once(t, "drop "+table.name, codes.NotFound, func(n *multiRaftServerNode) (err error) {
+			if td, err := n.cat.Describe(table.name); err == nil {
+				desc = td
+			}
+			_, err = n.server.DropTable(context.Background(), &cefaspb.DropTableRequest{Name: table.name})
+			return err
+		})
+		desc.KeySchema.Ordered, table.old = false, true
+		m.once(t, "create "+table.name+" as before", codes.AlreadyExists, func(n *multiRaftServerNode) error {
+			return n.cat.Create(desc)
+		})
+	}
+	for _, node := range c.nodes {
+		c.stop(node)
+	}
+	for _, node := range c.nodes {
+		c.start(t, node)
+	}
+	for _, table := range m.tables {
+		for _, node := range c.nodes {
+			m.soon(t, "DescribeTable", table.name+" on "+node.id, func() error {
+				got, err := node.server.DescribeTable(context.Background(), &cefaspb.DescribeTableRequest{Name: table.name})
+				if err == nil && got.GetDescriptor_().GetKeySchema().GetOrdered() {
+					err = errors.New("its keys are ordered")
+				}
+				return err
+			})
+		}
+	}
 }
 
 // client returns a model of rows of the same tables that nobody else writes. They have keys
@@ -380,7 +478,7 @@ func (m *derivedModel) again(t *testing.T) {
 			return err
 		})
 		clear(table.rows)
-		table.odd = false
+		table.odd, table.old = false, false
 		m.createTable(t, table)
 		for range 10 {
 			m.do(t, "PutItem", table, m.randomOps("PutItem", table))
@@ -573,34 +671,26 @@ func (v *modelView) same(got []types.Item, want map[string][]types.Item, wantLen
 	return nil
 }
 
-// within keeps the rows of a partition with a sort key in [low, high), where null is no
-// bound, and returns how many of them there are up to a limit.
-func within(rows map[string][]types.Item, keys types.KeySchema, pk, low, high types.AttributeValue, limit int) (map[string][]types.Item, int) {
+// within keeps the rows of a partition with a sort key in a range, and returns how many of
+// them there are up to a limit.
+func within(rows map[string][]types.Item, q modelQuery) (map[string][]types.Item, int) {
 	out := map[string][]types.Item{}
 	for key, all := range rows {
-		if show(all[0], keys.PK) == show(types.Item{keys.PK: pk}) && between(all[0][keys.SK], low, high) {
+		if q.has(all[0]) {
 			out[key] = all
 		}
 	}
-	if limit > 0 && limit < len(out) {
-		return out, limit
+	if q.limit > 0 && q.limit < len(out) {
+		return out, q.limit
 	}
 	return out, len(out)
 }
 
-func between(v, low, high types.AttributeValue) bool {
-	for _, bound := range []struct {
-		v     types.AttributeValue
-		above bool
-	}{{low, true}, {high, false}} {
-		if bound.v.T == types.AttrNull {
-			continue
-		}
-		if order, err := storage.CompareOrdered(v, bound.v); err != nil || v.T != bound.v.T || (order >= 0) != bound.above {
-			return false
-		}
-	}
-	return true
+// has reports whether a row is one of those that a query is for.
+func (q modelQuery) has(row types.Item) bool {
+	_, partition := row[q.keys.PK]
+	sk, sorted := row[q.keys.SK]
+	return partition && show(row, q.keys.PK) == show(types.Item{q.keys.PK: q.pk}) && (sorted && q.in.Has(sk) || q.keys.SK == "")
 }
 
 // ---------- writes ----------
@@ -764,6 +854,9 @@ func (m *derivedModel) randomOps(api string, table *modelTable) []modelOp {
 		if can.merge && len(table.rows) > 0 {
 			key := one(m.rng, table.rows)
 			op.key = only(table.rows[key], table.keys.PK, table.keys.SK)
+			if table.keys.SK != "" && !table.old {
+				op.key[table.keys.SK] = respell(m.rng, op.key[table.keys.SK])
+			}
 		}
 		if !puts || can.delete && m.rng.IntN(3) == 0 {
 			ops[i] = op
@@ -948,21 +1041,36 @@ var modelKeyReads = map[string]func(n *multiRaftServerNode, table string, keys t
 	},
 }
 
-// modelQueries return the rows of a partition of a view, or of an index of a table.
-var modelQueries = map[string]func(n *multiRaftServerNode, table, index string, keys types.KeySchema, pk, low, high types.AttributeValue, limit int) ([]types.Item, error){
-	"Query": func(n *multiRaftServerNode, table, index string, _ types.KeySchema, pk, low, high types.AttributeValue, limit int) ([]types.Item, error) {
-		return n.query(table, index, pk, low, high, limit, cefaspb.Consistency_CONSISTENCY_EVENTUAL)
+// modelQuery asks for rows of a partition of a table, a view, or an index of a table.
+type modelQuery struct {
+	table, index string
+	keys         types.KeySchema // of the partition
+	pk           types.AttributeValue
+	in           storage.KeyRange
+	limit        int
+}
+
+func (q modelQuery) String() string {
+	name := cmp.Or(q.index, q.table)
+	return fmt.Sprintf("%s where %s = %v and %s in %+v limit %d", name, q.keys.PK, q.pk, q.keys.SK, q.in, q.limit)
+}
+
+// modelQueries return the rows that a query is for. Those of SQL can have any range, the
+// others [Low, High).
+var modelQueries = map[string]func(n *multiRaftServerNode, q modelQuery) ([]types.Item, error){
+	"Query": func(n *multiRaftServerNode, q modelQuery) ([]types.Item, error) {
+		return n.query(q, cefaspb.Consistency_CONSISTENCY_EVENTUAL)
 	},
-	"strong Query": func(n *multiRaftServerNode, table, index string, _ types.KeySchema, pk, low, high types.AttributeValue, limit int) ([]types.Item, error) {
-		return n.query(table, index, pk, low, high, limit, cefaspb.Consistency_CONSISTENCY_STRONG)
+	"strong Query": func(n *multiRaftServerNode, q modelQuery) ([]types.Item, error) {
+		return n.query(q, cefaspb.Consistency_CONSISTENCY_STRONG)
 	},
-	"HTTP Query": func(n *multiRaftServerNode, table, index string, _ types.KeySchema, pk, low, high types.AttributeValue, limit int) ([]types.Item, error) {
-		req := map[string]any{"table": table, "indexName": index, "pkValue": ddbjson.FromAttr(pk), "limit": limit}
-		if low.T != types.AttrNull {
-			req["skLow"] = ddbjson.FromAttr(low)
+	"HTTP Query": func(n *multiRaftServerNode, q modelQuery) ([]types.Item, error) {
+		req := map[string]any{"table": q.table, "indexName": q.index, "pkValue": ddbjson.FromAttr(q.pk), "limit": q.limit}
+		if q.in.Low.T != types.AttrNull {
+			req["skLow"] = ddbjson.FromAttr(q.in.Low)
 		}
-		if high.T != types.AttrNull {
-			req["skHigh"] = ddbjson.FromAttr(high)
+		if q.in.High.T != types.AttrNull {
+			req["skHigh"] = ddbjson.FromAttr(q.in.High)
 		}
 		var got struct {
 			Items []ddbjson.Item
@@ -970,48 +1078,59 @@ var modelQueries = map[string]func(n *multiRaftServerNode, table, index string, 
 		err := post(n.http, "/v1/Query", toJSON(req), &got)
 		return fromDDB(got.Items...), err
 	},
-	"SQL": func(n *multiRaftServerNode, table, index string, keys types.KeySchema, pk, low, high types.AttributeValue, limit int) ([]types.Item, error) {
-		if index != "" {
-			return nil, errNotForSQL
-		}
-		got, err := n.server.Sql(context.Background(), &cefaspb.SqlRequest{Query: partitionSQL(table, keys, pk, low, high, limit)})
+	"SQL": func(n *multiRaftServerNode, q modelQuery) ([]types.Item, error) {
+		got, err := n.server.Sql(context.Background(), &cefaspb.SqlRequest{Query: q.sql()})
 		return fromPBs(got.GetRows()), err
 	},
-	"HTTP SQL": func(n *multiRaftServerNode, table, index string, keys types.KeySchema, pk, low, high types.AttributeValue, limit int) ([]types.Item, error) {
-		if index != "" {
-			return nil, errNotForSQL
-		}
+	"HTTP SQL": func(n *multiRaftServerNode, q modelQuery) ([]types.Item, error) {
 		var got struct {
 			Rows []ddbjson.Item
 		}
-		err := post(n.http, "/v1/Sql", sqlBody(partitionSQL(table, keys, pk, low, high, limit)), &got)
+		err := post(n.http, "/v1/Sql", sqlBody(q.sql()), &got)
 		return fromDDB(got.Rows...), err
 	},
 }
 
-var errNotForSQL = errors.New("SQL does not read global indexes")
-
-func partitionSQL(table string, keys types.KeySchema, pk, low, high types.AttributeValue, limit int) string {
-	stmt := "SELECT * FROM " + table + " WHERE " + keys.PK + " = " + literal(pk)
-	if low.T != types.AttrNull {
-		stmt += " AND " + keys.SK + " >= " + literal(low)
+func (q modelQuery) sql() string {
+	stmt := "SELECT * FROM " + q.table
+	if q.index != "" {
+		stmt += " USE INDEX (" + q.index + ")"
 	}
-	if high.T != types.AttrNull {
-		stmt += " AND " + keys.SK + " < " + literal(high)
+	stmt += " WHERE " + q.keys.PK + " = " + literal(q.pk)
+	switch low, high := q.in.Low.T != types.AttrNull, q.in.High.T != types.AttrNull; {
+	case low && high && !q.in.ExcludeLow && q.in.IncludeHigh:
+		stmt += " AND " + q.keys.SK + " BETWEEN " + literal(q.in.Low) + " AND " + literal(q.in.High)
+	default:
+		if low {
+			stmt += " AND " + q.keys.SK + map[bool]string{false: " >= ", true: " > "}[q.in.ExcludeLow] + literal(q.in.Low)
+		}
+		if high {
+			stmt += " AND " + q.keys.SK + map[bool]string{false: " < ", true: " <= "}[q.in.IncludeHigh] + literal(q.in.High)
+		}
 	}
-	if limit > 0 {
-		stmt += fmt.Sprintf(" LIMIT %d", limit)
+	// Conditions that change nothing, as numbers. Of the texts, 9 is above 10.
+	if n, ok := new(big.Rat).SetString(q.in.Low.N); ok && q.in.Low.T == types.AttrN {
+		stmt += " AND " + q.keys.SK + " > " + n.Sub(n, big.NewRat(1, 1)).FloatString(1)
+	}
+	if n, ok := new(big.Rat).SetString(q.in.High.N); ok && q.in.High.T == types.AttrN {
+		stmt += " AND " + q.keys.SK + " < " + n.Add(n, big.NewRat(1, 1)).FloatString(1)
+	}
+	if q.in.Desc {
+		stmt += " ORDER BY " + q.keys.SK + " DESC"
+	}
+	if q.limit > 0 {
+		stmt += fmt.Sprintf(" LIMIT %d", q.limit)
 	}
 	return stmt
 }
 
-func (n *multiRaftServerNode) query(table, index string, pk, low, high types.AttributeValue, limit int, consistency cefaspb.Consistency) ([]types.Item, error) {
-	req := &cefaspb.QueryRequest{Table: table, IndexName: index, PkValue: attrPB(pk), Limit: int32(limit), Consistency: consistency}
-	if low.T != types.AttrNull {
-		req.SkLow = attrPB(low)
+func (n *multiRaftServerNode) query(q modelQuery, consistency cefaspb.Consistency) ([]types.Item, error) {
+	req := &cefaspb.QueryRequest{Table: q.table, IndexName: q.index, PkValue: attrPB(q.pk), Limit: int32(q.limit), Consistency: consistency}
+	if q.in.Low.T != types.AttrNull {
+		req.SkLow = attrPB(q.in.Low)
 	}
-	if high.T != types.AttrNull {
-		req.SkHigh = attrPB(high)
+	if q.in.High.T != types.AttrNull {
+		req.SkHigh = attrPB(q.in.High)
 	}
 	out := &itemStream{}
 	err := n.server.Query(req, out)
@@ -1036,6 +1155,30 @@ var modelScans = map[string]func(n *multiRaftServerNode, table string) ([]types.
 		err := post(n.http, "/v1/Sql", sqlBody("SELECT * FROM "+table+" ALLOW SCAN LIMIT 100000"), &got)
 		return fromDDB(got.Rows...), err
 	},
+}
+
+// refuses reports whether an error means that a node does not have the rows of some partitions
+// of a table, or for a strong read that it does not lead them. The client asks another one.
+func (m *derivedModel) refuses(n *multiRaftServerNode, err error, pks ...types.AttributeValue) bool {
+	if err == nil || n.manager == nil {
+		return false
+	}
+	lacks, follows := strings.Contains(err.Error(), "has no local replica"), strings.Contains(err.Error(), "not leader")
+	for _, pk := range pks {
+		raw, err := storage.AttrCanonicalBytes(pk)
+		if err != nil {
+			panic(err)
+		}
+		shard, err := n.manager.Router().ShardForPK(raw)
+		if err != nil {
+			panic(err)
+		}
+		if sh, ok := n.manager.Shard(shard); lacks && (!ok || !sh.HasReplica()) || follows && ok && sh.HasReplica() && !sh.Raft.IsLeader() {
+			m.refused++
+			return true
+		}
+	}
+	return false
 }
 
 // soon checks an answer, again and again while it can be one of a node that is behind, or
@@ -1065,9 +1208,10 @@ func (m *derivedModel) check(t *testing.T, share float64) {
 	skip := func() bool { return m.rng.Float64() >= share }
 	for _, node := range m.nodes {
 		for _, table := range m.tables {
-			for api := range modelScans {
-				if !skip() {
-					m.checkTable(t, node, table, api)
+			m.checkView(t, node, table.view(), skip)
+			for _, x := range table.sorted {
+				if !table.old { // see the tests of the storage for those
+					m.checkSorted(t, node, table, x, skip)
 				}
 			}
 		}
@@ -1082,6 +1226,12 @@ func (m *derivedModel) check(t *testing.T, share float64) {
 		}
 	}
 }
+
+// view returns a view that has all that a table has.
+func (t *modelTable) view() *modelView { return &modelView{name: t.name, base: t, keys: t.keys} }
+
+// old reports whether this is a table of an earlier version, whose rows come in another order.
+func (v *modelView) old() bool { return v.base != nil && v.base.name == v.name && v.base.old }
 
 // checkTable compares the rows of a base table.
 func (m *derivedModel) checkTable(t *testing.T, node *multiRaftServerNode, table *modelTable, api string) {
@@ -1137,6 +1287,12 @@ func (m *derivedModel) checkView(t *testing.T, node *multiRaftServerNode, v *mod
 			keys = keys[start : start+12]
 		}
 		some := map[string][]types.Item{}
+		if v.keys.SK != "" && !v.old() {
+			keys = slices.Clone(keys)
+			for i, key := range keys {
+				keys[i] = types.Item{v.keys.PK: key[v.keys.PK], v.keys.SK: respell(m.rng, key[v.keys.SK])}
+			}
+		}
 		for _, key := range keys {
 			if rows := want[show(key, v.keys.PK, v.keys.SK)]; rows != nil {
 				some[show(key, v.keys.PK, v.keys.SK)] = rows
@@ -1146,6 +1302,15 @@ func (m *derivedModel) checkView(t *testing.T, node *multiRaftServerNode, v *mod
 		m.compare++
 		m.soon(t, api, fmt.Sprintf("%s on %s", v.name, node.id), func() error {
 			got, err := read(node, v.name, v.keys, keys)
+			if v.base.name == v.name {
+				var pks []types.AttributeValue
+				for _, key := range keys {
+					pks = append(pks, key[v.keys.PK])
+				}
+				if m.refuses(node, err, pks...) {
+					return nil
+				}
+			}
 			if err != nil {
 				return err
 			}
@@ -1182,24 +1347,36 @@ func (m *derivedModel) checkView(t *testing.T, node *multiRaftServerNode, v *mod
 // checkQuery compares some rows of a partition of a view.
 func (m *derivedModel) checkQuery(t *testing.T, node *multiRaftServerNode, v *modelView, want map[string][]types.Item, api string, pk types.AttributeValue) {
 	t.Helper()
-	var low, high types.AttributeValue
-	limit := 0
-	if v.keys.SK != "" {
-		low, high = m.bounds(want, v.keys)
+	q := modelQuery{table: v.name, keys: v.keys, pk: pk}
+	if v.keys.SK != "" && !v.old() {
+		var all []types.Item
+		for _, rows := range want {
+			all = append(all, rows[0])
+		}
+		q.in = m.bounds(all, v.keys, api)
 	}
-	if v.count == "" && m.rng.IntN(2) == 0 { // a limit counts the zeros too
-		limit = 1 + m.rng.IntN(6)
+	if v.count == "" && !v.old() && m.rng.IntN(2) == 0 { // a limit counts the zeros too
+		q.limit = 1 + m.rng.IntN(6)
 	}
-	some, n := within(want, v.keys, pk, low, high, limit)
+	some, n := within(want, q)
 	m.used[api]++
 	m.compare++
-	m.soon(t, api, fmt.Sprintf("%s where %s = %v and %s in [%v, %v) limit %d on %s", v.name, v.keys.PK, pk, v.keys.SK, low, high, limit, node.id), func() error {
-		got, err := modelQueries[api](node, v.name, "", v.keys, pk, low, high, limit)
+	m.soon(t, api, fmt.Sprintf("%v on %s", q, node.id), func() error {
+		got, err := modelQueries[api](node, q)
+		if v.base.name == v.name && m.refuses(node, err, pk) {
+			return nil
+		}
 		if err != nil {
 			return err
 		}
+		if v.old() {
+			return wrong(v.sameUnordered(got, some))
+		}
+		if q.in.Desc {
+			slices.Reverse(got)
+		}
 		if n < len(some) {
-			if err := first(got, some, v.keys, n); err != nil {
+			if err := first(got, some, v.keys, n, q.in.Desc); err != nil {
 				return wrong(err)
 			}
 		}
@@ -1207,8 +1384,8 @@ func (m *derivedModel) checkQuery(t *testing.T, node *multiRaftServerNode, v *mo
 	})
 }
 
-// first checks that a limited answer has the first rows of a partition.
-func first(got []types.Item, all map[string][]types.Item, keys types.KeySchema, n int) error {
+// first checks that a limited answer has the first rows of a partition, or the last ones.
+func first(got []types.Item, all map[string][]types.Item, keys types.KeySchema, n int, last bool) error {
 	var sorts []types.AttributeValue
 	for _, rows := range all {
 		sorts = append(sorts, rows[0][keys.SK])
@@ -1217,6 +1394,9 @@ func first(got []types.Item, all map[string][]types.Item, keys types.KeySchema, 
 		order, _ := storage.CompareOrdered(a, b)
 		return order
 	})
+	if last {
+		sorts = sorts[len(sorts)-n:]
+	}
 	for i, item := range got {
 		if i >= n || show(types.Item{"": {}, keys.SK: item[keys.SK]}, keys.SK) != show(types.Item{keys.SK: sorts[i]}, keys.SK) {
 			return fmt.Errorf("row %d has the sort key %v, want %v", i, item[keys.SK], sorts[min(i, len(sorts)-1)])
@@ -1225,19 +1405,97 @@ func first(got []types.Item, all map[string][]types.Item, keys types.KeySchema, 
 	return nil
 }
 
-// bounds returns sort keys around those of some rows, or null.
-func (m *derivedModel) bounds(rows map[string][]types.Item, keys types.KeySchema) (low, high types.AttributeValue) {
-	pick := func() types.AttributeValue {
-		if len(rows) == 0 || m.rng.IntN(3) == 0 {
-			return types.AttributeValue{}
+// bounds returns a range with the sort keys of some rows as its ends, that an API can ask for.
+func (m *derivedModel) bounds(rows []types.Item, keys types.KeySchema, api string) (r storage.KeyRange) {
+	for _, bound := range []*types.AttributeValue{&r.Low, &r.High} {
+		if len(rows) > 0 && m.rng.IntN(3) > 0 {
+			*bound = respell(m.rng, rows[m.rng.IntN(len(rows))][keys.SK])
 		}
-		return rows[one(m.rng, rows)][0][keys.SK]
 	}
-	low, high = pick(), pick()
-	if low.T != high.T && low.T != types.AttrNull && high.T != types.AttrNull {
-		high = types.AttributeValue{}
+	if r.Low.T != r.High.T && r.Low.T != types.AttrNull {
+		r.High = types.AttributeValue{}
 	}
-	return low, high
+	if strings.HasSuffix(api, "SQL") {
+		r.ExcludeLow, r.IncludeHigh, r.Desc = m.rng.IntN(2) == 0, m.rng.IntN(2) == 0, m.rng.IntN(2) == 0
+	}
+	return r
+}
+
+// checkSorted compares what queries of a GSI or an LSI return.
+func (m *derivedModel) checkSorted(t *testing.T, node *multiRaftServerNode, table *modelTable, x *modelSorted, skip func() bool) {
+	t.Helper()
+	values := map[string]types.AttributeValue{"": str("nobody")}
+	for _, row := range table.rows {
+		if v, ok := row[x.keys.PK]; ok {
+			values[show(row, x.keys.PK)] = v
+		}
+	}
+	for api := range modelQueries {
+		for _, value := range values {
+			if !skip() && !(x.local && strings.HasSuffix(api, "SQL")) { // SQL does not know LSIs
+				m.checkSortedQuery(t, node, table, x, api, value)
+			}
+		}
+	}
+}
+
+// checkSortedQuery compares some entries of a partition of a GSI or an LSI. Those of rows with
+// one sort key can come in any order.
+func (m *derivedModel) checkSortedQuery(t *testing.T, node *multiRaftServerNode, table *modelTable, x *modelSorted, api string, pk types.AttributeValue) {
+	t.Helper()
+	q := modelQuery{table: table.name, index: x.name, keys: x.keys, pk: pk}
+	var rows []types.Item
+	for _, row := range table.rows {
+		if q.has(row) {
+			rows = append(rows, row)
+		}
+	}
+	if x.keys.SK != "" {
+		q.in = m.bounds(rows, x.keys, api)
+	}
+	if m.rng.IntN(2) == 0 {
+		q.limit = 1 + m.rng.IntN(6)
+	}
+	rows = slices.DeleteFunc(rows, func(row types.Item) bool { return !q.has(row) })
+	slices.SortFunc(rows, func(a, b types.Item) int {
+		order, _ := storage.CompareOrdered(a[x.keys.SK], b[x.keys.SK])
+		if q.in.Desc {
+			order = -order
+		}
+		return order
+	})
+	want := map[string]string{}
+	for _, row := range rows {
+		if want[table.shownKey(row)] = show(row); x.project != nil {
+			want[table.shownKey(row)] = show(only(row, x.project...))
+		}
+	}
+	if q.limit > 0 && q.limit < len(rows) {
+		rows = rows[:q.limit]
+	}
+	m.used[api]++
+	m.compare++
+	m.soon(t, api, fmt.Sprintf("%v on %s", q, node.id), func() error {
+		got, err := modelQueries[api](node, q)
+		if x.local && m.refuses(node, err, pk) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if len(got) != len(rows) {
+			return wrong(fmt.Errorf("%d entries, want %d", len(got), len(rows)))
+		}
+		seen := map[string]bool{}
+		for i, item := range got {
+			key := table.shownKey(item)
+			if show(item) != want[key] || seen[key] || show(item, x.keys.SK) != show(rows[i], x.keys.SK) {
+				return wrong(fmt.Errorf("entry %d is %s, want %q with the sort key %s, seen before: %v", i, show(item), want[key], show(rows[i], x.keys.SK), seen[key]))
+			}
+			seen[key] = true
+		}
+		return nil
+	})
 }
 
 func (m *derivedModel) checkIndex(t *testing.T, node *multiRaftServerNode, x *modelIndex, skip func() bool) {
@@ -1286,7 +1544,7 @@ func (m *derivedModel) checkEntries(t *testing.T, node *multiRaftServerNode, x *
 	m.used[api]++
 	m.compare++
 	m.soon(t, api, fmt.Sprintf("%s for %v limit %d on %s", x.name, value, limit, node.id), func() error {
-		got, err := modelQueries[api](node, x.base.name, x.name, types.KeySchema{}, value, types.AttributeValue{}, types.AttributeValue{}, limit)
+		got, err := modelQueries[api](node, modelQuery{table: x.base.name, index: x.name, pk: value, limit: limit})
 		if err != nil {
 			return err
 		}

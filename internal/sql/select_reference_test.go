@@ -15,38 +15,67 @@ import (
 
 // TestSelectMatchesReference runs random SELECTs and compares each answer
 // with the obvious way to compute it: check every row against the whole
-// WHERE, sort, cut at LIMIT. Sort keys have one length: the key format does
-// not keep numbers, or index sort keys that are prefixes of others, in order.
+// WHERE, sort, cut at LIMIT. In the tables that are not ordered the sort keys
+// have one length: their keys do not keep numbers, or index sort keys that are
+// prefixes of others, in order.
 func TestSelectMatchesReference(t *testing.T) {
-	for _, source := range []string{"disk", "memory", "colliding partitions", "index", "scan"} {
+	for _, source := range []string{
+		"disk", "memory", "colliding partitions", "index", "scan",
+		"ordered numbers", "ordered numbers in memory", "ordered numbers in an index", "ordered numbers of a scan",
+		"ordered texts", "ordered texts in memory", "ordered texts in an index", "ordered texts of a scan",
+	} {
 		t.Run(source, func(t *testing.T) {
 			if source == "colliding partitions" {
 				defer storage.SetPKHashForTesting(func([]byte) uint64 { return 7 })()
 			}
 			db, cat, ex := newSQL(t)
-			td := types.TableDescriptor{Name: "ev", KeySchema: types.KeySchema{PK: "u", SK: "ts"}}
-			from := "ev"
-			switch source {
-			case "memory":
+			rng := rand.New(rand.NewSource(1))
+			pick := func(options ...string) string { return options[rng.Intn(len(options))] }
+			ordered := strings.HasPrefix(source, "ordered")
+			td := types.TableDescriptor{Name: "ev", KeySchema: types.KeySchema{PK: "u", SK: "ts", Ordered: ordered}}
+			from, scan := "ev", strings.HasSuffix(source, "scan")
+			switch {
+			case strings.HasSuffix(source, "memory"):
 				td.StorageClass = types.StorageClassMemory
-			case "index":
-				td.KeySchema = types.KeySchema{PK: "id"}
+			case strings.HasSuffix(source, "index"):
+				td.KeySchema = types.KeySchema{PK: "id", Ordered: ordered}
 				td.GSIs = []types.GSIDescriptor{{Name: "ix", KeySchema: types.KeySchema{PK: "u", SK: "ts"}}}
 				from = "ev USE INDEX (ix)"
-			case "scan":
+			case scan:
 				from = "ev ALLOW SCAN"
 			}
 			if err := cat.Create(td); err != nil {
 				t.Fatal(err)
 			}
-			rng := rand.New(rand.NewSource(1))
-			pick := func(options ...string) string { return options[rng.Intn(len(options))] }
+			// sortKey(i) is less than sortKey(i+1).
+			sortKey := func(i int) types.AttributeValue {
+				return types.AttributeValue{T: types.AttrS, S: fmt.Sprintf("%03d", i)}
+			}
+			prefixes := []string{"0", "01", "07", ""}
+			switch {
+			case strings.HasPrefix(source, "ordered numbers"):
+				sortKey = func(i int) types.AttributeValue {
+					return types.AttributeValue{T: types.AttrN, N: fmt.Sprintf(pick("%d", "%d.0", "%d.", "%de0", "%d00E-2"), i-40)}
+				}
+			case ordered:
+				words := []string{"", "a", "b"}
+				for len(words) < 80 {
+					word := words[rng.Intn(len(words))] + pick("a", "b", "\x00", "\x03", "'", "é", "\U0010ffff")
+					if !slices.Contains(words, word) {
+						words = append(words, word)
+					}
+				}
+				slices.Sort(words)
+				sortKey = func(i int) types.AttributeValue { return types.AttributeValue{T: types.AttrS, S: words[i]} }
+				prefixes = []string{"a", "b", "ab", "é", "", "\U0010ffff", "a\U0010ffff", "\x00"}
+			}
+			quoted := func(s string) string { return "'" + strings.ReplaceAll(s, "'", "''") + "'" }
 			var all []types.Item
 			for i := 0; i < 80; i++ {
 				row := types.Item{
 					"id": {T: types.AttrS, S: fmt.Sprint(i)},
 					"u":  {T: types.AttrS, S: pick("a", "b")},
-					"ts": {T: types.AttrS, S: fmt.Sprintf("%03d", i)},
+					"ts": sortKey(i),
 					"st": {T: types.AttrS, S: pick("x", "y", "z")},
 				}
 				if rng.Intn(4) > 0 {
@@ -60,14 +89,20 @@ func TestSelectMatchesReference(t *testing.T) {
 			for i := 0; i < 2000; i++ {
 				where := []string{"u = '" + pick("a", "b") + "'"}
 				for rng.Intn(3) > 0 {
-					ts := func() string { return fmt.Sprintf("'%03d'", rng.Intn(80)) }
+					ts := func() string {
+						if v := sortKey(rng.Intn(80)); v.T == types.AttrS {
+							return quoted(v.S)
+						} else {
+							return v.N
+						}
+					}
 					where = append(where, pick(
 						"ts "+pick("=", "<>", "<", "<=", ">", ">=")+" "+ts(),
 						ts()+" "+pick("=", "<>", "<", "<=", ">", ">=")+" ts",
 						"ts BETWEEN "+ts()+" AND "+ts(),
-						"begins_with(ts, '"+pick("0", "01", "07", "")+"')",
+						"begins_with(ts, "+quoted(pick(prefixes...))+")",
 						"st = 'x'", "NOT st = 'x'", "n > 10", "(st = 'x' OR n < 5)", "size(st) = 1",
-						"attribute_exists(n)", "attribute_not_exists(n)", "ts <> st", "u = 'a'"))
+						"attribute_exists(n)", "attribute_not_exists(n)", "st <> 'x'", "u = 'a'"))
 				}
 				rng.Shuffle(len(where), func(i, j int) { where[i], where[j] = where[j], where[i] })
 				desc, limit := rng.Intn(2) == 0, rng.Intn(6)
@@ -78,7 +113,7 @@ func TestSelectMatchesReference(t *testing.T) {
 					query = "SELECT COUNT(*) "
 				}
 				query += "FROM " + from + " WHERE " + strings.Join(where, " AND ")
-				if source == "scan" {
+				if scan {
 					desc, limit = false, limit+1
 				} else if desc {
 					query += " ORDER BY ts DESC"
@@ -91,6 +126,7 @@ func TestSelectMatchesReference(t *testing.T) {
 				if err != nil {
 					t.Fatalf("%s: %v", query, err)
 				}
+				shown := func(row types.Item) string { return fmt.Sprintf("%q/%s", row["ts"].S+row["ts"].N, row["n"].N) }
 				var want []string
 				for _, row := range all {
 					ok, err := cefassql.EvalBool(stmt.(*cefassql.SelectStmt).Where, row, nil)
@@ -98,7 +134,7 @@ func TestSelectMatchesReference(t *testing.T) {
 						t.Fatalf("%s: %v", query, err)
 					}
 					if ok {
-						want = append(want, row["ts"].S+"/"+row["n"].N)
+						want = append(want, shown(row))
 					}
 				}
 				if desc {
@@ -128,9 +164,9 @@ func TestSelectMatchesReference(t *testing.T) {
 					if _, ok := row["st"]; ok != whole {
 						t.Fatalf("%s returned the columns of %v", query, row)
 					}
-					got = append(got, row["ts"].S+"/"+row["n"].N)
+					got = append(got, shown(row))
 				}
-				if source == "scan" { // no order: any distinct matches will do
+				if scan { // no order: any distinct matches will do
 					slices.Sort(got)
 					distinct := len(slices.Compact(slices.Clone(got))) == len(got)
 					for _, id := range got {

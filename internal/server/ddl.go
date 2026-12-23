@@ -4,13 +4,17 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sync"
 	"time"
 
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 
 	"github.com/CefasDb/cefasdb/internal/catalog"
 	"github.com/CefasDb/cefasdb/internal/cluster"
 	"github.com/CefasDb/cefasdb/internal/core/index"
+	"github.com/CefasDb/cefasdb/internal/storage"
 	cefaspb "github.com/CefasDb/cefasdb/pkg/protocol"
 	"github.com/CefasDb/cefasdb/pkg/types"
 )
@@ -20,10 +24,12 @@ import (
 
 func (c *core) createTable(ctx context.Context, td types.TableDescriptor) (types.TableDescriptor, error) {
 	defer c.lockTables()()
+	td.KeySchema.Ordered = true
 	return c.addTable(ctx, td)
 }
 
-// addTable is createTable for who has locked the tables.
+// addTable is createTable for who has locked the tables. A table that is restored keeps the
+// order of its keys: two rows that differ only in how a number is written stay two.
 func (c *core) addTable(ctx context.Context, td types.TableDescriptor) (created types.TableDescriptor, err error) {
 	if c.manager != nil {
 		// Only the leader of the catalog knows that there is no table with this name.
@@ -36,6 +42,13 @@ func (c *core) addTable(ctx context.Context, td types.TableDescriptor) (created 
 			}
 		}
 	}
+	if td.KeySchema.Ordered {
+		but, err := c.upgraded(ctx)
+		if err != nil {
+			return td, err
+		}
+		td.KeySchema.Ordered = but == "" // else it is like the tables of the earlier version
+	}
 	if err := c.cat.Create(td); err != nil {
 		return td, err
 	}
@@ -43,6 +56,62 @@ func (c *core) addTable(ctx context.Context, td types.TableDescriptor) (created 
 		c.addTableToShards(created)
 	}
 	return created, err
+}
+
+// upgraded returns "" if every node has said once that it runs a version like this one, and
+// otherwise which one has not. A node of an earlier version writes and looks for other sort
+// keys in an ordered table (see types.KeySchema), and its writes do not change views and
+// global indexes. One that does not answer can be such a node, unless there are no tables:
+// then the cluster is just starting.
+func (c *core) upgraded(ctx context.Context) (but string, err error) {
+	if c.manager == nil { // nobody knows the other nodes, if there are any
+		return "", nil
+	}
+	if known, err := c.db.Has(storage.KeyUpgraded()); known || err != nil {
+		return "", err
+	}
+	older, silent := c.askVersions(ctx)
+	switch {
+	case older != "":
+		return "node " + older + " runs an earlier version", nil
+	case silent != "" && len(c.cat.List()) > 0:
+		return "node " + silent + " does not answer, and could run an earlier version", nil
+	}
+	return "", c.db.Set(storage.KeyUpgraded(), []byte{1})
+}
+
+// learnUpgraded asks the other nodes before one of them is down.
+func (c *core) learnUpgraded(ctx context.Context) {
+	if c.manager == nil {
+		return
+	}
+	if known, err := c.db.Has(storage.KeyUpgraded()); known || err != nil {
+		return
+	}
+	if c.db.ReadBarrierCtx(ctx, barrierTimeout) == nil {
+		_, _ = c.upgraded(ctx)
+	}
+}
+
+// askVersions returns the name of a node that runs a version without ChangePart, and that of
+// a node that did not answer.
+func (c *core) askVersions(ctx context.Context) (older, silent string) {
+	var mu sync.Mutex
+	_ = c.manager.EachPeer(ctx, func(ctx context.Context, id string, peer *grpc.ClientConn) error {
+		ctx, cancel := context.WithTimeout(ctx, time.Second)
+		defer cancel()
+		_, err := cefaspb.NewReplicaClient(peer).ChangePart(ctx, &cefaspb.ChangePartRequest{})
+		mu.Lock()
+		defer mu.Unlock()
+		switch {
+		case status.Code(err) == codes.Unimplemented:
+			older = id
+		case err != nil:
+			silent = id
+		}
+		return nil
+	})
+	return older, silent
 }
 
 // dropTable drops a table, with what derives from it.

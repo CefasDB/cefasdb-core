@@ -115,7 +115,7 @@ func (t *Table) row(from types.Item) (*row, error) {
 	}
 	var sk []byte
 	if t.base.SK != "" {
-		if sk, err = storage.AttrCanonicalBytes(from[t.base.SK]); err != nil {
+		if sk, err = storage.SortKey(t.base, from[t.base.SK]); err != nil {
 			return nil, fmt.Errorf("base key %q: %w", t.base.SK, err)
 		}
 	}
@@ -335,49 +335,32 @@ func (t *Table) BasePK(key types.Item) (types.AttributeValue, bool) {
 	return v, ok && v.T != types.AttrN && (t.Keys.PK == t.base.PK || t.Keys.SK == t.base.PK)
 }
 
-// Bounds returns the bounds of the keys of a partition whose sort key is in [low, high),
-// where null is no bound. Within must still accept each row.
-func (t *Table) Bounds(pk, low, high types.AttributeValue) (lower, upper []byte, err error) {
+// Bounds returns the bounds of the keys of a partition in a range of sort keys. Within must
+// still accept each row.
+func (t *Table) Bounds(pk types.AttributeValue, r storage.KeyRange) (lower, upper []byte, err error) {
 	lower, err = storage.AppendOrdered(nil, pk)
 	if err != nil {
 		return nil, nil, fmt.Errorf("PK %q: %w", t.Keys.PK, err)
 	}
 	upper = storage.PrefixEnd(lower)
-	if t.Index {
-		return lower, upper, nil // sorted by the bytes of the key, which numbers are not
+	if t.Index || !r.Bounded() {
+		return lower, upper, nil // an index has the text of the keys, which numbers do not sort by
 	}
-	for _, bound := range []struct {
-		v  types.AttributeValue
-		to *[]byte
-	}{{high, &upper}, {low, &lower}} {
-		if bound.v.T == types.AttrNull {
-			continue
-		}
-		if t.Keys.SK == "" {
-			return nil, nil, fmt.Errorf("%s has no sort key", t)
-		}
-		if *bound.to, err = storage.AppendOrdered(bytes.Clone(lower), bound.v); err != nil {
-			return nil, nil, fmt.Errorf("SK %q: %w", t.Keys.SK, err)
-		}
+	if t.Keys.SK == "" {
+		return nil, nil, fmt.Errorf("%s has no sort key", t)
 	}
-	return lower, upper, nil
+	low, high, err := r.OrderedKeys()
+	if err != nil {
+		return nil, nil, fmt.Errorf("SK %q: %w", t.Keys.SK, err)
+	}
+	if high != nil {
+		upper = append(bytes.Clone(lower), high...)
+	}
+	return append(lower, low...), upper, nil
 }
 
-// Within reports whether the sort key of a row is in [low, high). That of an index is the
+// Within reports whether a row is in a range of sort keys. That of an index is the
 // partition key of the base row.
-func (t *Table) Within(row types.Item, low, high types.AttributeValue) bool {
-	sk := row[t.Keys.SK]
-	for _, bound := range []struct {
-		v    types.AttributeValue
-		high bool
-	}{{low, false}, {high, true}} {
-		if bound.v.T == types.AttrNull {
-			continue
-		}
-		order, err := storage.CompareOrdered(sk, bound.v)
-		if err != nil || sk.T != bound.v.T || bound.high == (order >= 0) {
-			return false
-		}
-	}
-	return true
+func (t *Table) Within(row types.Item, r storage.KeyRange) bool {
+	return !t.Index || r.Has(row[t.Keys.SK])
 }

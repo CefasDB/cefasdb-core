@@ -118,10 +118,7 @@ func (h *Handlers) HandleRestoreTableFromBackup(w http.ResponseWriter, r *http.R
 		httpx.WriteErr(w, http.StatusBadRequest, err)
 		return
 	}
-	register := func(td types.TableDescriptor) error {
-		_, err := h.create(ctx, td)
-		return err
-	}
+	register := func(td types.TableDescriptor) (types.TableDescriptor, error) { return h.create(ctx, td) }
 	res, err := h.db.RestoreTableFromBackupWithOptionsCtx(
 		ctx,
 		req.BackupName,

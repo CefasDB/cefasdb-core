@@ -75,6 +75,97 @@ func TestCreateBackupWritesCheckpointAndMetadata(t *testing.T) {
 	}
 }
 
+// A restored table has the rows of its source in the same order, and in its indexes. Rows
+// that only an earlier version keeps apart stay apart. What derives from the source does not
+// derive from it.
+func TestRestoreKeepsTheOrderOfTheKeys(t *testing.T) {
+	number := func(n string) types.AttributeValue { return types.AttributeValue{T: types.AttrN, N: n} }
+	for _, tc := range []struct {
+		name            string
+		ordered, stored bool // of the source, and of the new table
+		table, index    string
+	}{
+		{"of an earlier version", false, false, "1 1.0 10 100 9", "1.0 100 10 1 9"}, // the index: 1.01.0, 100100, 1010, 11, 99
+		{"ordered", true, true, "1.0 9 10 100", "1.0 9 10 100"},
+		{"ordered, but a node does not know such keys", true, false, "1.0 10 100 9", "1.0 100 10 9"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			db := openDB(t)
+			cat, err := catalog.New(db)
+			if err != nil {
+				t.Fatal(err)
+			}
+			td := types.TableDescriptor{Name: "source", KeySchema: types.KeySchema{PK: "id", SK: "at", Ordered: tc.ordered}, LSIs: []types.LSIDescriptor{{Name: "by_n", SK: "n"}}}
+			if err := cat.Create(td); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := cat.CreateGlobalIndex(types.GlobalIndexDescriptor{Name: "by_v", BaseTable: "source", IndexedColumn: "v"}); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := cat.CreateView(types.MaterializedViewDescriptor{Name: "view", BaseTable: "source", KeySchema: types.KeySchema{PK: "v"}, RefreshPolicy: types.RefreshPolicy{Mode: types.RefreshModeOnDemand}}); err != nil {
+				t.Fatal(err)
+			}
+			if td, err = cat.Describe("source"); err != nil || len(td.GlobalIndexes) != 1 || len(td.MaterializedViews) != 1 {
+				t.Fatalf("the source is %+v, %v", td, err)
+			}
+			put := func(at string) {
+				t.Helper()
+				if err := db.PutItemWith(td, types.Item{"id": sAttr("a"), "at": number(at), "n": number(at), "v": sAttr("x")}, pebble.PutOptions{}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			for _, at := range []string{"1", "10", "9", "1.0", "20"} {
+				put(at)
+			}
+			if _, err := db.CreateBackup("snap", nil); err != nil {
+				t.Fatal(err)
+			}
+			put("100")
+			if err := db.DeleteItemWith(td, types.Item{"id": sAttr("a"), "at": number("20")}, pebble.DeleteOptions{}); err != nil {
+				t.Fatal(err)
+			}
+			last, err := db.CurrentChangeIndex()
+			if err != nil {
+				t.Fatal(err)
+			}
+			register := func(td types.TableDescriptor) (types.TableDescriptor, error) {
+				td.KeySchema.Ordered = tc.stored
+				if err := cat.Create(td); err != nil {
+					return td, err
+				}
+				return cat.Describe(td.Name)
+			}
+			if _, err := db.RestoreTableFromBackupWithOptions("snap", "source", "target", pebble.RestoreOptions{TargetChangeIndex: last}, register); err != nil {
+				t.Fatal(err)
+			}
+			target, err := cat.Describe("target")
+			if err != nil || target.KeySchema.Ordered != tc.stored || len(target.GlobalIndexes)+len(target.MaterializedViews) > 0 {
+				t.Fatalf("the new table is %+v, %v", target, err)
+			}
+			rows := func(items []types.Item, err error) string {
+				t.Helper()
+				if err != nil {
+					t.Fatal(err)
+				}
+				var got []string
+				for _, item := range items {
+					got = append(got, item["at"].N)
+				}
+				return strings.Join(got, " ")
+			}
+			if got := rows(db.QueryByPK("target", target.KeySchema, sAttr("a"), 0)); got != tc.table {
+				t.Errorf("the table has the rows %s, want %s", got, tc.table)
+			}
+			if got := rows(db.QueryByLSI(target, "by_n", sAttr("a"), pebble.QueryOptions{})); got != tc.index {
+				t.Errorf("the index has the rows %s, want %s", got, tc.index)
+			}
+			if derived := cat.DerivedTables(); len(derived) != 2 || derived[0].Base != "source" || derived[1].Base != "source" {
+				t.Errorf("the views and indexes are %v", derived)
+			}
+		})
+	}
+}
+
 func TestRestoreTablePointInTimeReplaysChanges(t *testing.T) {
 	db := openDB(t)
 	cat, err := catalog.New(db)
@@ -102,9 +193,10 @@ func TestRestoreTablePointInTimeReplaysChanges(t *testing.T) {
 	if err != nil {
 		t.Fatalf("change index: %v", err)
 	}
+	register := func(td types.TableDescriptor) (types.TableDescriptor, error) { return td, cat.Create(td) }
 	res, err := db.RestoreTableFromBackupWithOptions("snap", "Users", "Users_pitr", pebble.RestoreOptions{
 		TargetChangeIndex: targetIndex,
-	}, cat.Create)
+	}, register)
 	if err != nil {
 		t.Fatalf("restore pitr: %v", err)
 	}
@@ -128,7 +220,7 @@ func TestRestoreTablePointInTimeReplaysChanges(t *testing.T) {
 	_, err = db.RestoreTableFromBackupWithOptions("snap", "Users", "before_backup", pebble.RestoreOptions{
 		DryRun:            true,
 		TargetChangeIndex: ^uint64(0),
-	}, cat.Create)
+	}, register)
 	if err == nil || !strings.Contains(err.Error(), "outside retained history") {
 		t.Fatalf("expected outside-history target rejection, got %v", err)
 	}
@@ -241,9 +333,9 @@ func TestRestoreValidatesManifestBeforeRegister(t *testing.T) {
 	}
 
 	called := false
-	_, err = db.RestoreTableFromBackup("snap", "Users", "Users_restored", func(types.TableDescriptor) error {
+	_, err = db.RestoreTableFromBackup("snap", "Users", "Users_restored", func(td types.TableDescriptor) (types.TableDescriptor, error) {
 		called = true
-		return nil
+		return td, nil
 	})
 	if err == nil || !strings.Contains(err.Error(), "manifest mismatch") {
 		t.Fatalf("expected manifest mismatch, got %v", err)
@@ -261,9 +353,9 @@ func TestRestoreDryRunValidatesWithoutWritingTarget(t *testing.T) {
 	}
 
 	called := false
-	res, err := db.RestoreTableFromBackupWithOptions("snap", "Users", "Users_restored", pebble.RestoreOptions{DryRun: true}, func(types.TableDescriptor) error {
+	res, err := db.RestoreTableFromBackupWithOptions("snap", "Users", "Users_restored", pebble.RestoreOptions{DryRun: true}, func(td types.TableDescriptor) (types.TableDescriptor, error) {
 		called = true
-		return nil
+		return td, nil
 	})
 	if err != nil {
 		t.Fatalf("dry-run restore: %v", err)
@@ -288,9 +380,9 @@ func TestRestorePreflightRejectsExistingTargetBeforeRegister(t *testing.T) {
 	}
 
 	called := false
-	_, err := db.RestoreTableFromBackupWithOptions("snap", "Users", "Users_restored", pebble.RestoreOptions{}, func(types.TableDescriptor) error {
+	_, err := db.RestoreTableFromBackupWithOptions("snap", "Users", "Users_restored", pebble.RestoreOptions{}, func(td types.TableDescriptor) (types.TableDescriptor, error) {
 		called = true
-		return nil
+		return td, nil
 	})
 	if err == nil || !strings.Contains(err.Error(), "already exists") {
 		t.Fatalf("expected target collision, got %v", err)
@@ -360,10 +452,10 @@ func TestDeleteBackupRefusesActiveRestore(t *testing.T) {
 	release := make(chan struct{})
 	done := make(chan error, 1)
 	go func() {
-		_, err := db.RestoreTableFromBackupWithOptions("snap", "Users", "Users_restored", pebble.RestoreOptions{}, func(types.TableDescriptor) error {
+		_, err := db.RestoreTableFromBackupWithOptions("snap", "Users", "Users_restored", pebble.RestoreOptions{}, func(td types.TableDescriptor) (types.TableDescriptor, error) {
 			close(started)
 			<-release
-			return nil
+			return td, nil
 		})
 		done <- err
 	}()

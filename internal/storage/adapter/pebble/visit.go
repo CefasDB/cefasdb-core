@@ -21,32 +21,6 @@ import (
 // another read: it could wait for a Close that waits for this one.
 type RowVisitor func(key, row []byte) (more bool, err error)
 
-// KeyRange is the part of a partition a read visits, and in which order.
-type KeyRange struct {
-	// Low / High, when their type is not AttrNull, constrain the sort key
-	// to [Low, High).
-	Low, High types.AttributeValue
-	// Desc visits from the last sort key to the first.
-	Desc bool
-	// After, in a read of a GSI partition, leaves out what comes before a key that an
-	// earlier visit got, and this key.
-	After []byte
-}
-
-func (r KeyRange) bytes() (low, high []byte, err error) {
-	if r.Low.T != types.AttrNull {
-		if low, err = storage.AttrCanonicalBytes(r.Low); err != nil {
-			return nil, nil, fmt.Errorf("SK low: %w", err)
-		}
-	}
-	if r.High.T != types.AttrNull {
-		if high, err = storage.AttrCanonicalBytes(r.High); err != nil {
-			return nil, nil, fmt.Errorf("SK high: %w", err)
-		}
-	}
-	return low, high, nil
-}
-
 // VisitTable streams every row of a table in key order.
 func (d *DB) VisitTable(table string, visit RowVisitor) error {
 	return d.VisitTableCtx(context.Background(), table, visit)
@@ -102,14 +76,13 @@ func (d *DB) visitPartitionCtx(ctx context.Context, table string, ks types.KeySc
 	if err != nil {
 		return fmt.Errorf("PK %q: %w", ks.PK, err)
 	}
-	low, high, err := r.bytes()
-	if err != nil {
-		return err
-	}
-	if ks.SK == "" && (low != nil || high != nil) {
+	if ks.SK == "" && r.Bounded() {
 		return fmt.Errorf("table %q has no sort key", table)
 	}
-	lower, upper := storage.RangePrimaryBySK(table, pk, low, high)
+	lower, upper, err := storage.RangePrimary(table, ks, pk, r)
+	if err != nil {
+		return fmt.Errorf("SK %q: %w", ks.SK, err)
+	}
 	owner := func(before owned) error { return d.checkOwner(before, lower) }
 	return d.visitRowsCtx(ctx, table, lower, upper, r.Desc, owner, func(key, row []byte) (bool, error) {
 		// The bucket is pk_hash8, which a colliding partition key shares.
@@ -196,16 +169,12 @@ func (p PartReader) VisitGSICtx(ctx context.Context, td types.TableDescriptor, i
 	if err != nil {
 		return fmt.Errorf("gsi PK: %w", err)
 	}
-	low, high, err := r.bytes()
-	if err != nil {
-		return fmt.Errorf("gsi %w", err)
-	}
-	if descriptor.KeySchema.SK == "" && (low != nil || high != nil) {
+	if descriptor.KeySchema.SK == "" && r.Bounded() {
 		return fmt.Errorf("gsi %q has no sort key", idxName)
 	}
-	inRange := func(key []byte) bool {
-		sk := storage.GSIKeySK(td.Name, idxName, key)
-		return bytes.Compare(sk, low) >= 0 && (high == nil || bytes.Compare(sk, high) < 0)
+	lower, upper, inRange, err := storage.RangeGSI(td.Name, idxName, td.KeySchema, gsiPK, r)
+	if err != nil {
+		return fmt.Errorf("gsi SK %q: %w", descriptor.KeySchema.SK, err)
 	}
 	var mine *Part
 	owner := func(before owned) (err error) {
@@ -240,7 +209,6 @@ func (p PartReader) VisitGSICtx(ctx context.Context, td types.TableDescriptor, i
 		}
 		return storage.EncodedItemPKMatches(primary, descriptor.KeySchema.PK, gsiPKVal.T, gsiPK)
 	}
-	lower, upper := storage.RangeGSIBySK(td.Name, idxName, gsiPK, low, high)
 	switch {
 	case r.After != nil && r.Desc:
 		upper = r.After

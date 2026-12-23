@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"unicode/utf8"
 
 	_ "unsafe" // for go:linkname placeholder; kept inert today
 
@@ -299,16 +300,16 @@ func planSelect(s *SelectStmt, cat Catalog) (Plan, error) {
 		skAttr = gsi.KeySchema.SK
 	}
 
-	pkVal, skLow, skHigh, postFilter, err := extractAccessPath(s.Where, pkAttr, skAttr)
+	pkVal, keys, postFilter, err := extractAccessPath(s.Where, pkAttr, skAttr, td.KeySchema.Ordered)
 	if err != nil {
 		return nil, err
 	}
 	// The conditions may leave one key of the table, so at most one row.
-	oneRow := s.IndexName == "" && (skAttr == "" || isSingleKey(skLow, skHigh))
+	oneRow := s.IndexName == "" && (skAttr == "" || isSingleKey(keys, td.KeySchema.Ordered))
 	if oneRow && skAttr != "" && postFilter == nil {
 		return &PlanGetItem{
 			Table:   s.Table,
-			Key:     types.Item{pkAttr: pkVal, skAttr: skLow},
+			Key:     types.Item{pkAttr: pkVal, skAttr: keys.Low},
 			Project: s.Columns,
 			Count:   s.Count,
 		}, nil
@@ -322,8 +323,7 @@ func planSelect(s *SelectStmt, cat Catalog) (Plan, error) {
 		Table:      s.Table,
 		IndexName:  s.IndexName,
 		PKValue:    pkVal,
-		SKLow:      skLow,
-		SKHigh:     skHigh,
+		Keys:       keys,
 		Limit:      s.Limit, // 0 is unlimited
 		Project:    s.Columns,
 		OrderDesc:  s.OrderDesc,
@@ -555,23 +555,30 @@ func vectorDimension(td types.TableDescriptor, field string) (int, bool) {
 // each candidate row.
 //
 //   - pkVal: required equality on the PK attribute
-//   - skLow / skHigh: optional SK range [skLow, skHigh), the
-//     intersection of every SK condition that is a range
+//   - keys: optional SK range, the intersection of every SK condition
+//     that is a range
 //   - postFilter: AND of every clause we couldn't push down (nil if all
 //     clauses were consumed)
-func extractAccessPath(where Expr, pkAttr, skAttr string) (pkVal, skLow, skHigh types.AttributeValue, postFilter Expr, err error) {
+//
+// ordered says how the table compares sort keys (see types.KeySchema).
+func extractAccessPath(where Expr, pkAttr, skAttr string, ordered bool) (pkVal types.AttributeValue, keys storage.KeyRange, postFilter Expr, err error) {
 	if where == nil {
 		err = errors.New("SELECT without WHERE would scan the whole table; refusing")
 		return
 	}
-	var open types.AttributeValue
-	narrow := func(low, high types.AttributeValue) {
-		if skLow.T == types.AttrNull || (low.T != types.AttrNull && keyLess(skLow, low)) {
-			skLow = low
+	// narrow reports whether the range can take on the ends of another one. It cannot if
+	// they have another type: there is no order between them.
+	narrow := func(r storage.KeyRange) bool {
+		if _, _, err := r.IndexSortKeys(types.KeySchema{Ordered: ordered}); err != nil || ordered && !sameType(r.Low, r.High, keys.Low, keys.High) {
+			return false
 		}
-		if skHigh.T == types.AttrNull || (high.T != types.AttrNull && keyLess(high, skHigh)) {
-			skHigh = high
+		if order := compareKeys(r.Low, keys.Low, ordered); r.Low.T != types.AttrNull && (keys.Low.T == types.AttrNull || order > 0 || order == 0 && r.ExcludeLow) {
+			keys.Low, keys.ExcludeLow = r.Low, r.ExcludeLow
 		}
+		if order := compareKeys(r.High, keys.High, ordered); r.High.T != types.AttrNull && (keys.High.T == types.AttrNull || order < 0 || order == 0 && !r.IncludeHigh) {
+			keys.High, keys.IncludeHigh = r.High, r.IncludeHigh
+		}
+		return true
 	}
 	// consume reports whether the key range now covers all of c.
 	consume := func(c Expr) bool {
@@ -590,19 +597,17 @@ func extractAccessPath(where Expr, pkAttr, skAttr string) (pkVal, skLow, skHigh 
 			}
 			switch op {
 			case BinEq:
-				narrow(v, nextLex(v))
+				return narrow(storage.KeyRange{Low: v, High: v, IncludeHigh: true})
 			case BinGte:
-				narrow(v, open)
+				return narrow(storage.KeyRange{Low: v})
 			case BinGt:
-				narrow(nextLex(v), open)
+				return narrow(storage.KeyRange{Low: v, ExcludeLow: true})
 			case BinLte:
-				narrow(open, nextLex(v))
+				return narrow(storage.KeyRange{High: v, IncludeHigh: true})
 			case BinLt:
-				narrow(open, v)
-			default:
-				return false
+				return narrow(storage.KeyRange{High: v})
 			}
-			return true
+			return false
 		case *BetweenExpr:
 			lo, errLo := evalLiteral(e.Lo)
 			hi, errHi := evalLiteral(e.Hi)
@@ -610,8 +615,7 @@ func extractAccessPath(where Expr, pkAttr, skAttr string) (pkVal, skLow, skHigh 
 			if !isCol || cr.Name != skAttr || errLo != nil || errHi != nil || !isKeyLiteral(lo) || !isKeyLiteral(hi) {
 				return false
 			}
-			narrow(lo, nextLex(hi))
-			return true
+			return narrow(storage.KeyRange{Low: lo, High: hi, IncludeHigh: true})
 		case *FuncCall:
 			// begins_with(<sk>, '<pref>') is a range. Other functions
 			// become post-filters.
@@ -623,8 +627,11 @@ func extractAccessPath(where Expr, pkAttr, skAttr string) (pkVal, skLow, skHigh 
 			if !isCol || cr.Name != skAttr || !isLit || lit.Kind != LitString {
 				return false
 			}
-			narrow(types.AttributeValue{T: types.AttrS, S: lit.Value}, types.AttributeValue{T: types.AttrS, S: lit.Value + "\xff"})
-			return true
+			r := storage.KeyRange{Low: types.AttributeValue{T: types.AttrS, S: lit.Value}}
+			if end, ok := prefixEnd(lit.Value); ok {
+				r.High = types.AttributeValue{T: types.AttrS, S: end}
+			}
+			return narrow(r)
 		}
 		return false
 	}
@@ -674,18 +681,59 @@ func isKeyLiteral(v types.AttributeValue) bool {
 	return v.T == types.AttrS || v.T == types.AttrN
 }
 
-// keyLess orders sort keys as storage does, by their canonical bytes.
-func keyLess(a, b types.AttributeValue) bool {
+// compareKeys orders sort keys as storage does: by value, or by their
+// canonical bytes in a table that is not ordered.
+func compareKeys(a, b types.AttributeValue, ordered bool) int {
+	if ordered {
+		order, _ := storage.CompareOrdered(a, b)
+		return order
+	}
 	x, _ := storage.AttrCanonicalBytes(a)
 	y, _ := storage.AttrCanonicalBytes(b)
-	return bytes.Compare(x, y) < 0
+	return bytes.Compare(x, y)
 }
 
-// isSingleKey reports whether [low, high) holds exactly the sort key low.
-func isSingleKey(low, high types.AttributeValue) bool {
-	next := nextLex(low)
-	return isKeyLiteral(low) && isKeyLiteral(high) && !keyLess(next, high) && !keyLess(high, next)
+// sameType reports whether all values but the null ones have the same type.
+func sameType(values ...types.AttributeValue) bool {
+	first := types.AttrNull
+	for _, v := range values {
+		switch {
+		case v.T == types.AttrNull || v.T == first:
+		case first != types.AttrNull:
+			return false
+		default:
+			first = v.T
+		}
+	}
+	return true
 }
+
+// isSingleKey reports whether a range holds exactly the sort key Low.
+func isSingleKey(r storage.KeyRange, ordered bool) bool {
+	return r.Low.T != types.AttrNull && r.High.T != types.AttrNull && !r.ExcludeLow && r.IncludeHigh && compareKeys(r.Low, r.High, ordered) == 0
+}
+
+// prefixEnd returns the first string after all those with a prefix, if there
+// is one. It is text too, as a string sent to another node must be.
+func prefixEnd(prefix string) (end string, ok bool) {
+	for prefix != "" {
+		last, size := utf8.DecodeLastRuneInString(prefix)
+		prefix = prefix[:len(prefix)-size]
+		if last++; last == surrogates {
+			last = surrogatesEnd
+		}
+		if last <= utf8.MaxRune {
+			return prefix + string(last), true
+		}
+	}
+	return "", false
+}
+
+// Between them are the code points that text cannot have.
+const (
+	surrogates    = 0xd800
+	surrogatesEnd = 0xe000
+)
 
 func extractColEqLit(e *BinaryExpr, pkAttr string) (col string, val types.AttributeValue, ok bool) {
 	if cr, isCol := e.Left.(*ColumnRef); isCol {
@@ -881,19 +929,6 @@ func findGSI(td types.TableDescriptor, name string) (types.GSIDescriptor, bool) 
 		}
 	}
 	return types.GSIDescriptor{}, false
-}
-
-// nextLex returns the SK upper bound for an inclusive comparison —
-// the storage layer uses [low, high) so we bump the supplied value
-// one byte higher on the canonical text form.
-func nextLex(v types.AttributeValue) types.AttributeValue {
-	switch v.T {
-	case types.AttrS:
-		return types.AttributeValue{T: types.AttrS, S: v.S + "\x00"}
-	case types.AttrN:
-		return types.AttributeValue{T: types.AttrN, N: v.N + "\x00"}
-	}
-	return v
 }
 
 // evalLiteral resolves a SQL literal expression to a cefas

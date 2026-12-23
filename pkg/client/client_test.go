@@ -231,6 +231,9 @@ func TestSDKTableDescriptorLSIRoundTrip(t *testing.T) {
 		t.Fatalf("describe: %v", err)
 	}
 	assertLSIDescriptors(t, described.LSIs, wantLSIs)
+	if want := (types.KeySchema{PK: "tenant_id", SK: "created_at", Ordered: true}); created.KeySchema != want || described.KeySchema != want {
+		t.Errorf("the keys are %+v and %+v, want %+v", created.KeySchema, described.KeySchema, want)
+	}
 }
 
 type lsiMutationCase struct {

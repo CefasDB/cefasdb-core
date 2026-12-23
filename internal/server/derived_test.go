@@ -46,12 +46,16 @@ func TestDerivedTables(t *testing.T) {
 		{"three nodes, each with every shard", 3, 4, 3},
 		{"four nodes with a few shards each", 4, 5, 2},
 	} {
-		for _, expires := range []bool{false, true} {
-			name := topology.name
-			if expires {
-				name += ", items expire, one table in memory"
-			}
-			t.Run(name, func(t *testing.T) {
+		for _, variant := range []struct {
+			name         string
+			expires, old bool
+		}{
+			{"", false, false},
+			{", items expire, one table in memory", true, false},
+			{", tables of an earlier version", false, true},
+		} {
+			expires := variant.expires
+			t.Run(topology.name+variant.name, func(t *testing.T) {
 				t.Parallel()
 				c := newTestCluster(t, topology.nodes, topology.shards, topology.replicationFactor, expires)
 				class := ""
@@ -59,6 +63,9 @@ func TestDerivedTables(t *testing.T) {
 					class = types.StorageClassMemory
 				}
 				m := newDerivedModel(t, seed, expires, class, c.nodes...)
+				if variant.old {
+					m.olden(t, c)
+				}
 				for range 60 { // rows that are older than the views and the indexes
 					m.write(t)
 				}
@@ -236,11 +243,20 @@ func TestDerivedTablesUnderLoad(t *testing.T) {
 	}
 }
 
-// checkFixed makes a strong read of each view and index for what the rows of the model give,
-// if they are the only ones with these values.
+// checkFixed makes a strong read of each table, view and index for what the rows of the model
+// give, if they are the only ones with these values.
 func (m *derivedModel) checkFixed(t *testing.T) {
 	t.Helper()
 	node := m.nodes[m.rng.IntN(len(m.nodes))]
+	for _, table := range m.tables {
+		row := table.rows[one(m.rng, table.rows)]
+		m.checkQuery(t, node, table.view(), table.view().expected(), "strong Query", row[table.keys.PK])
+		for _, x := range table.sorted {
+			if pk, ok := row[x.keys.PK]; ok {
+				m.checkSortedQuery(t, node, table, x, "strong Query", pk)
+			}
+		}
+	}
 	for _, v := range m.views {
 		if v.keys.PK != "id" && !v.asked {
 			m.checkQuery(t, node, v, v.expected(), "strong Query", str("fixed"))
@@ -300,7 +316,7 @@ func (m *derivedModel) report(t *testing.T) {
 	for _, api := range slices.Sorted(maps.Keys(m.used)) {
 		calls = append(calls, fmt.Sprintf("%s %d", api, m.used[api]))
 	}
-	t.Logf("%d answers compared; calls: %v", m.compare, calls)
+	t.Logf("%d answers compared, %d questions refused; calls: %v", m.compare, m.refused, calls)
 }
 
 func count[V any](all map[string]V) map[string]int {

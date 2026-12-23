@@ -152,7 +152,7 @@ func primaryKeyBytes(item types.Item, ks types.KeySchema) (pk, sk []byte, err er
 	if !ok {
 		return nil, nil, fmt.Errorf("primary SK %q missing on item", ks.SK)
 	}
-	sk, err = storage.AttrCanonicalBytes(skAttr)
+	sk, err = storage.SortKey(ks, skAttr)
 	if err != nil {
 		return nil, nil, fmt.Errorf("primary SK %q: %w", ks.SK, err)
 	}

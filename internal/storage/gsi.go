@@ -109,7 +109,7 @@ func gsiEntry(
 		if !ok {
 			return nil, nil, nil
 		}
-		gsiSKBytes, err = AttrCanonicalBytes(skAttr)
+		gsiSKBytes, err = IndexSortKey(ks, skAttr)
 		if err != nil {
 			return nil, nil, fmt.Errorf("gsi SK %q: %w", g.KeySchema.SK, err)
 		}
@@ -129,7 +129,7 @@ func gsiEntry(
 		if !ok {
 			return nil, nil, fmt.Errorf("primary SK %q missing on item", ks.SK)
 		}
-		primarySKBytes, err = AttrCanonicalBytes(skAttr)
+		primarySKBytes, err = SortKey(ks, skAttr)
 		if err != nil {
 			return nil, nil, fmt.Errorf("primary SK %q: %w", ks.SK, err)
 		}

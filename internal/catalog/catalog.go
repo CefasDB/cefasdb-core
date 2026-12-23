@@ -364,7 +364,8 @@ var NoChange = errors.New("catalog: no change")
 // descriptor (TTL, future tags, etc.). Returns ErrTableNotFound when
 // the name is unknown. The replacement keeps td.Name, KeySchema, and
 // indexes — callers are responsible for not mutating fields the
-// storage layer treats as immutable. It overwrites what others changed since the
+// storage layer treats as immutable, except KeySchema.Ordered, which
+// stays as it is. It overwrites what others changed since the
 // caller read td: use ChangeTable to change some of the fields.
 func (c *Catalog) UpdateTable(td types.TableDescriptor) error {
 	_, err := c.ChangeTable(td.Name, func(current *types.TableDescriptor) error {
@@ -401,6 +402,7 @@ func (c *Catalog) ChangeTable(name string, change func(td *types.TableDescriptor
 }
 
 func (c *Catalog) updateTableLocked(existing types.TableDescriptor, td *types.TableDescriptor) error {
+	td.KeySchema.Ordered = existing.KeySchema.Ordered
 	if err := domain.NormalizeDescriptor(td); err != nil {
 		return err
 	}
@@ -841,7 +843,7 @@ func (c *Catalog) dropDerivedLocked(name string, key []byte, b *pebbledb.Batch) 
 func mvToTableDescriptor(mv types.MaterializedViewDescriptor) types.TableDescriptor {
 	td := types.TableDescriptor{
 		Name:      mv.Name,
-		KeySchema: mv.KeySchema,
+		KeySchema: types.KeySchema{PK: mv.KeySchema.PK, SK: mv.KeySchema.SK, Ordered: true},
 	}
 	if len(mv.Aggregations) > 0 {
 		td.AttributeDefinitions = make([]types.AttributeDefinition, 0, len(mv.Aggregations))

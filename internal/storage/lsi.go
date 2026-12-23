@@ -50,7 +50,7 @@ func lsiEntry(
 		// Sparse: item not indexed by this LSI.
 		return nil, nil, nil
 	}
-	lsiSKBytes, err := AttrCanonicalBytes(skAttr)
+	lsiSKBytes, err := IndexSortKey(ks, skAttr)
 	if err != nil {
 		return nil, nil, fmt.Errorf("lsi SK %q: %w", l.SK, err)
 	}
@@ -68,7 +68,7 @@ func lsiEntry(
 		if !ok {
 			return nil, nil, fmt.Errorf("primary SK %q missing on item", ks.SK)
 		}
-		primarySKBytes, err = AttrCanonicalBytes(skAttr)
+		primarySKBytes, err = SortKey(ks, skAttr)
 		if err != nil {
 			return nil, nil, fmt.Errorf("primary SK %q: %w", ks.SK, err)
 		}

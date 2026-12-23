@@ -77,6 +77,11 @@ func KeyDroppedTable(name string) []byte { return []byte(pInternal + "dropped/" 
 // of a node must have reached before that node writes rows to the shard.
 func KeyCatalogKnown() []byte { return []byte(pInternal + "catalog-known") }
 
+// KeyUpgraded returns the key, in the store of the catalog, that says that every node runs
+// a version that knows the sort keys of ordered tables (see types.KeySchema), and whose
+// writes change views and global indexes.
+func KeyUpgraded() []byte { return []byte(pInternal + "upgraded") }
+
 // BasedOnKey is what a batch sets if it is right only while the store has some rows that
 // the batch does not change. The value has the tokens of their partitions, 8 bytes each.
 // Only who checks the batch reads it, not the store. It is no log data: with that, Pebble

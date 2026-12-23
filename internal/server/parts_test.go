@@ -99,6 +99,13 @@ func TestOrderOverManyPages(t *testing.T) {
 	}
 	low, high := want[len(want)/5], want[len(want)*4/5]
 	between := want[len(want)/5 : len(want)*4/5]
+	after := want[len(want)/5+1 : len(want)*4/5+1] // the first one is left out, the last one is not
+	var begins []string
+	for _, at := range want {
+		if strings.HasPrefix(at, "0012") {
+			begins = append(begins, at)
+		}
+	}
 	reversed := slices.Clone(want)
 	slices.Reverse(reversed)
 	byKey := slices.Clone(want) // a global index is in the order of the ids
@@ -145,6 +152,10 @@ func TestOrderOverManyPages(t *testing.T) {
 			same("the index"+on, upTo(byKey, limit), query("events", "events_owner", "", ""))
 			same("the GSI backwards"+on, upTo(reversed, limit), sql("SELECT * FROM events USE INDEX (by_owner) WHERE owner = 'o' ORDER BY at DESC"))
 			same("the view backwards"+on, upTo(reversed, limit), sql("SELECT * FROM events_at WHERE owner = 'o' ORDER BY at DESC"))
+			for _, from := range []string{"events USE INDEX (by_owner)", "events_at"} {
+				same("the range from "+from+on, upTo(after, limit), sql("SELECT * FROM %s WHERE owner = 'o' AND at > '%s' AND at <= '%s'", from, low, high))
+				same("the prefix from "+from+on, upTo(begins, limit), sql("SELECT * FROM %s WHERE owner = 'o' AND begins_with(at, '0012')", from))
+			}
 		}
 	}
 }

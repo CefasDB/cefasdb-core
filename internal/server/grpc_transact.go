@@ -260,7 +260,7 @@ func transactItemID(key types.Item, ks types.KeySchema) (string, error) {
 	}
 	id := strconv.Itoa(len(pk)) + ":" + string(pk)
 	if ks.SK != "" {
-		sk, err := storage.AttrCanonicalBytes(key[ks.SK])
+		sk, err := storage.SortKey(ks, key[ks.SK])
 		if err != nil {
 			return "", fmt.Errorf("SK %q: %w", ks.SK, err)
 		}

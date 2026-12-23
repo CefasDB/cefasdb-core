@@ -946,10 +946,7 @@ func (s *GRPCServer) RestoreTableFromBackup(ctx context.Context, req *cefaspb.Re
 		return nil, err
 	}
 	defer s.lockTables()()
-	register := func(td types.TableDescriptor) error {
-		_, err := s.addTable(ctx, td)
-		return err
-	}
+	register := func(td types.TableDescriptor) (types.TableDescriptor, error) { return s.addTable(ctx, td) }
 	var res pebble.RestoreResult
 	var err error
 	if req.GetDryRun() {

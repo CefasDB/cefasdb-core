@@ -558,7 +558,8 @@ func (e *Executor) execGet(ctx context.Context, p *PlanGetItem) (*Result, error)
 }
 
 func (e *Executor) execQuery(ctx context.Context, p *PlanQuery) (*Result, error) {
-	r := pebble.KeyRange{Low: p.SKLow, High: p.SKHigh, Desc: p.OrderDesc}
+	r := p.Keys
+	r.Desc = p.OrderDesc
 	sink := rowSink{ctx: ctx, where: p.PostFilter, count: p.Count, project: p.Project, limit: p.Limit}
 	if p.IndexName == "" {
 		return sink.result(e.Storage.VisitPartition(p.Table, p.Descriptor.KeySchema, p.PKValue, r, sink.visit))

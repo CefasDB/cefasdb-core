@@ -3,7 +3,10 @@ package server_test
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
+	"slices"
+	"strings"
 	"testing"
 
 	"google.golang.org/grpc/codes"
@@ -130,5 +133,106 @@ func TestConditionsCompareNumbers(t *testing.T) {
 				}
 			}
 		}
+	}
+}
+
+// TestOneRowWrittenInTwoWays writes a number that is a sort key in several ways. It is one row
+// for every API, and a transaction may not write it twice.
+func TestOneRowWrittenInTwoWays(t *testing.T) {
+	ctx := context.Background()
+	n := newTestCluster(t, 0, 0, 0, false).nodes[0]
+	if _, err := n.server.CreateTable(ctx, &cefaspb.CreateTableRequest{Descriptor_: &cefaspb.TableDescriptor{Name: "notes", KeySchema: &cefaspb.KeySchema{Pk: "id", Sk: "at"}}}); err != nil {
+		t.Fatal(err)
+	}
+	put := func(at, v string) *cefaspb.TransactWriteOp {
+		return &cefaspb.TransactWriteOp{Op: &cefaspb.TransactWriteOp_Put_{Put: &cefaspb.TransactWriteOp_Put{Table: "notes", Item: pbItem{"id": pbString("a"), "at": attrPB(num(at)), "v": pbString(v)}}}}
+	}
+	for _, at := range []string{"1.0", "10e-1", "+1"} {
+		if _, err := n.server.TransactWriteItems(ctx, &cefaspb.TransactWriteItemsRequest{Ops: []*cefaspb.TransactWriteOp{put("1", "x"), put("2", "y"), put(at, "z")}}); status.Code(err) != codes.InvalidArgument || !strings.Contains(err.Error(), "same item as ops[0]") {
+			t.Errorf("a transaction wrote the rows 1 and %s: %v", at, err)
+		}
+	}
+	rows := func() []string {
+		t.Helper()
+		items, err := n.query(modelQuery{table: "notes", pk: str("a")}, cefaspb.Consistency_CONSISTENCY_STRONG)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var out []string
+		for _, item := range items {
+			out = append(out, item["at"].N+"="+item["v"].S)
+		}
+		return out
+	}
+	if got := rows(); len(got) > 0 {
+		t.Errorf("a refused transaction wrote %v", got)
+	}
+	if _, err := n.server.TransactWriteItems(ctx, &cefaspb.TransactWriteItemsRequest{Ops: []*cefaspb.TransactWriteOp{put("1", "x"), put("10", "y"), put("9", "z")}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := n.sql("INSERT INTO notes (id, at, v) VALUES ('a', 1.0, 'again')"); err != nil {
+		t.Fatal(err)
+	}
+	if got, want := rows(), []string{"1.0=again", "9=z", "10=y"}; !slices.Equal(got, want) {
+		t.Errorf("the rows are %v, want %v", got, want)
+	}
+
+	// What is no number is no sort key.
+	item := pbItem{"id": pbString("a"), "at": attrPB(num("ten"))}
+	for api, write := range map[string]func() error{
+		"PutItem": func() error {
+			_, err := n.server.PutItem(ctx, &cefaspb.PutItemRequest{Table: "notes", Item: item})
+			return err
+		},
+		"GetItem": func() error {
+			_, err := n.server.GetItem(ctx, &cefaspb.GetItemRequest{Table: "notes", Key: item})
+			return err
+		},
+		"DeleteItem": func() error {
+			_, err := n.server.DeleteItem(ctx, &cefaspb.DeleteItemRequest{Table: "notes", Key: item})
+			return err
+		},
+		"BatchWriteItem": func() error {
+			_, err := n.server.BatchWriteItem(ctx, &cefaspb.BatchWriteItemRequest{Table: "notes", Ops: []*cefaspb.BatchWriteOp{{Kind: cefaspb.BatchWriteOp_KIND_PUT, Item: item}}})
+			return err
+		},
+		"BatchGetItem": func() error {
+			_, err := n.server.BatchGetItem(ctx, &cefaspb.BatchGetItemRequest{Table: "notes", Keys: []*cefaspb.KeyMap{{Attributes: item}}})
+			return err
+		},
+		"TransactWriteItems": func() error {
+			_, err := n.server.TransactWriteItems(ctx, &cefaspb.TransactWriteItemsRequest{Ops: []*cefaspb.TransactWriteOp{{Op: &cefaspb.TransactWriteOp_Put_{Put: &cefaspb.TransactWriteOp_Put{Table: "notes", Item: item}}}}})
+			return err
+		},
+		"TransactGetItems": func() error {
+			_, err := n.server.TransactGetItems(ctx, &cefaspb.TransactGetItemsRequest{Items: []*cefaspb.TransactGet{{Table: "notes", Key: item}}})
+			return err
+		},
+		"UpdateItem": func() error {
+			_, err := n.server.UpdateItem(ctx, &cefaspb.UpdateItemRequest{Table: "notes", Key: item, UpdateExpression: "SET v = :v", ExpressionAttributeValues: pbItem{":v": pbString("x")}})
+			return err
+		},
+		"AtomicUpdate": func() error {
+			_, err := server.NewAtomicServer(n.server).AtomicUpdate(ctx, &cefaspb.AtomicUpdateRequest{Table: "notes", Key: item, Actions: []*cefaspb.AtomicAction{{Kind: cefaspb.AtomicActionKind_ATOMIC_SET, Attribute: "v", Value: pbString("x")}}})
+			return err
+		},
+		"Query": func() error {
+			return n.server.Query(&cefaspb.QueryRequest{Table: "notes", PkValue: pbString("a"), SkLow: item["at"]}, &itemStream{})
+		},
+	} {
+		if err := write(); status.Code(err) != codes.InvalidArgument {
+			t.Errorf("%s with the sort key %q: %v", api, "ten", err)
+		}
+	}
+	body := toJSON(map[string]any{"table": "notes", "item": ddbjson.EncodeItem(types.Item{"id": str("a"), "at": num("ten")}), "key": ddbjson.EncodeItem(types.Item{"id": str("a"), "at": num("ten")}),
+		"pkValue": ddbjson.FromAttr(str("a")), "skLow": ddbjson.FromAttr(num("ten"))})
+	for _, path := range []string{"PutItem", "GetItem", "DeleteItem", "Query"} {
+		var refused *statusError
+		if err := post(n.http, "/v1/"+path, body, nil); !errors.As(err, &refused) || refused.code != http.StatusBadRequest {
+			t.Errorf("HTTP %s with the sort key %q: %v", path, "ten", err)
+		}
+	}
+	if got := rows(); len(got) != 3 {
+		t.Errorf("the rows are %v", fmt.Sprint(got))
 	}
 }

@@ -836,7 +836,8 @@ func normalizeDescriptor(descriptor types.TableDescriptor) descriptorShape {
 		storageClass = types.StorageClassDisk
 	}
 	shape := descriptorShape{
-		Name: descriptor.Name, KeySchema: descriptor.KeySchema,
+		Name:                 descriptor.Name,
+		KeySchema:            types.KeySchema{PK: descriptor.KeySchema.PK, SK: descriptor.KeySchema.SK}, // the server decides whether it is ordered
 		AttributeDefinitions: append([]types.AttributeDefinition(nil), descriptor.AttributeDefinitions...),
 		GSIs:                 append([]types.GSIDescriptor(nil), descriptor.GSIs...),
 		LSIs:                 append([]types.LSIDescriptor(nil), descriptor.LSIs...),

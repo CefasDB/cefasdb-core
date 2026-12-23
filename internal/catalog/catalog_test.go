@@ -225,6 +225,30 @@ func TestCreateLikeAnotherTable(t *testing.T) {
 	}
 }
 
+// TestUpdateTableKeepsTheKeys: the rows are stored with these keys. A client that does not
+// know the flag leaves it out.
+func TestUpdateTableKeepsTheKeys(t *testing.T) {
+	c := openCat(t)
+	for name, ordered := range map[string]bool{"new": true, "old": false} {
+		td := types.TableDescriptor{Name: name, KeySchema: types.KeySchema{PK: "pk", SK: "sk", Ordered: ordered}}
+		if err := c.Create(td); err != nil {
+			t.Fatal(err)
+		}
+		td.TTLAttribute, td.KeySchema.Ordered = "exp", !ordered
+		if err := c.UpdateTable(td); err != nil {
+			t.Fatal(err)
+		}
+		for range 2 {
+			if got, err := c.Describe(name); err != nil || got.TTLAttribute != "exp" || got.KeySchema.Ordered != ordered {
+				t.Errorf("the table %s is %+v, %v", name, got, err)
+			}
+			if err := c.Reload(); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+}
+
 func TestCreateTableNormalizesStreamSpecification(t *testing.T) {
 	c := openCat(t)
 	td := types.TableDescriptor{

@@ -6775,9 +6775,16 @@ func (x *Item) GetAttributes() map[string]*AttributeValue {
 }
 
 type KeySchema struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Pk            string                 `protobuf:"bytes,1,opt,name=pk,proto3" json:"pk,omitempty"`
-	Sk            string                 `protobuf:"bytes,2,opt,name=sk,proto3" json:"sk,omitempty"`
+	state protoimpl.MessageState `protogen:"open.v1"`
+	Pk    string                 `protobuf:"bytes,1,opt,name=pk,proto3" json:"pk,omitempty"`
+	Sk    string                 `protobuf:"bytes,2,opt,name=sk,proto3" json:"sk,omitempty"`
+	// ordered is in the key schema of a table, not in that of an index or a view.
+	// It means that the rows, and the entries of the GSIs and LSIs, are in the
+	// order of the values of their sort keys. In a table of an earlier version
+	// numbers are in the order of their text, where 10 comes before 9, and a range
+	// of an index can lack rows whose sort key is the beginning of its upper bound,
+	// like ab in one up to abc. The server sets it, and ignores what a client sends.
+	Ordered       bool `protobuf:"varint,3,opt,name=ordered,proto3" json:"ordered,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -6824,6 +6831,13 @@ func (x *KeySchema) GetSk() string {
 		return x.Sk
 	}
 	return ""
+}
+
+func (x *KeySchema) GetOrdered() bool {
+	if x != nil {
+		return x.Ordered
+	}
+	return false
 }
 
 type GSIDescriptor struct {
@@ -14938,21 +14952,23 @@ func (x *LSIDescriptor) GetProjection() *IndexProjection {
 }
 
 type ReadPartRequest struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	ShardId       uint32                 `protobuf:"varint,1,opt,name=shard_id,json=shardId,proto3" json:"shard_id,omitempty"`
-	Table         string                 `protobuf:"bytes,2,opt,name=table,proto3" json:"table,omitempty"` // the view or the global index, or the table of the GSI
-	Gsi           string                 `protobuf:"bytes,3,opt,name=gsi,proto3" json:"gsi,omitempty"`     // empty: none
-	Lower         []byte                 `protobuf:"bytes,4,opt,name=lower,proto3" json:"lower,omitempty"` // keys to begin and to end with, of a view or a global index; empty: no bound
-	Upper         []byte                 `protobuf:"bytes,5,opt,name=upper,proto3" json:"upper,omitempty"` // exclusive
-	GsiPk         *AttributeValue        `protobuf:"bytes,6,opt,name=gsi_pk,json=gsiPk,proto3" json:"gsi_pk,omitempty"`
-	GsiLow        *AttributeValue        `protobuf:"bytes,7,opt,name=gsi_low,json=gsiLow,proto3" json:"gsi_low,omitempty"`       // of the sort key
-	GsiHigh       *AttributeValue        `protobuf:"bytes,8,opt,name=gsi_high,json=gsiHigh,proto3" json:"gsi_high,omitempty"`    // exclusive
-	GsiAfter      []byte                 `protobuf:"bytes,9,opt,name=gsi_after,json=gsiAfter,proto3" json:"gsi_after,omitempty"` // the key of the last row that the caller has
-	Descending    bool                   `protobuf:"varint,10,opt,name=descending,proto3" json:"descending,omitempty"`
-	Limit         int32                  `protobuf:"varint,11,opt,name=limit,proto3" json:"limit,omitempty"`
-	Strong        bool                   `protobuf:"varint,12,opt,name=strong,proto3" json:"strong,omitempty"` // with every earlier write: UNAVAILABLE unless the node leads the shard
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	state          protoimpl.MessageState `protogen:"open.v1"`
+	ShardId        uint32                 `protobuf:"varint,1,opt,name=shard_id,json=shardId,proto3" json:"shard_id,omitempty"`
+	Table          string                 `protobuf:"bytes,2,opt,name=table,proto3" json:"table,omitempty"` // the view or the global index, or the table of the GSI
+	Gsi            string                 `protobuf:"bytes,3,opt,name=gsi,proto3" json:"gsi,omitempty"`     // empty: none
+	Lower          []byte                 `protobuf:"bytes,4,opt,name=lower,proto3" json:"lower,omitempty"` // keys to begin and to end with, of a view or a global index; empty: no bound
+	Upper          []byte                 `protobuf:"bytes,5,opt,name=upper,proto3" json:"upper,omitempty"` // exclusive
+	GsiPk          *AttributeValue        `protobuf:"bytes,6,opt,name=gsi_pk,json=gsiPk,proto3" json:"gsi_pk,omitempty"`
+	GsiLow         *AttributeValue        `protobuf:"bytes,7,opt,name=gsi_low,json=gsiLow,proto3" json:"gsi_low,omitempty"`       // of the sort key, inclusive unless gsi_exclude_low is set
+	GsiHigh        *AttributeValue        `protobuf:"bytes,8,opt,name=gsi_high,json=gsiHigh,proto3" json:"gsi_high,omitempty"`    // exclusive unless gsi_include_high is set
+	GsiAfter       []byte                 `protobuf:"bytes,9,opt,name=gsi_after,json=gsiAfter,proto3" json:"gsi_after,omitempty"` // the key of the last row that the caller has
+	Descending     bool                   `protobuf:"varint,10,opt,name=descending,proto3" json:"descending,omitempty"`
+	Limit          int32                  `protobuf:"varint,11,opt,name=limit,proto3" json:"limit,omitempty"`
+	Strong         bool                   `protobuf:"varint,12,opt,name=strong,proto3" json:"strong,omitempty"` // with every earlier write: UNAVAILABLE unless the node leads the shard
+	GsiExcludeLow  bool                   `protobuf:"varint,13,opt,name=gsi_exclude_low,json=gsiExcludeLow,proto3" json:"gsi_exclude_low,omitempty"`
+	GsiIncludeHigh bool                   `protobuf:"varint,14,opt,name=gsi_include_high,json=gsiIncludeHigh,proto3" json:"gsi_include_high,omitempty"`
+	unknownFields  protoimpl.UnknownFields
+	sizeCache      protoimpl.SizeCache
 }
 
 func (x *ReadPartRequest) Reset() {
@@ -15065,6 +15081,20 @@ func (x *ReadPartRequest) GetLimit() int32 {
 func (x *ReadPartRequest) GetStrong() bool {
 	if x != nil {
 		return x.Strong
+	}
+	return false
+}
+
+func (x *ReadPartRequest) GetGsiExcludeLow() bool {
+	if x != nil {
+		return x.GsiExcludeLow
+	}
+	return false
+}
+
+func (x *ReadPartRequest) GetGsiIncludeHigh() bool {
+	if x != nil {
+		return x.GsiIncludeHigh
 	}
 	return false
 }
@@ -15932,10 +15962,11 @@ const file_cefas_proto_rawDesc = "" +
 	"attributes\x1aW\n" +
 	"\x0fAttributesEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12.\n" +
-	"\x05value\x18\x02 \x01(\v2\x18.cefas.v1.AttributeValueR\x05value:\x028\x01\"+\n" +
+	"\x05value\x18\x02 \x01(\v2\x18.cefas.v1.AttributeValueR\x05value:\x028\x01\"E\n" +
 	"\tKeySchema\x12\x0e\n" +
 	"\x02pk\x18\x01 \x01(\tR\x02pk\x12\x0e\n" +
-	"\x02sk\x18\x02 \x01(\tR\x02sk\"\xb0\x01\n" +
+	"\x02sk\x18\x02 \x01(\tR\x02sk\x12\x18\n" +
+	"\aordered\x18\x03 \x01(\bR\aordered\"\xb0\x01\n" +
 	"\rGSIDescriptor\x12\x12\n" +
 	"\x04name\x18\x01 \x01(\tR\x04name\x122\n" +
 	"\n" +
@@ -16726,7 +16757,7 @@ const file_cefas_proto_rawDesc = "" +
 	"\x02sk\x18\x02 \x01(\tR\x02sk\x129\n" +
 	"\n" +
 	"projection\x18\x03 \x01(\v2\x19.cefas.v1.IndexProjectionR\n" +
-	"projection\"\x84\x03\n" +
+	"projection\"\xd6\x03\n" +
 	"\x0fReadPartRequest\x12\x19\n" +
 	"\bshard_id\x18\x01 \x01(\rR\ashardId\x12\x14\n" +
 	"\x05table\x18\x02 \x01(\tR\x05table\x12\x10\n" +
@@ -16742,7 +16773,9 @@ const file_cefas_proto_rawDesc = "" +
 	" \x01(\bR\n" +
 	"descending\x12\x14\n" +
 	"\x05limit\x18\v \x01(\x05R\x05limit\x12\x16\n" +
-	"\x06strong\x18\f \x01(\bR\x06strong\"M\n" +
+	"\x06strong\x18\f \x01(\bR\x06strong\x12&\n" +
+	"\x0fgsi_exclude_low\x18\r \x01(\bR\rgsiExcludeLow\x12(\n" +
+	"\x10gsi_include_high\x18\x0e \x01(\bR\x0egsiIncludeHigh\"M\n" +
 	"\x10ReadPartResponse\x12%\n" +
 	"\x04rows\x18\x01 \x03(\v2\x11.cefas.v1.PartRowR\x04rows\x12\x12\n" +
 	"\x04more\x18\x02 \x01(\bR\x04more\"A\n" +

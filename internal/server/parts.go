@@ -213,6 +213,7 @@ func (q ordered) request(shard uint32, n int, strong bool) *cefaspb.ReadPartRequ
 	}
 	req.Table, req.Gsi, req.GsiAfter = q.of.Name, q.gsi, q.keys.After
 	req.GsiPk, req.GsiLow, req.GsiHigh = attrToPB(q.pk), attrToPB(q.keys.Low), attrToPB(q.keys.High)
+	req.GsiExcludeLow, req.GsiIncludeHigh = q.keys.ExcludeLow, q.keys.IncludeHigh
 	return req
 }
 
@@ -234,6 +235,7 @@ func (c *core) asked(req *cefaspb.ReadPartRequest) (q ordered, err error) {
 		return q, err
 	}
 	q.gsi, q.keys.After = req.GetGsi(), orNil(req.GetGsiAfter())
+	q.keys.ExcludeLow, q.keys.IncludeHigh = req.GetGsiExcludeLow(), req.GetGsiIncludeHigh()
 	for from, to := range map[*cefaspb.AttributeValue]*types.AttributeValue{
 		req.GetGsiPk(): &q.pk, req.GetGsiLow(): &q.keys.Low, req.GetGsiHigh(): &q.keys.High,
 	} {

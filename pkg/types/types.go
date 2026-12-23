@@ -57,6 +57,12 @@ type Item map[string]AttributeValue
 type KeySchema struct {
 	PK string `json:"pk"`
 	SK string `json:"sk,omitempty"`
+	// Ordered means that the rows of a table, and the entries of its GSIs and LSIs, are in
+	// the order of the values of their sort keys. In a table that an earlier version made
+	// they are in the order of the bytes, where the number 10 comes before 9, and a range of
+	// an index can lack rows whose sort key is the beginning of its upper bound, like ab in
+	// one up to abc. The server sets it for a new table, and nothing changes it later.
+	Ordered bool `json:"ordered,omitempty"`
 }
 
 // GSIDescriptor describes a global secondary index (Phase 2). Only the

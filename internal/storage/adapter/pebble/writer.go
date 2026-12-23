@@ -17,7 +17,7 @@ import (
 	"github.com/CefasDb/cefasdb/pkg/types"
 )
 
-// PutOptions / DeleteOptions / QueryOptions / BatchOp / BatchOpKind
+// PutOptions / DeleteOptions / QueryOptions / KeyRange / BatchOp / BatchOpKind
 // and the BatchOp kind constants are aliased here so existing
 // `pebble.X` references keep compiling. The canonical declarations
 // live in internal/storage so they can be referenced by the
@@ -27,6 +27,7 @@ type (
 	PutOptions    = storage.PutOptions
 	DeleteOptions = storage.DeleteOptions
 	QueryOptions  = storage.QueryOptions
+	KeyRange      = storage.KeyRange
 	BatchOp       = storage.BatchOp
 	BatchOpKind   = storage.BatchOpKind
 	BatchCheck    = storage.BatchCheck
@@ -56,7 +57,7 @@ func extractKeyBytes(item types.Item, ks types.KeySchema) (pk, sk []byte, err er
 	if !ok {
 		return nil, nil, fmt.Errorf("%w: SK %q", types.ErrMissingKey, ks.SK)
 	}
-	sk, err = storage.AttrCanonicalBytes(skAttr)
+	sk, err = storage.SortKey(ks, skAttr)
 	if err != nil {
 		return nil, nil, fmt.Errorf("SK %q: %w", ks.SK, err)
 	}
@@ -562,9 +563,8 @@ func (d *DB) getEncodedItemVerifiedNoLane(table, pkName string, pkType types.Att
 	return v, nil
 }
 
-// QueryByPK returns every item under a single PK. SK ordering is
-// determined by the underlying byte ordering of the canonical SK bytes
-// (lexicographic). Limit ≤ 0 means "no limit".
+// QueryByPK returns every item under a single PK, in the order of the sort
+// key (see types.KeySchema). Limit ≤ 0 means "no limit".
 func (d *DB) QueryByPK(table string, ks types.KeySchema, pkAttr types.AttributeValue, limit int) ([]types.Item, error) {
 	return d.QueryByPKCtx(context.Background(), table, ks, pkAttr, limit)
 }
@@ -617,24 +617,9 @@ func (d *DB) QueryByLSICtx(ctx context.Context, td types.TableDescriptor, idxNam
 	if err != nil {
 		return nil, fmt.Errorf("primary PK: %w", err)
 	}
-	var lower, upper []byte
-	if opts.SKLow.T == types.AttrNull && opts.SKHigh.T == types.AttrNull {
-		lower, upper = storage.PrefixLSIByPK(td.Name, idxName, pkBytes)
-	} else {
-		var lo, hi []byte
-		if opts.SKLow.T != types.AttrNull {
-			lo, err = storage.AttrCanonicalBytes(opts.SKLow)
-			if err != nil {
-				return nil, fmt.Errorf("lsi SK low: %w", err)
-			}
-		}
-		if opts.SKHigh.T != types.AttrNull {
-			hi, err = storage.AttrCanonicalBytes(opts.SKHigh)
-			if err != nil {
-				return nil, fmt.Errorf("lsi SK high: %w", err)
-			}
-		}
-		lower, upper = storage.RangeLSIBySK(td.Name, idxName, pkBytes, lo, hi)
+	lower, upper, err := storage.RangeLSI(td.Name, idxName, td.KeySchema, pkBytes, KeyRange{Low: opts.SKLow, High: opts.SKHigh})
+	if err != nil {
+		return nil, fmt.Errorf("lsi SK: %w", err)
 	}
 	// The LSI bucket is pk_hash8: keep only pointers to this partition.
 	match := func(_ pebbledb.Reader, ptrPK, _, row []byte) (bool, error) {

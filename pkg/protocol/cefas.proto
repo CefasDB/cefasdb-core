@@ -728,6 +728,14 @@ message Item {
 message KeySchema {
   string pk = 1;
   string sk = 2;
+
+  // ordered is in the key schema of a table, not in that of an index or a view.
+  // It means that the rows, and the entries of the GSIs and LSIs, are in the
+  // order of the values of their sort keys. In a table of an earlier version
+  // numbers are in the order of their text, where 10 comes before 9, and a range
+  // of an index can lack rows whose sort key is the beginning of its upper bound,
+  // like ab in one up to abc. The server sets it, and ignores what a client sends.
+  bool ordered = 3;
 }
 
 message GSIDescriptor {
@@ -1666,12 +1674,14 @@ message ReadPartRequest {
   bytes          lower      = 4; // keys to begin and to end with, of a view or a global index; empty: no bound
   bytes          upper      = 5; // exclusive
   AttributeValue gsi_pk     = 6;
-  AttributeValue gsi_low    = 7; // of the sort key
-  AttributeValue gsi_high   = 8; // exclusive
+  AttributeValue gsi_low    = 7; // of the sort key, inclusive unless gsi_exclude_low is set
+  AttributeValue gsi_high   = 8; // exclusive unless gsi_include_high is set
   bytes          gsi_after  = 9; // the key of the last row that the caller has
   bool           descending = 10;
   int32          limit      = 11;
   bool           strong     = 12; // with every earlier write: UNAVAILABLE unless the node leads the shard
+  bool           gsi_exclude_low  = 13;
+  bool           gsi_include_high = 14;
 }
 
 message ReadPartResponse {

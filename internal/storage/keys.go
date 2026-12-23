@@ -269,34 +269,6 @@ func PrefixPrimaryByPK(table string, pkSerialized []byte) (lower, upper []byte) 
 	return p, prefixUpper(p)
 }
 
-// RangePrimaryBySK returns the [lower, upper) bound for a Query that
-// constrains SK to [skLow, skHigh) inside a single PK. skLow / skHigh are
-// the raw serialized SK byte forms. skHigh may be nil to mean "open
-// upper bound within this PK" (i.e. equivalent to PrefixPrimaryByPK).
-func RangePrimaryBySK(table string, pkSerialized, skLow, skHigh []byte) (lower, upper []byte) {
-	base := TableBase(table) + SegPrimary
-	h := pkHash8(pkSerialized)
-
-	lower = make([]byte, 0, len(base)+8+len(skLow))
-	lower = append(lower, base...)
-	lower = append(lower, h...)
-	lower = append(lower, skLow...)
-
-	if skHigh == nil {
-		// Open upper within the bucket.
-		p := make([]byte, 0, len(base)+8)
-		p = append(p, base...)
-		p = append(p, h...)
-		upper = prefixUpper(p)
-	} else {
-		upper = make([]byte, 0, len(base)+8+len(skHigh))
-		upper = append(upper, base...)
-		upper = append(upper, h...)
-		upper = append(upper, skHigh...)
-	}
-	return lower, upper
-}
-
 func TableBase(table string) string { return pTables + table }
 
 func escapeKeySegment(s string) string { return url.PathEscape(s) }
@@ -391,33 +363,6 @@ func PrefixGSIByPK(table, idxName string, gsiPK []byte) (lower, upper []byte) {
 	return p, prefixUpper(p)
 }
 
-// RangeGSIBySK bounds the GSI scan for gsi_sk in [skLow, skHigh) within a
-// single gsi_pk. Either bound may be nil for open-ended ranges on that side.
-//
-// The disambiguator follows gsi_sk with no separator, so the bounds alone
-// are not exact: callers compare GSIKeySK with them. A high bound that ends
-// an inclusive range (v 0x00) or a prefix (p 0xff) sorts below the key of
-// gsi_sk v or p itself; the scan then goes on to the end of that prefix.
-func RangeGSIBySK(table, idxName string, gsiPK, skLow, skHigh []byte) (lower, upper []byte) {
-	prefix, end := PrefixGSIByPK(table, idxName, gsiPK)
-	bound := func(sk []byte) []byte {
-		return append(prefix[:len(prefix):len(prefix)], sk...)
-	}
-	if skHigh == nil {
-		return bound(skLow), end
-	}
-	if n := len(skHigh) - 1; n >= 0 && (skHigh[n] == 0x00 || skHigh[n] == 0xff) {
-		return bound(skLow), prefixUpper(bound(skHigh[:n]))
-	}
-	return bound(skLow), bound(skHigh)
-}
-
-// GSIKeySK returns the gsi_sk bytes held in a GSI key.
-func GSIKeySK(table, idxName string, key []byte) []byte {
-	start := len(TableBase(table)) + len(segGSI) + len(idxName) + len("/") + 8
-	return key[start : len(key)-8]
-}
-
 // primaryDisambiguator hashes the full primary key (PK + SK) into 8
 // bytes. The pair is stable per item, so two GSI entries for the same
 // (gsi_pk, gsi_sk) belonging to different items get distinct suffixes
@@ -475,32 +420,6 @@ func PrefixLSIByPK(table, idxName string, primaryPK []byte) (lower, upper []byte
 	p = append(p, base...)
 	p = append(p, pkh...)
 	return p, prefixUpper(p)
-}
-
-// RangeLSIBySK constrains the LSI scan to entries whose lsi_sk falls
-// in [skLow, skHigh) inside a single primary partition. Either bound
-// may be nil for an open-ended range.
-func RangeLSIBySK(table, idxName string, primaryPK, skLow, skHigh []byte) (lower, upper []byte) {
-	base := TableBase(table) + segLSI + idxName + "/"
-	pkh := pkHash8(primaryPK)
-
-	lower = make([]byte, 0, len(base)+8+len(skLow))
-	lower = append(lower, base...)
-	lower = append(lower, pkh...)
-	lower = append(lower, skLow...)
-
-	if skHigh == nil {
-		p := make([]byte, 0, len(base)+8)
-		p = append(p, base...)
-		p = append(p, pkh...)
-		upper = prefixUpper(p)
-	} else {
-		upper = make([]byte, 0, len(base)+8+len(skHigh))
-		upper = append(upper, base...)
-		upper = append(upper, pkh...)
-		upper = append(upper, skHigh...)
-	}
-	return lower, upper
 }
 
 // ---------- TTL keys ----------

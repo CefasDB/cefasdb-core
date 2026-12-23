@@ -122,27 +122,17 @@ func prepareTextQuery(td types.TableDescriptor, q types.TextQuery) (textQueryPla
 		p.postings = true
 		p.overflowPrefix = textPrefix(td.Name, q.IndexName, pk, textOverflowGram)
 	}
-	p.lower = bytes.Clone(p.prefix)
+	p.low, p.high, err = storage.KeyRange{Low: q.SKLow, High: q.SKHigh}.SortKeys(td.KeySchema)
+	if err != nil || len(p.low) > 4096 || len(p.high) > 4096 {
+		return p, textInvalid("invalid skLow or skHigh")
+	}
+	p.lower = append(bytes.Clone(p.prefix), p.low...)
 	p.upper = prefixEnd(p.prefix)
-	var low, high []byte
-	if q.SKLow.T != types.AttrNull {
-		low, err = storage.AttrCanonicalBytes(q.SKLow)
-		if err != nil || len(low) > 4096 {
-			return p, textInvalid("invalid skLow")
+	if p.high != nil {
+		if bytes.Compare(p.low, p.high) >= 0 {
+			return p, textInvalid("sort range must be increasing")
 		}
-		p.lower = append(bytes.Clone(p.prefix), low...)
-	}
-	if q.SKHigh.T != types.AttrNull {
-		high, err = storage.AttrCanonicalBytes(q.SKHigh)
-		if err != nil || len(high) > 4096 {
-			return p, textInvalid("invalid skHigh")
-		}
-		p.upper = append(bytes.Clone(p.prefix), high...)
-	}
-	p.low = low
-	p.high = high
-	if len(low) > 0 && len(high) > 0 && bytes.Compare(low, high) >= 0 {
-		return p, textInvalid("sort range must be increasing")
+		p.upper = append(bytes.Clone(p.prefix), p.high...)
 	}
 	bound := q
 	bound.Cursor = ""
@@ -265,7 +255,7 @@ type textCandidateIterator struct {
 func openTextCandidates(snap *pebbledb.Snapshot, p textQueryPlan, prefix []byte) (*textCandidateIterator, error) {
 	lower := append(bytes.Clone(prefix), p.low...)
 	upper := prefixEnd(prefix)
-	if len(p.high) > 0 {
+	if p.high != nil {
 		upper = append(bytes.Clone(prefix), p.high...)
 	}
 	it, err := snap.NewIter(&pebbledb.IterOptions{LowerBound: lower, UpperBound: upper})

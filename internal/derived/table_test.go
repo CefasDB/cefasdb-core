@@ -291,53 +291,79 @@ func TestAccepts(t *testing.T) {
 	}
 }
 
-// TestBounds compares the rows between two bounds with those that Within accepts.
+// TestBounds compares the rows between the bounds of a range with those that have a sort key
+// in it.
 func TestBounds(t *testing.T) {
 	rng := rand.New(rand.NewPCG(3, 4))
 	null := types.AttributeValue{T: types.AttrNull}
-	table := eager("by owner and n", "owner", "n", nil)
+	view, index := eager("by owner and n", "owner", "n", nil), testTables()[len(testTables())-1]
+	if !index.Index {
+		t.Fatalf("%s is no index", index)
+	}
 	type row struct {
-		key  []byte
-		item types.Item
+		table *Table
+		key   []byte
+		item  types.Item
 	}
 	var rows []row
 	for range 300 {
 		item := randomItem(rng)
-		ops, err := table.Changes(nil, item)
-		if err != nil {
-			t.Fatal(err)
-		}
-		for _, op := range ops {
-			rows = append(rows, row{op.Key, item})
-		}
-	}
-	for range 2000 {
-		pk, bounds := rows[rng.IntN(len(rows))].item["owner"], [2]types.AttributeValue{null, null}
-		for i := range bounds {
-			if rng.IntN(3) > 0 {
-				bounds[i] = num(strconv.Itoa(rng.IntN(9)-4) + ".1")
+		for _, table := range []*Table{view, index} {
+			ops, err := table.Changes(nil, item)
+			if err != nil {
+				t.Fatal(err)
 			}
-		}
-		low, high := bounds[0], bounds[1]
-		lower, upper, err := table.Bounds(pk, low, high)
-		if err != nil {
-			t.Fatal(err)
-		}
-		for _, r := range rows {
-			got := bytes.Compare(r.key, lower) >= 0 && bytes.Compare(r.key, upper) < 0
-			if want := r.item["owner"].S == pk.S && table.Within(r.item, low, high); got != want {
-				t.Fatalf("%s in [%v, %v) of %v: %v, want %v", shown(r.item), low, high, pk, got, want)
+			for _, op := range ops {
+				rows = append(rows, row{table, op.Key, item})
 			}
 		}
 	}
-	if _, _, err := eager("by owner", "owner", "", nil).Bounds(str("x"), num("1"), null); err == nil {
+	found := 0
+	for range 4000 {
+		table := []*Table{view, index}[rng.IntN(2)]
+		pk := rows[rng.IntN(len(rows))].item["owner"]
+		r := storage.KeyRange{ExcludeLow: rng.IntN(2) == 0, IncludeHigh: rng.IntN(2) == 0}
+		for _, bound := range []*types.AttributeValue{&r.Low, &r.High} {
+			switch of := rows[rng.IntN(len(rows))].item; {
+			case rng.IntN(3) == 0:
+				*bound = null
+			case table.Index:
+				*bound = of["id"]
+			case rng.IntN(10) == 0:
+				*bound = str("n") // no n is between a text and a number
+			default:
+				*bound = of["n"]
+			}
+		}
+		lower, upper, err := table.Bounds(pk, r)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, row := range rows {
+			if row.table != table {
+				continue
+			}
+			got := bytes.Compare(row.key, lower) >= 0 && bytes.Compare(row.key, upper) < 0 && table.Within(row.item, r)
+			if want := row.item["owner"].S == pk.S && r.Has(row.item[table.Keys.SK]); got != want {
+				t.Fatalf("%s: %s in %v of %v: %v, want %v", table, shown(row.item), r, pk, got, want)
+			}
+			if got {
+				found++
+			}
+		}
+	}
+	if found < 1000 {
+		t.Errorf("only %d rows were in a range", found)
+	}
+	low := func(v types.AttributeValue) storage.KeyRange { return storage.KeyRange{Low: v} }
+	if _, _, err := eager("by owner", "owner", "", nil).Bounds(str("x"), low(num("1"))); err == nil {
 		t.Error("a bound of a sort key that there is not was accepted")
 	}
-	if _, _, err := table.Bounds(null, null, null); err == nil {
+	if _, _, err := view.Bounds(null, storage.KeyRange{}); err == nil {
 		t.Error("NULL was accepted as a partition key")
 	}
-	if table.Within(types.Item{"n": num("5")}, str("a"), null) || table.Within(types.Item{}, num("1"), null) {
-		t.Error("a sort key of another type, or none, is within bounds")
+	if _, _, err := view.Bounds(str("x"), low(num("one"))); !errors.Is(err, storage.ErrNotNumber) {
+		t.Errorf("a bound that is no number: %v", err)
 	}
 }
 

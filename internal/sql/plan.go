@@ -39,8 +39,7 @@ type PlanQuery struct {
 	Table      string
 	IndexName  string // "" → primary
 	PKValue    types.AttributeValue
-	SKLow      types.AttributeValue // T == AttrNull means open low
-	SKHigh     types.AttributeValue // T == AttrNull means open high
+	Keys       pebble.KeyRange // of the sort key; the executor sets the order
 	Limit      int
 	Project    []string // nil → all attributes
 	OrderDesc  bool

@@ -64,6 +64,7 @@ func (m *mvScheduler) loop(ctx context.Context) {
 		}
 		if m.leads() {
 			timer.Reset(m.interval)
+			refreshes.Go(func() { m.srv.learnUpgraded(ctx) })
 		} else {
 			timer.Reset(soon)
 		}

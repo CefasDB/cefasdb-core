@@ -395,13 +395,13 @@ func (c *core) derivedTable(name string) (*derived.Table, error) {
 // the order of the sort key, or those of a global index with a value of the indexed column.
 // limit, if not 0, is about how many rows visit takes.
 func (c *core) visitView(ctx context.Context, t *derived.Table, pk types.AttributeValue, r pebble.KeyRange, limit int, strong bool, visit func(item types.Item, row []byte) (more bool, err error)) error {
-	lower, upper, err := t.Bounds(pk, r.Low, r.High)
+	lower, upper, err := t.Bounds(pk, r)
 	if err != nil {
 		return err
 	}
 	return c.visitDerived(ctx, t, types.Item{t.Keys.PK: pk}, ordered{lower: lower, upper: upper, desc: r.Desc}, limit, strong, func(_ []byte, row storage.Derived) (bool, error) {
 		item, err := storage.DecodeItem(row.Row)
-		if err != nil || !t.Within(item, r.Low, r.High) {
+		if err != nil || !t.Within(item, r) {
 			return err == nil, err
 		}
 		return visit(item, row.Row)

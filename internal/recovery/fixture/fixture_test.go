@@ -1012,6 +1012,7 @@ func (fake *fakeFixture) CreateTable(_ context.Context, descriptor types.TableDe
 	if descriptor.StorageClass == "" {
 		descriptor.StorageClass = types.StorageClassDisk
 	}
+	descriptor.KeySchema.Ordered = true // like a server
 	stream := observedStream{}
 	if descriptor.StreamSpecification != nil && descriptor.StreamSpecification.StreamEnabled {
 		descriptor.StreamStatus = types.StreamStatusEnabled
