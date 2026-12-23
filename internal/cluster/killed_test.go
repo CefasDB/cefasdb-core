@@ -2,6 +2,7 @@ package cluster
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -10,6 +11,7 @@ import (
 	"os/exec"
 	"regexp"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -80,6 +82,15 @@ func killed(t *testing.T, nodes, shards int, live func(c *raftNodes, die func())
 		t.Fatalf("the process did not get there:\n%s", strings.Join(said, "\n"))
 	}
 
+	for i := range cfgs {
+		log := &lastLines{}
+		cfgs[i].LogOutput = log
+		t.Cleanup(func() {
+			if t.Failed() {
+				t.Logf("the log of %s:\n%s", cfgs[i].SelfID, log)
+			}
+		})
+	}
 	c := startRaftNodes(t, cfgs)
 	if nodes > 0 {
 		eventually(t, "every shard has a leader", func() error {
@@ -92,6 +103,25 @@ func killed(t *testing.T, nodes, shards int, live func(c *raftNodes, die func())
 		})
 	}
 	return c
+}
+
+// lastLines keeps the end of a log.
+type lastLines struct {
+	mu    sync.Mutex
+	lines [][]byte
+}
+
+func (l *lastLines) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.lines = append(l.lines[max(0, len(l.lines)-150):], bytes.Clone(p))
+	return len(p), nil
+}
+
+func (l *lastLines) String() string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return string(bytes.Join(l.lines, nil))
 }
 
 // toDisk makes all that the nodes have survive the end of the process.

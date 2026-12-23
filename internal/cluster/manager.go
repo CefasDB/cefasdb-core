@@ -299,7 +299,7 @@ func Open(ctx context.Context, cfg Config) (*Manager, error) {
 			case mgr.wake <- struct{}{}:
 			default:
 			}
-		}, placementSystemKey)
+		}, placementSystemKey, []byte(splitFinalizeStatePrefix), []byte(rangeMoveFinalizeStatePrefix)) // see movingShards
 	}
 	if err := mgr.RefreshPlacement(); err != nil {
 		fmt.Fprintf(cfg.LogOutput, "cluster: placement refresh skipped: %v\n", err)

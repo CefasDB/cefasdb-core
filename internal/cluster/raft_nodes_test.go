@@ -2,6 +2,7 @@ package cluster
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -602,4 +603,52 @@ func TestShard0Behind(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestLeadersGatherForAPhase: a node that starts again can learn a moment later that a split
+// did not end, from the last entries of the log of shard 0. Then it has to look again at the
+// leads that it has.
+func TestLeadersGatherForAPhase(t *testing.T) {
+	t.Parallel()
+	c := openRaftNodes(t, 3, 2, 0)
+	c.waitHints(t)
+	split := movers()[0]
+	to := c.startChange(t, split, 1)
+	c.onLeader(t, "finalize", func(m *Manager) error {
+		_, err := split.finalize(m, 1, to, 0)
+		return err
+	})
+	c.waitEpoch(t, c.nodes[c.leader(0)].RoutingEpoch())
+	c.waitHints(t)
+	c.lead(t, 0, 0)
+	c.lead(t, 1, 1)
+	c.lead(t, 2, to)
+	time.Sleep(500 * time.Millisecond) // until nobody looks any more
+
+	shard0, _ := c.nodes[0].Shard(0)
+	key := []byte(fmt.Sprintf("%s%d/%d", splitFinalizeStatePrefix, 1, to))
+	raw, err := shard0.Storage.Get(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var state map[string]any
+	if err := json.Unmarshal(raw, &state); err != nil {
+		t.Fatal(err)
+	}
+	if state["phase"] != phaseDone {
+		t.Fatalf("the split is %v", state)
+	}
+	state["phase"] = phasePublishing
+	if raw, err = json.Marshal(state); err != nil {
+		t.Fatal(err)
+	}
+	if err := shard0.Storage.SetInTerm(key, raw, shard0.Raft.Term()); err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, "one node leads the three shards", func() error {
+		if a, b, d := c.leader(0), c.leader(1), c.leader(to); a < 0 || a != b || a != d {
+			return fmt.Errorf("the leaders are n%d, n%d and n%d", a, b, d)
+		}
+		return nil
+	})
 }
