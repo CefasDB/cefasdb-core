@@ -15,14 +15,23 @@ import (
 // The base table must exist; an index name may not collide with an
 // existing table, view, or other index.
 func (c *Catalog) CreateGlobalIndex(gi types.GlobalIndexDescriptor) (types.GlobalIndexDescriptor, error) {
-	created, err := c.createGlobalIndex(gi)
+	return c.createGlobalIndex(gi, true)
+}
+
+// CreateGlobalIndexUnbuilt is to CreateGlobalIndex what CreateViewUnbuilt is to CreateView.
+func (c *Catalog) CreateGlobalIndexUnbuilt(gi types.GlobalIndexDescriptor) (types.GlobalIndexDescriptor, error) {
+	return c.createGlobalIndex(gi, false)
+}
+
+func (c *Catalog) createGlobalIndex(gi types.GlobalIndexDescriptor, readable bool) (types.GlobalIndexDescriptor, error) {
+	created, err := c.addGlobalIndex(gi, readable)
 	if err == nil {
 		c.tellDerivedCreated(created.Name)
 	}
 	return created, err
 }
 
-func (c *Catalog) createGlobalIndex(gi types.GlobalIndexDescriptor) (types.GlobalIndexDescriptor, error) {
+func (c *Catalog) addGlobalIndex(gi types.GlobalIndexDescriptor, readable bool) (types.GlobalIndexDescriptor, error) {
 	gi.Name = strings.TrimSpace(gi.Name)
 	gi.BaseTable = strings.TrimSpace(gi.BaseTable)
 	gi.IndexedColumn = strings.TrimSpace(gi.IndexedColumn)
@@ -58,7 +67,7 @@ func (c *Catalog) createGlobalIndex(gi types.GlobalIndexDescriptor) (types.Globa
 	batch := c.db.Batch()
 	defer batch.Close()
 	now := c.next()
-	gi.Derivation = types.Derivation{Created: now, Generation: now}
+	gi.Derivation = derivation(now, readable)
 	if err := c.newDerivedLocked(gi.Name, batch); err != nil {
 		return types.GlobalIndexDescriptor{}, fmt.Errorf("global index %q: %w", gi.Name, err)
 	}

@@ -407,6 +407,128 @@ func TestTablesOfAnUpgrade(t *testing.T) {
 	}
 }
 
+// TestViewsDuringAnUpgrade creates views and an index while a node runs an earlier version,
+// whose writes do not change them. Nobody gets an answer that lacks rows: there is none before
+// the first build, which begins by itself once that node is upgraded.
+func TestViewsDuringAnUpgrade(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	c := newTestCluster(t, 3, 2, 3, false)
+	createEvents(t, c)
+	c.lead(t, 0, c.nodes[0])
+	shard0, _ := c.nodes[0].manager.Shard(0)
+	for deadline := time.Now().Add(15 * time.Second); ; time.Sleep(10 * time.Millisecond) {
+		if known, err := shard0.Storage.Has(storage.KeyUpgraded()); known && err == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the cluster does not learn that every node is upgraded")
+		}
+	}
+	c.nodes[1].older.Store(true)
+	if err := shard0.Storage.Delete(storage.KeyUpgraded()); err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]string{}
+	put := func(from, to int) {
+		for i := from; i < to; i++ {
+			id := fmt.Sprintf("u%d", i)
+			c.put(t, eventItem("o", id, "1"))
+			want[id] = "1"
+		}
+	}
+	put(0, 20)
+	createEventViews(t, c)
+	put(20, 40)
+	for _, node := range c.nodes {
+		reads := map[string]func() error{
+			eventsView: func() error {
+				_, err := valuesOf(node, eventsView, "", "o", cefaspb.Consistency_CONSISTENCY_EVENTUAL)
+				return err
+			},
+			eventsIndex: func() error {
+				_, err := valuesOf(node, "events", eventsIndex, "o", cefaspb.Consistency_CONSISTENCY_EVENTUAL)
+				return err
+			},
+			eventsCount: func() error {
+				_, err := node.server.GetItem(ctx, &cefaspb.GetItemRequest{Table: eventsCount, Key: pbItem{"owner": pbString("o")}})
+				return err
+			},
+			"a scan of " + eventsView: func() error {
+				return node.server.Scan(&cefaspb.ScanRequest{Table: eventsView}, &itemStream{})
+			},
+		}
+		for name, read := range reads {
+			if err := read(); status.Code(err) != codes.Unavailable {
+				t.Errorf("%s answers a read of %s before it is built: error %v", node.id, name, err)
+			}
+		}
+	}
+	c.nodes[1].older.Store(false)
+	c.derive(t, "the upgrade of the last node", "o", want)
+}
+
+// TestNodeWithoutAnAddress: nobody can ask a node what version it runs if the leader has no
+// gRPC address of it. So it can be an earlier one, until the configuration has the address.
+func TestNodeWithoutAnAddress(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	c := newTestCluster(t, 3, 2, 3, false)
+	last := c.nodes[2]
+	restart := func(change func(addrs map[string]string)) (leader *multiRaftServerNode) {
+		t.Helper()
+		for _, node := range c.nodes {
+			c.stop(node)
+		}
+		for _, node := range c.nodes {
+			node.cfg.PeerGRPCAddrs = maps.Clone(node.cfg.PeerGRPCAddrs)
+			change(node.cfg.PeerGRPCAddrs)
+			c.start(t, node)
+		}
+		c.lead(t, 0, c.nodes[0])
+		c.lead(t, 1, c.nodes[0])
+		return c.nodes[0]
+	}
+	create := func(node *multiRaftServerNode, name string) (ordered bool) {
+		t.Helper()
+		resp, err := node.server.CreateTable(ctx, &cefaspb.CreateTableRequest{Descriptor_: &cefaspb.TableDescriptor{Name: name, KeySchema: &cefaspb.KeySchema{Pk: "id", Sk: "at"}}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return resp.GetDescriptor_().GetKeySchema().GetOrdered()
+	}
+	c.anywhere(t, "create a table", func(n *multiRaftServerNode) error {
+		_, err := n.server.CreateTable(ctx, &cefaspb.CreateTableRequest{Descriptor_: &cefaspb.TableDescriptor{Name: "events", KeySchema: &cefaspb.KeySchema{Pk: "id"}}})
+		return err
+	})
+	shard0, _ := c.nodes[0].manager.Shard(0)
+	c.lead(t, 0, c.nodes[0])
+	if err := shard0.Storage.Delete(storage.KeyUpgraded()); err != nil {
+		t.Fatal(err)
+	}
+	addr := last.grpcAddr
+	leader := restart(func(addrs map[string]string) { delete(addrs, last.id) })
+	if create(leader, "without") {
+		t.Errorf("the keys of a table are ordered, but nobody can ask %s for its version", last.id)
+	}
+	if _, err := leader.server.CreateMaterializedView(ctx, &cefaspb.CreateMaterializedViewRequest{Descriptor_: &cefaspb.MaterializedViewDescriptor{
+		Name: "owners", BaseTable: "events", KeySchema: &cefaspb.KeySchema{Pk: "owner", Sk: "id"}, RefreshPolicy: &cefaspb.RefreshPolicy{Mode: cefaspb.RefreshPolicy_EAGER},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	_, err := leader.server.RefreshMaterializedView(ctx, &cefaspb.RefreshMaterializedViewRequest{Name: "owners"})
+	if want := "node " + last.id + " has no address in cluster.grpcPeers"; status.Code(err) != codes.FailedPrecondition || !strings.Contains(err.Error(), want) {
+		t.Errorf("a refresh says %v, want that %s", err, want)
+	}
+	leader = restart(func(addrs map[string]string) { addrs[last.id] = addr })
+	for i := 0; !create(leader, fmt.Sprintf("with_%d", i)); i++ {
+		if i == 50 {
+			t.Fatal("the keys of new tables are still not ordered, although every node has an address")
+		}
+		time.Sleep(100 * time.Millisecond) // until the leader has a connection to the node
+	}
+}
+
 // TestTTLReachesEveryShard sets a TTL in both ways. The sweep of each shard follows it.
 func TestTTLReachesEveryShard(t *testing.T) {
 	t.Parallel()

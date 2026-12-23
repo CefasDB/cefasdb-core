@@ -360,9 +360,9 @@ type MaterializedViewDescriptor struct {
 // Derivation says how complete the rows of a materialized view or a global index are. Its
 // numbers are Unix times in nanoseconds, so that a later one is larger.
 type Derivation struct {
-	// Created tells a view from an earlier one with the same name. It is 0 if a version
-	// that kept the rows in another way made it, until it has been built again. Up to
-	// then it has no rows to read.
+	// Created tells a view from an earlier one with the same name. It is 0 before the first
+	// build has ended if a version that kept the rows in another way made the view, or had
+	// a node at the time. Up to then there are no rows to read.
 	Created uint64 `json:"created,omitempty"`
 	// Generation is the start of the last rebuild, or the end of a pause that calls for
 	// one. A rebuild writes every row again, so those that are still of an older

@@ -668,14 +668,24 @@ func rangeShared[D any](tables map[string]D, name string) bool {
 }
 
 func (c *Catalog) CreateView(mv types.MaterializedViewDescriptor) (types.MaterializedViewDescriptor, error) {
-	created, err := c.createView(mv)
+	return c.createView(mv, true)
+}
+
+// CreateViewUnbuilt is CreateView for a view that cannot be built yet, because a node does not
+// change it in its writes. Nobody can read it before the end of its first build.
+func (c *Catalog) CreateViewUnbuilt(mv types.MaterializedViewDescriptor) (types.MaterializedViewDescriptor, error) {
+	return c.createView(mv, false)
+}
+
+func (c *Catalog) createView(mv types.MaterializedViewDescriptor, readable bool) (types.MaterializedViewDescriptor, error) {
+	created, err := c.addView(mv, readable)
 	if err == nil {
 		c.tellDerivedCreated(created.Name)
 	}
 	return created, err
 }
 
-func (c *Catalog) createView(mv types.MaterializedViewDescriptor) (types.MaterializedViewDescriptor, error) {
+func (c *Catalog) addView(mv types.MaterializedViewDescriptor, readable bool) (types.MaterializedViewDescriptor, error) {
 	if mv.Name == "" {
 		return types.MaterializedViewDescriptor{}, fmt.Errorf("view name required")
 	}
@@ -705,7 +715,7 @@ func (c *Catalog) createView(mv types.MaterializedViewDescriptor) (types.Materia
 	batch := c.db.Batch()
 	defer batch.Close()
 	now := c.next()
-	mv.Derivation = types.Derivation{Created: now, Generation: now}
+	mv.Derivation = derivation(now, readable)
 	if err := c.newDerivedLocked(mv.Name, batch); err != nil {
 		return types.MaterializedViewDescriptor{}, fmt.Errorf("materialized view %q: %w", mv.Name, err)
 	}

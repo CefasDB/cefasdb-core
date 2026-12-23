@@ -110,11 +110,11 @@ func (c *core) upgraded(ctx context.Context) (but string, err error) {
 	older, silent := c.askVersions(ctx)
 	switch {
 	case older != "":
-		return "node " + older + " runs an earlier version", nil
+		return older, nil
 	case silent != "" && c.manager == nil:
 		return "", nil
 	case silent != "" && len(c.cat.List()) > 0:
-		return "node " + silent + " does not answer, and could run an earlier version", nil
+		return silent + ", and could run an earlier version", nil
 	}
 	return "", c.db.Set(storage.KeyUpgraded(), []byte{1})
 }
@@ -132,8 +132,8 @@ func (c *core) learnUpgraded(ctx context.Context) bool {
 	return but == "" && err == nil
 }
 
-// askVersions returns the name of a node that runs an earlier version, and that of a node
-// that did not say which one it runs.
+// askVersions says which node runs an earlier version, and which one did not say what
+// version it runs.
 func (c *core) askVersions(ctx context.Context) (older, silent string) {
 	ctx, cancel := context.WithTimeout(ctx, time.Second)
 	defer cancel()
@@ -141,15 +141,21 @@ func (c *core) askVersions(ctx context.Context) (older, silent string) {
 	says := func(id string, format int, err error) {
 		mu.Lock()
 		defer mu.Unlock()
-		if err != nil {
-			silent = id
-		} else if format < storage.Format {
-			older = id
+		switch {
+		case errors.Is(err, cluster.ErrNoPeerAddr):
+			silent = "node " + id + " has no address in cluster.grpcPeers"
+		case err != nil:
+			silent = "node " + id + " does not answer"
+		case format < storage.Format:
+			older = "node " + id + " runs an earlier version"
 		}
 	}
 	if c.manager != nil {
-		_ = c.manager.EachPeer(ctx, func(ctx context.Context, id string, peer *grpc.ClientConn) error {
+		answers := c.manager.EachPeer(ctx, func(ctx context.Context, peer *grpc.ClientConn) error {
 			_, err := cefaspb.NewReplicaClient(peer).ChangePart(ctx, &cefaspb.ChangePartRequest{})
+			return err
+		})
+		for id, err := range answers {
 			switch status.Code(err) {
 			case codes.Unimplemented:
 				says(id, 0, nil)
@@ -158,8 +164,7 @@ func (c *core) askVersions(ctx context.Context) (older, silent string) {
 			default:
 				says(id, storage.Format, err)
 			}
-			return nil
-		})
+		}
 		return older, silent
 	}
 	peers, ok := c.cluster.(interface{ PeerHTTPAddrs() map[string]string })
@@ -262,8 +267,14 @@ func (c *core) clearDropped(ctx context.Context, table string) error {
 }
 
 func (c *core) createView(ctx context.Context, mv types.MaterializedViewDescriptor) (created types.MaterializedViewDescriptor, err error) {
+	create := c.cat.CreateView
+	if but, err := c.upgraded(ctx); err != nil {
+		return mv, err
+	} else if but != "" {
+		create = c.cat.CreateViewUnbuilt
+	}
 	unlock := c.lockTables()
-	created, err = c.cat.CreateView(mv)
+	created, err = create(mv)
 	unlock()
 	if err == nil {
 		c.tellPeers(ctx)
@@ -281,8 +292,14 @@ func (c *core) dropView(name string) error {
 }
 
 func (c *core) createGlobalIndex(ctx context.Context, gi types.GlobalIndexDescriptor) (created types.GlobalIndexDescriptor, err error) {
+	create := c.cat.CreateGlobalIndex
+	if but, err := c.upgraded(ctx); err != nil {
+		return gi, err
+	} else if but != "" {
+		create = c.cat.CreateGlobalIndexUnbuilt
+	}
 	unlock := c.lockTables()
-	created, err = c.cat.CreateGlobalIndex(gi)
+	created, err = create(gi)
 	unlock()
 	if err == nil {
 		c.tellPeers(ctx)
@@ -312,7 +329,7 @@ func (c *core) tellPeers(ctx context.Context) {
 	req := &cefaspb.ChangePartRequest{Clock: c.cat.Clock()}
 	var here sync.WaitGroup
 	here.Go(func() { _ = c.knows(ctx, req.GetClock()) })
-	_ = c.manager.EachPeer(ctx, func(ctx context.Context, _ string, peer *grpc.ClientConn) error {
+	c.manager.EachPeer(ctx, func(ctx context.Context, peer *grpc.ClientConn) error {
 		_, err := cefaspb.NewReplicaClient(peer).ChangePart(ctx, req)
 		return err
 	})

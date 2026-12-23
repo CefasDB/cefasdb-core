@@ -398,6 +398,11 @@ func main() {
 			os.Exit(1)
 		}
 		logger.Info("multi-Raft enabled", "shards", cfg.Cluster.Shards, "mux", cfg.Cluster.MuxAddr, "peers", cfg.Cluster.Peers)
+		for id := range cfg.Cluster.Peers {
+			if id != cfg.Cluster.SelfID && cfg.Cluster.GRPCPeers[id] == "" {
+				logger.Warn("a node has no address in cluster.grpcPeers: reads and rebuilds that need it fail, and new tables keep numeric sort keys in text order", "node", id)
+			}
+		}
 	} else {
 		var err error
 		options := bootstrapserver.StorageOptions(cfg, cfg.Data)

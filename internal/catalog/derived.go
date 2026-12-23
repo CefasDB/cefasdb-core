@@ -147,6 +147,15 @@ func (c *Catalog) tellDerivedCreated(name string) {
 // index. The catalog knows all changes up to it, and maybe later ones.
 func (c *Catalog) Clock() uint64 { return c.derivedTables().clock }
 
+// derivation returns that of a new view or index. One that is not readable is like those
+// of an earlier version.
+func derivation(now uint64, readable bool) types.Derivation {
+	if !readable {
+		return types.Derivation{}
+	}
+	return types.Derivation{Created: now, Generation: now}
+}
+
 // newDerivedLocked makes a batch ready for a new view or index with a name.
 func (c *Catalog) newDerivedLocked(name string, b *pebbledb.Batch) error {
 	if !pebble.TableNameSafe(name) {

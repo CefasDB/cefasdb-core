@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"sync"
 
 	"google.golang.org/grpc"
@@ -57,36 +58,43 @@ func (m *Manager) BatchWriteItemToPeer(ctx context.Context, peerID, addr string,
 	return err
 }
 
-// EachPeer runs do for every other node at the same time, and returns their errors.
-func (m *Manager) EachPeer(ctx context.Context, do func(ctx context.Context, id string, peer *grpc.ClientConn) error) error {
-	ids := m.PeerIDs()
-	errs := make([]error, len(ids))
+// ErrNoPeerAddr is that of a request to a node without a gRPC address in the configuration
+// of this one.
+var ErrNoPeerAddr = errors.New("cluster: the node is not in cluster.grpcPeers")
+
+// EachPeer runs do for every other node of the cluster at the same time, and returns the
+// error for each, nil or not.
+func (m *Manager) EachPeer(ctx context.Context, do func(ctx context.Context, peer *grpc.ClientConn) error) map[string]error {
+	errs := make(map[string]error)
+	var mu sync.Mutex
 	var wg sync.WaitGroup
-	for i, id := range ids {
+	for id, addr := range m.peers() {
 		wg.Go(func() {
-			conn, err := m.peerWriteConn(ctx, id, m.cfg.PeerGRPCAddrs[id])
-			if err == nil {
-				err = do(ctx, id, conn)
+			err := ErrNoPeerAddr
+			if addr != "" {
+				var conn *grpc.ClientConn
+				if conn, err = m.peerWriteConn(ctx, id, addr); err == nil {
+					err = do(ctx, conn)
+				}
 			}
-			errs[i] = err
+			mu.Lock()
+			defer mu.Unlock()
+			errs[id] = err
 		})
 	}
 	wg.Wait()
-	return errors.Join(errs...)
+	return errs
 }
 
-// PeerIDs returns every peer's SelfID excluding the local node.
-// Empty when single-node or when no PeerGRPCAddrs are configured.
-func (m *Manager) PeerIDs() []string {
-	self := m.cfg.SelfID
-	out := make([]string, 0, len(m.cfg.PeerGRPCAddrs))
-	for id := range m.cfg.PeerGRPCAddrs {
-		if id == self {
-			continue
-		}
-		out = append(out, id)
+// peers returns the gRPC addresses of the other nodes, "" if the configuration has none.
+func (m *Manager) peers() map[string]string {
+	addrs := make(map[string]string)
+	for id := range m.cfg.Peers {
+		addrs[id] = ""
 	}
-	return out
+	maps.Copy(addrs, m.cfg.PeerGRPCAddrs)
+	delete(addrs, m.cfg.SelfID)
+	return addrs
 }
 
 // closePeerWriters tears down every cached peer connection. Called from

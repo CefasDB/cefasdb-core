@@ -379,7 +379,7 @@ func (h *handover) copyChanges(ctx context.Context) (rows int64, err error) {
 // derived tables is the same.
 func sameTable(a, b pebble.MovedTable) bool {
 	return reflect.DeepEqual(a.TableDescriptor, b.TableDescriptor) &&
-		slices.EqualFunc(a.Derived, b.Derived, func(x, y *derived.Table) bool { return x.Name == y.Name && x.Created == y.Created })
+		slices.EqualFunc(a.Derived, b.Derived, func(x, y *derived.Table) bool { return x.Name == y.Name && x.Since() == y.Since() })
 }
 
 // catalogTables returns the tables of the cluster. Only shard 0 has them all: the

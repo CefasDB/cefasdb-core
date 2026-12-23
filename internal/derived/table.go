@@ -86,6 +86,15 @@ func (t *Table) String() string {
 // now and then come with the first refresh.
 func (t *Table) Filled() bool { return t.Live || t.Built > 0 || t.Generation > t.Created }
 
+// Since returns the first generation whose rows count. Those of an earlier version do not,
+// so before the end of its first build that is the generation of the build.
+func (t *Table) Since() uint64 {
+	if t.Created == 0 {
+		return t.Generation
+	}
+	return t.Created
+}
+
 // Op changes what one base row gives to one row of a derived table.
 type Op struct {
 	*Table

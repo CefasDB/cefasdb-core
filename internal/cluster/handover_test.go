@@ -2,6 +2,7 @@ package cluster
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -15,6 +16,7 @@ import (
 	"time"
 
 	"github.com/CefasDb/cefasdb/internal/catalog"
+	"github.com/CefasDb/cefasdb/internal/derived"
 	"github.com/CefasDb/cefasdb/internal/placement"
 	"github.com/CefasDb/cefasdb/internal/storage"
 	pebble "github.com/CefasDb/cefasdb/internal/storage/adapter/pebble"
@@ -422,6 +424,130 @@ func TestDropDuringAHandover(t *testing.T) {
 					rows.change(t, 4)
 					rows.check(t, "after the handover and more writes")
 					rows.checkStores(t, "after the handover and more writes")
+				})
+			}
+		}
+	}
+}
+
+// checkView checks that a view with a row for each row of the table has their versions.
+func (r *testRows) checkView(t *testing.T, cat *catalog.Catalog, name, when string) {
+	t.Helper()
+	view, ok := cat.DerivedTable(name)
+	if !ok {
+		t.Fatalf("%s: there is no view %s", when, name)
+	}
+	got := map[string]int{}
+	var mu sync.Mutex
+	err := r.nodes[0].EachPart(context.Background(), true, func(ctx context.Context, sh *Shard, part pebble.Part) error {
+		return sh.Storage.Part(part).VisitDerived(ctx, view, nil, nil, false, func(_ []byte, row storage.Derived) (bool, error) {
+			item, err := storage.DecodeItem(row.Row)
+			mu.Lock()
+			defer mu.Unlock()
+			got[item["id"].S] = versionOf(item)
+			return true, err
+		})
+	})
+	want := r.confirmed()
+	maps.DeleteFunc(want, func(_ string, version int) bool { return version == 0 })
+	if err != nil || !maps.Equal(got, want) {
+		t.Errorf("%s: the view has %d rows, error %v, want %d: %v, want %v", when, len(got), err, len(want), got, want)
+	}
+}
+
+// TestFirstBuildDuringAHandover begins the first build of a view that an earlier version made
+// at each step of a handover. That version kept the rows in another way, so nobody sees what
+// was there before the build: the rows that move must not be of that time.
+func TestFirstBuildDuringAHandover(t *testing.T) {
+	for _, mv := range movers() {
+		for _, step := range handoverSteps {
+			for _, ends := range []string{"at once", "later"} { // if another shard takes longer
+				t.Run(fmt.Sprintf("%s/%s/ends %s", mv.name, step, ends), func(t *testing.T) {
+					t.Parallel()
+					m := openShards(t, 2)
+					rows := newTestRows(t, "events", m)
+					shard0, _ := m.Shard(0)
+					open := func() *catalog.Catalog {
+						t.Helper()
+						cat, err := catalog.New(shard0.Storage)
+						if err != nil {
+							t.Fatal(err)
+						}
+						return cat
+					}
+					view, err := open().CreateView(types.MaterializedViewDescriptor{
+						Name: "kinds", BaseTable: "events", KeySchema: types.KeySchema{PK: "kind", SK: "id"}, RefreshPolicy: types.RefreshPolicy{Mode: types.RefreshModeEager},
+					})
+					if err != nil {
+						t.Fatal(err)
+					}
+					view.Derivation = types.Derivation{}
+					raw, err := json.Marshal(view)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if err := shard0.Storage.Set(storage.KeyMaterializedView(view.Name), raw); err != nil {
+						t.Fatal(err)
+					}
+					cat := open()
+					m.OnOpen(func(sh *Shard) { sh.Storage.SetDerivedTables(cat) })
+					rows.change(t, 1)
+					for i := range 20 { // nobody else changes these
+						if err := rows.write(fmt.Sprintf("still-%d", i), 1); err != nil {
+							t.Fatal(err)
+						}
+					}
+					plan, to := mv.start(t, m, 1)
+					rows.change(t, 2)
+
+					var table *derived.Table
+					build := func() (err error) {
+						unlock := m.LockTables()
+						table, err = cat.StartRebuild(view.Name)
+						unlock()
+						if err != nil {
+							return err
+						}
+						err = m.EachPart(context.Background(), true, func(ctx context.Context, sh *Shard, part pebble.Part) error {
+							_, err := sh.Storage.Part(part).BuildDerived(ctx, table)
+							return err
+						})
+						if err == nil && ends == "at once" {
+							err = cat.EndRebuild(table, nil)
+						}
+						return err
+					}
+					built, began := make(chan error, 1), false
+					m.testStep = func(at string) error {
+						if at == step && !began {
+							began = true
+							go func() { built <- build() }()
+						}
+						if began && at != "held" && at != "granted" && at != "sealed" { // when nobody can begin a build
+							built <- <-built
+						}
+						if at == phaseCopied {
+							rows.change(t, 3) // so that there is something to copy later
+						}
+						return nil
+					}
+					if _, err := mv.finalize(m, 1, to, plan.AfterEpoch); err != nil {
+						t.Fatal(err)
+					}
+					if !began {
+						t.Fatal("there was no such step")
+					}
+					if err := <-built; err != nil {
+						t.Fatal(err)
+					}
+					if ends == "later" {
+						if err := cat.EndRebuild(table, nil); err != nil {
+							t.Fatal(err)
+						}
+					}
+					rows.checkView(t, cat, view.Name, "after the handover and the build")
+					rows.change(t, 4)
+					rows.checkView(t, cat, view.Name, "after more writes")
 				})
 			}
 		}
