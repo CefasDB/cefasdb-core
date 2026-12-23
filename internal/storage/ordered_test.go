@@ -6,11 +6,16 @@ import (
 	"fmt"
 	"math/big"
 	"math/rand/v2"
+	"slices"
 	"strings"
 	"testing"
 
 	"github.com/CefasDb/cefasdb/pkg/types"
 )
+
+func num(s string) types.AttributeValue { return types.AttributeValue{T: types.AttrN, N: s} }
+func str(s string) types.AttributeValue { return types.AttributeValue{T: types.AttrS, S: s} }
+func bin(s string) types.AttributeValue { return types.AttributeValue{T: types.AttrB, B: []byte(s)} }
 
 func orderedBytes(t *testing.T, v types.AttributeValue) []byte {
 	t.Helper()
@@ -37,9 +42,6 @@ func checkOrder(t *testing.T, a, b types.AttributeValue, want int) {
 }
 
 func TestOrderedBytes(t *testing.T) {
-	num := func(s string) types.AttributeValue { return types.AttributeValue{T: types.AttrN, N: s} }
-	str := func(s string) types.AttributeValue { return types.AttributeValue{T: types.AttrS, S: s} }
-	bin := func(s string) types.AttributeValue { return types.AttributeValue{T: types.AttrB, B: []byte(s)} }
 	// Each line is greater than the one before. Its values are equal.
 	lines := [][]types.AttributeValue{
 		{num("-1e1024")}, {num("-1000"), num("-1e3"), num("-1000.0")}, {num("-999.5")}, {num("-12.34"), num("-0012.340")},
@@ -121,5 +123,83 @@ func TestNotNumbers(t *testing.T) {
 		if b, err := AppendOrdered(nil, v); !errors.Is(err, types.ErrInvalidKeyType) {
 			t.Errorf("the ordered bytes of %v are %x, %v", v, b, err)
 		}
+	}
+}
+
+func TestCompareNumbers(t *testing.T) {
+	rng := rand.New(rand.NewPCG(9, 10))
+	digits := func(n int) string {
+		b := make([]byte, n)
+		for i := range b {
+			b[i] = "0123456789"[rng.IntN(10)]
+			if rng.IntN(3) == 0 {
+				b[i] = '0'
+			}
+		}
+		return string(b)
+	}
+	number := func() string {
+		s := []string{"", "-", "+"}[rng.IntN(3)] + digits(1+rng.IntN(3))
+		if rng.IntN(4) == 0 { // around the 18 digits that are compared as integers
+			s = []string{"", "-"}[rng.IntN(2)] + "1" + digits(16+rng.IntN(4))
+		}
+		if rng.IntN(2) == 0 {
+			s += "." + digits(rng.IntN(4))
+		}
+		if rng.IntN(3) == 0 {
+			s += fmt.Sprintf("e%d", rng.IntN(7)-3)
+		}
+		return s
+	}
+	kept := []string{"0", "-0", "9223372036854775807", "9223372036854775808", "-9223372036854775808", "999999999999999999", "1000000000000000000", "1e18", "-999999999999999999"}
+	orders := map[int]int{}
+	for range 100_000 {
+		a, b := number(), number()
+		switch rng.IntN(4) {
+		case 0:
+			b = a
+		case 1:
+			a = kept[rng.IntN(len(kept))]
+		case 2: // the same number, or nearly
+			x, ok := new(big.Rat).SetString(a)
+			if !ok {
+				t.Fatal(a)
+			}
+			b = strings.TrimRight(x.FloatString(8), "0")
+		}
+		x, okX := new(big.Rat).SetString(a)
+		y, okY := new(big.Rat).SetString(b)
+		if !okX || !okY {
+			t.Fatal(a, b)
+		}
+		got, err := CompareNumbers(a, b)
+		if got != x.Cmp(y) || err != nil {
+			t.Fatalf("CompareNumbers(%s, %s) = %d, %v, want %d", a, b, got, err, x.Cmp(y))
+		}
+		orders[got]++
+	}
+	if len(orders) != 3 || slices.Min([]int{orders[-1], orders[0], orders[1]}) < 10_000 {
+		t.Errorf("the numbers were too much alike: %v", orders)
+	}
+	for _, s := range []string{"", "-", "one", "1_0", "١", "0x1", "12345678901234567890x"} {
+		if order, err := CompareNumbers(s, "1"); !errors.Is(err, ErrNotNumber) {
+			t.Errorf("CompareNumbers(%q, 1) = %d, %v", s, order, err)
+		}
+		if order, err := CompareNumbers("1", s); !errors.Is(err, ErrNotNumber) {
+			t.Errorf("CompareNumbers(1, %q) = %d, %v", s, order, err)
+		}
+	}
+}
+
+func BenchmarkCompareNumbers(b *testing.B) {
+	for _, pair := range [][2]string{{"5", "17"}, {"1700000000", "1700000001"}, {"12.5", "12.25"}, {"12345678901234567890", "12345678901234567891"}} {
+		b.Run(pair[0]+" and "+pair[1], func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				if order, err := CompareNumbers(pair[0], pair[1]); order == 0 || err != nil {
+					b.Fatal(order, err)
+				}
+			}
+		})
 	}
 }

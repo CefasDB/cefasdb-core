@@ -87,7 +87,6 @@ func TestDerivedKeys(t *testing.T) {
 }
 
 func TestAddNumbers(t *testing.T) {
-	num := func(s string) types.AttributeValue { return types.AttributeValue{T: types.AttrN, N: s} }
 	none := types.AttributeValue{}
 	for _, c := range []struct {
 		a, b, c types.AttributeValue

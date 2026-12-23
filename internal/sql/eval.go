@@ -5,6 +5,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/CefasDb/cefasdb/internal/storage"
 	"github.com/CefasDb/cefasdb/pkg/types"
 )
 
@@ -86,7 +87,7 @@ func evalBinary(n *BinaryExpr, col columnFunc, binds map[string]types.AttributeV
 		// semantics carry over from the storage condition evaluator.
 		return false, nil
 	}
-	c, err := compareAV(lv, rv)
+	c, err := storage.CompareValues(lv, rv)
 	if err != nil {
 		return false, err
 	}
@@ -120,11 +121,11 @@ func evalBetween(n *BetweenExpr, col columnFunc, binds map[string]types.Attribut
 	if err != nil {
 		return false, err
 	}
-	cl, err := compareAV(v, lo)
+	cl, err := storage.CompareValues(v, lo)
 	if err != nil {
 		return false, err
 	}
-	ch, err := compareAV(v, hi)
+	ch, err := storage.CompareValues(v, hi)
 	if err != nil {
 		return false, err
 	}
@@ -189,7 +190,7 @@ func evalFunc(n *FuncCall, col columnFunc, binds map[string]types.AttributeValue
 		if err != nil {
 			return false, err
 		}
-		return strings.HasPrefix(lv.S, rv.S), nil
+		return lv.T == types.AttrS && rv.T == types.AttrS && strings.HasPrefix(lv.S, rv.S), nil
 	case "CONTAINS":
 		if len(n.Args) != 2 {
 			return false, fmt.Errorf("contains arity")
@@ -221,7 +222,7 @@ func evalFunc(n *FuncCall, col columnFunc, binds map[string]types.AttributeValue
 			return false, nil
 		case types.AttrL:
 			for _, v := range lv.L {
-				if c, err := compareAV(v, rv); err == nil && c == 0 {
+				if c, err := storage.CompareValues(v, rv); err == nil && c == 0 {
 					return true, nil
 				}
 			}
@@ -314,71 +315,4 @@ func attrTypeName(t types.AttrType) string {
 		return "V"
 	}
 	return ""
-}
-
-func compareAV(a, b types.AttributeValue) (int, error) {
-	if a.T != b.T {
-		return 0, fmt.Errorf("cannot compare attribute types %d and %d", a.T, b.T)
-	}
-	switch a.T {
-	case types.AttrS:
-		return strings.Compare(a.S, b.S), nil
-	case types.AttrN:
-		// Numeric comparison: parse both sides to float so "11" > "5".
-		// Falls back to lexicographic compare on parse failure (e.g.
-		// numbers with leading zeros that the storage layer may not
-		// canonicalise).
-		af, errA := strconv.ParseFloat(a.N, 64)
-		bf, errB := strconv.ParseFloat(b.N, 64)
-		if errA != nil || errB != nil {
-			return strings.Compare(a.N, b.N), nil
-		}
-		switch {
-		case af < bf:
-			return -1, nil
-		case af > bf:
-			return 1, nil
-		}
-		return 0, nil
-	case types.AttrB:
-		return bytesCompare(a.B, b.B), nil
-	case types.AttrBOOL:
-		ai, bi := 0, 0
-		if a.BOOL {
-			ai = 1
-		}
-		if b.BOOL {
-			bi = 1
-		}
-		switch {
-		case ai < bi:
-			return -1, nil
-		case ai > bi:
-			return 1, nil
-		}
-		return 0, nil
-	}
-	return 0, fmt.Errorf("comparison not supported on attribute type %d", a.T)
-}
-
-func bytesCompare(a, b []byte) int {
-	n := len(a)
-	if len(b) < n {
-		n = len(b)
-	}
-	for i := 0; i < n; i++ {
-		switch {
-		case a[i] < b[i]:
-			return -1
-		case a[i] > b[i]:
-			return 1
-		}
-	}
-	switch {
-	case len(a) < len(b):
-		return -1
-	case len(a) > len(b):
-		return 1
-	}
-	return 0
 }

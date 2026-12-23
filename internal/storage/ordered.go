@@ -2,6 +2,7 @@ package storage
 
 import (
 	"bytes"
+	"cmp"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -130,6 +131,8 @@ func CompareOrdered(a, b types.AttributeValue) (int, error) {
 			return strings.Compare(a.S, b.S), nil
 		case types.AttrB:
 			return bytes.Compare(a.B, b.B), nil
+		case types.AttrN:
+			return CompareNumbers(a.N, b.N)
 		}
 	}
 	x, err := AppendOrdered(nil, a)
@@ -138,4 +141,62 @@ func CompareOrdered(a, b types.AttributeValue) (int, error) {
 	}
 	y, err := AppendOrdered(nil, b)
 	return bytes.Compare(x, y), err
+}
+
+// CompareNumbers compares two numbers of type N by value, exactly.
+func CompareNumbers(a, b string) (int, error) {
+	if x, ok := shortInteger(a); ok {
+		if y, ok := shortInteger(b); ok {
+			return cmp.Compare(x, y), nil
+		}
+	}
+	negative, x, ex, err := decimal(a)
+	if err != nil {
+		return 0, err
+	}
+	other, y, ey, err := decimal(b)
+	if err != nil {
+		return 0, err
+	}
+	if negative != other {
+		if negative {
+			return -1, nil
+		}
+		return 1, nil
+	}
+	var order int
+	switch {
+	case x == "" || y == "": // zero, which is not negative
+		order = cmp.Compare(len(x), len(y))
+	case ex != ey:
+		order = cmp.Compare(ex, ey)
+	default:
+		order = strings.Compare(x, y)
+	}
+	if negative {
+		order = -order
+	}
+	return order, nil
+}
+
+// shortInteger reads what most numbers are.
+func shortInteger(s string) (n int64, ok bool) {
+	digits := s
+	if s != "" && s[0] == '-' {
+		digits = s[1:]
+	}
+	if digits == "" || len(digits) > 18 {
+		return 0, false
+	}
+	for i := range len(digits) {
+		d := digits[i] - '0'
+		if d > 9 {
+			return 0, false
+		}
+		n = 10*n + int64(d)
+	}
+	if len(digits) < len(s) {
+		n = -n
+	}
+	return n, true
 }
