@@ -24,6 +24,9 @@ import (
 func TestClientsThatStopReading(t *testing.T) {
 	const rows = 400
 	id := func(i int) string { return fmt.Sprintf("row-%d", i) }
+	// Much less than the rows need, and gRPC does not make it more.
+	const window = 1 << 16
+	dial := []grpc.DialOption{grpc.WithTransportCredentials(insecure.NewCredentials()), grpc.WithInitialWindowSize(window), grpc.WithInitialConnWindowSize(window)}
 	for name, topology := range map[string]struct{ nodes, shards, replicationFactor int }{
 		"one store": {0, 0, 0}, "one node": {1, 2, 0}, "a shard that one of three nodes has": {3, 2, 1},
 	} {
@@ -33,6 +36,13 @@ func TestClientsThatStopReading(t *testing.T) {
 				ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 				defer cancel()
 				c := newTestCluster(t, topology.nodes, topology.shards, topology.replicationFactor, false)
+				if topology.nodes > 1 {
+					for _, n := range c.nodes {
+						c.stop(n)
+						n.cfg.PeerDialOptions = dial
+					}
+					c.startAll(t, func(*multiRaftServerNode) {})
+				}
 				desc := &cefaspb.TableDescriptor{Name: "big", KeySchema: &cefaspb.KeySchema{Pk: "id"}}
 				if kind == "memory table" {
 					desc.StorageClass = types.StorageClassMemory
@@ -80,7 +90,7 @@ func TestClientsThatStopReading(t *testing.T) {
 				stuck := time.AfterFunc(20*time.Second, cancel)
 				var slow []cefaspb.Cefas_ScanClient
 				for i := range max(16, 2*runtime.GOMAXPROCS(0)) + 4 {
-					conn, err := grpc.NewClient(addrs[i%len(addrs)], grpc.WithTransportCredentials(insecure.NewCredentials()), grpc.WithInitialWindowSize(1<<16), grpc.WithInitialConnWindowSize(1<<16))
+					conn, err := grpc.NewClient(addrs[i%len(addrs)], dial...)
 					if err != nil {
 						t.Fatal(err)
 					}
