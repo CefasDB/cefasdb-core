@@ -28,8 +28,7 @@ const (
 //
 //   - prior == nil, next != nil: a fresh insert. Each GSI emits OpSet.
 //   - prior != nil, next == nil: a delete. Each GSI emits OpDelete.
-//   - both != nil: an update. Per-index, key-equal items emit nothing;
-//     diverged keys emit OpDelete(old) + OpSet(new).
+//   - both != nil: an update. See moveEntry.
 //
 // Sparse semantics: an item lacking the GSI's PK (or SK, when present)
 // is simply not indexed — same behaviour as DynamoDB sparse indexes.
@@ -57,21 +56,31 @@ func PlanGSI(
 			return nil, fmt.Errorf("gsi %q (next): %w", g.Name, err)
 		}
 
-		if priorKey != nil && nextKey != nil && BytesEqual(priorKey, nextKey) {
-			// Identical pointer — the value is derived purely from the
-			// primary key bytes (which don't change for a given item),
-			// so byte-equal keys imply byte-equal values. Nothing to
-			// do.
-			continue
-		}
-		if priorKey != nil {
-			ops = append(ops, IndexOp{Op: IndexOpDelete, Key: priorKey})
-		}
-		if nextKey != nil {
-			ops = append(ops, IndexOp{Op: IndexOpSet, Key: nextKey, Value: nextVal})
-		}
+		ops = moveEntry(ops, priorKey, nextKey, nextVal, g.Projection)
 	}
 	return ops, nil
+}
+
+// moveEntry appends the operations that replace the index entry of a row by the
+// next one. A nil key is no entry.
+func moveEntry(ops []IndexOp, priorKey, nextKey, nextVal []byte, p types.IndexProjection) []IndexOp {
+	if priorKey != nil && nextKey != nil && BytesEqual(priorKey, nextKey) {
+		if p.Mode != "INCLUDE" && p.Mode != "ALL" {
+			// The value is the row's primary key, which did not change.
+			return ops
+		}
+		// The value has attributes of the row. It is written even if they did not
+		// change, so that writing a row again repairs an entry that an earlier
+		// version left behind.
+		priorKey = nil
+	}
+	if priorKey != nil {
+		ops = append(ops, IndexOp{Op: IndexOpDelete, Key: priorKey})
+	}
+	if nextKey != nil {
+		ops = append(ops, IndexOp{Op: IndexOpSet, Key: nextKey, Value: nextVal})
+	}
+	return ops
 }
 
 func gsiEntry(

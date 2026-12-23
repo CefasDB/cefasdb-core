@@ -31,15 +31,7 @@ func PlanLSI(
 		if err != nil {
 			return nil, fmt.Errorf("lsi %q (next): %w", l.Name, err)
 		}
-		if priorKey != nil && nextKey != nil && BytesEqual(priorKey, nextKey) {
-			continue
-		}
-		if priorKey != nil {
-			ops = append(ops, IndexOp{Op: IndexOpDelete, Key: priorKey})
-		}
-		if nextKey != nil {
-			ops = append(ops, IndexOp{Op: IndexOpSet, Key: nextKey, Value: nextVal})
-		}
+		ops = moveEntry(ops, priorKey, nextKey, nextVal, l.Projection)
 	}
 	return ops, nil
 }
