@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"os"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -211,7 +213,20 @@ func assertRemoteDataShardsStayClosed(t *testing.T, nodes []*multiRaftServerNode
 	}
 }
 
-func startMultiRaftServerNodes(t *testing.T, nodeCount, shards, replicationFactor int) []*multiRaftServerNode {
+// smallMemtable has a store write and merge files all the time, and treat many batches as
+// large ones. That of a server does so only with much more data. It is slow, so not every
+// test cluster has it, unless CEFAS_TEST_MEMTABLE says so.
+const smallMemtable = 64 << 10
+
+func testStorage(memtable []uint64) pebble.PebbleTuning {
+	size, _ := strconv.ParseUint(os.Getenv("CEFAS_TEST_MEMTABLE"), 10, 64)
+	if len(memtable) > 0 {
+		size = memtable[0]
+	}
+	return pebble.PebbleTuning{MemTableSizeBytes: size} // 0 is the usual size
+}
+
+func startMultiRaftServerNodes(t *testing.T, nodeCount, shards, replicationFactor int, memtable ...uint64) []*multiRaftServerNode {
 	t.Helper()
 	ids := make([]string, nodeCount)
 	raftAddrs := make(map[string]string, nodeCount)
@@ -245,6 +260,8 @@ func startMultiRaftServerNodes(t *testing.T, nodeCount, shards, replicationFacto
 			CommitMS:      10,
 			ApplyTimeout:  2 * time.Second,
 			LogOutput:     node.log,
+			StorageTuning: testStorage(memtable),
+			RaftTuning:    testStorage(memtable),
 		}
 		if err := node.open(); err != nil {
 			for _, node := range nodes {

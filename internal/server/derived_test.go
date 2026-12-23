@@ -57,7 +57,11 @@ func TestDerivedTables(t *testing.T) {
 			expires := variant.expires
 			t.Run(topology.name+variant.name, func(t *testing.T) {
 				t.Parallel()
-				c := newTestCluster(t, topology.nodes, topology.shards, topology.replicationFactor, expires)
+				var memtable []uint64
+				if topology.nodes <= 1 {
+					memtable = []uint64{smallMemtable}
+				}
+				c := newTestCluster(t, topology.nodes, topology.shards, topology.replicationFactor, expires, memtable...)
 				class := ""
 				if expires {
 					class = types.StorageClassMemory

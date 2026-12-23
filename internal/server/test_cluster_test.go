@@ -21,19 +21,20 @@ import (
 type testCluster struct {
 	*replicatedCluster
 	path    string // of the only store
+	storage pebble.PebbleTuning
 	db      *pebble.DB
 	expires bool
 	stops   map[*multiRaftServerNode]func()
 }
 
-func newTestCluster(t *testing.T, nodes, shards, replicationFactor int, expires bool) *testCluster {
+func newTestCluster(t *testing.T, nodes, shards, replicationFactor int, expires bool, memtable ...uint64) *testCluster {
 	t.Helper()
 	c := &testCluster{replicatedCluster: &replicatedCluster{}, expires: expires, stops: map[*multiRaftServerNode]func(){}}
 	if nodes == 0 {
-		c.path = t.TempDir()
+		c.path, c.storage = t.TempDir(), testStorage(memtable)
 		c.nodes = []*multiRaftServerNode{{id: "the server"}}
 	} else {
-		c.nodes = startMultiRaftServerNodes(t, nodes, shards, replicationFactor)
+		c.nodes = startMultiRaftServerNodes(t, nodes, shards, replicationFactor, memtable...)
 	}
 	for _, node := range c.nodes {
 		c.serve(t, node)
@@ -52,7 +53,7 @@ func (c *testCluster) serve(t *testing.T, node *multiRaftServerNode) {
 	var httpServer *server.Server
 	if c.path != "" {
 		var err error
-		if db, err = pebble.Open(pebble.Options{Path: c.path}); err != nil {
+		if db, err = pebble.Open(pebble.Options{Path: c.path, Tuning: c.storage}); err != nil {
 			t.Fatal(err)
 		}
 		if node.cat, err = catalog.New(db); err != nil {
