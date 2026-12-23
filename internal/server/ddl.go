@@ -2,8 +2,11 @@ package server
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
+	"strings"
 	"sync"
 	"time"
 
@@ -63,8 +66,11 @@ func (c *core) addTable(ctx context.Context, td types.TableDescriptor) (created 
 // keys in an ordered table (see types.KeySchema), and its writes do not change views and
 // global indexes. One that does not answer can be such a node, unless there are no tables:
 // then the cluster is just starting.
+//
+// With one Raft group, the nodes only know the URLs that clients are sent to. A node that
+// does not answer there counts as upgraded, for these may be of no use to other nodes.
 func (c *core) upgraded(ctx context.Context) (but string, err error) {
-	if c.manager == nil { // nobody knows the other nodes, if there are any
+	if c.manager == nil && c.cluster == nil {
 		return "", nil
 	}
 	if known, err := c.db.Has(storage.KeyUpgraded()); known || err != nil {
@@ -74,44 +80,94 @@ func (c *core) upgraded(ctx context.Context) (but string, err error) {
 	switch {
 	case older != "":
 		return "node " + older + " runs an earlier version", nil
+	case silent != "" && c.manager == nil:
+		return "", nil
 	case silent != "" && len(c.cat.List()) > 0:
 		return "node " + silent + " does not answer, and could run an earlier version", nil
 	}
 	return "", c.db.Set(storage.KeyUpgraded(), []byte{1})
 }
 
-// learnUpgraded asks the other nodes before one of them is down.
-func (c *core) learnUpgraded(ctx context.Context) {
-	if c.manager == nil {
-		return
+// learnUpgraded is upgraded for the leader of the catalog, who asks before one of the nodes
+// is down.
+func (c *core) learnUpgraded(ctx context.Context) bool {
+	if known, err := c.db.Has(storage.KeyUpgraded()); known && err == nil {
+		return true
 	}
-	if known, err := c.db.Has(storage.KeyUpgraded()); known || err != nil {
-		return
+	if c.db.ReadBarrierCtx(ctx, barrierTimeout) != nil {
+		return false
 	}
-	if c.db.ReadBarrierCtx(ctx, barrierTimeout) == nil {
-		_, _ = c.upgraded(ctx)
-	}
+	but, err := c.upgraded(ctx)
+	return but == "" && err == nil
 }
 
-// askVersions returns the name of a node that runs a version without ChangePart, and that of
-// a node that did not answer.
+// askVersions returns the name of a node that runs an earlier version, and that of a node
+// that did not say which one it runs.
 func (c *core) askVersions(ctx context.Context) (older, silent string) {
+	ctx, cancel := context.WithTimeout(ctx, time.Second)
+	defer cancel()
 	var mu sync.Mutex
-	_ = c.manager.EachPeer(ctx, func(ctx context.Context, id string, peer *grpc.ClientConn) error {
-		ctx, cancel := context.WithTimeout(ctx, time.Second)
-		defer cancel()
-		_, err := cefaspb.NewReplicaClient(peer).ChangePart(ctx, &cefaspb.ChangePartRequest{})
+	says := func(id string, format int, err error) {
 		mu.Lock()
 		defer mu.Unlock()
-		switch {
-		case status.Code(err) == codes.Unimplemented:
-			older = id
-		case err != nil:
+		if err != nil {
 			silent = id
+		} else if format < storage.Format {
+			older = id
 		}
-		return nil
-	})
+	}
+	if c.manager != nil {
+		_ = c.manager.EachPeer(ctx, func(ctx context.Context, id string, peer *grpc.ClientConn) error {
+			_, err := cefaspb.NewReplicaClient(peer).ChangePart(ctx, &cefaspb.ChangePartRequest{})
+			switch status.Code(err) {
+			case codes.Unimplemented:
+				says(id, 0, nil)
+			case codes.Unauthenticated, codes.PermissionDenied: // it has the method
+				says(id, storage.Format, nil)
+			default:
+				says(id, storage.Format, err)
+			}
+			return nil
+		})
+		return older, silent
+	}
+	peers, ok := c.cluster.(interface{ PeerHTTPAddrs() map[string]string })
+	if !ok {
+		return "", ""
+	}
+	var asked sync.WaitGroup
+	for id, addr := range peers.PeerHTTPAddrs() {
+		asked.Go(func() {
+			format, err := formatOf(ctx, id, addr)
+			says(id, format, err)
+		})
+	}
+	asked.Wait()
 	return older, silent
+}
+
+// formatOf asks a node for its storage.Format over HTTP.
+func formatOf(ctx context.Context, id, addr string) (int, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, strings.TrimSuffix(addr, "/")+"/v1/cluster/status", http.NoBody)
+	if err != nil {
+		return 0, err
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return 0, err
+	}
+	defer resp.Body.Close()
+	var is struct {
+		SelfID string `json:"selfId"`
+		Format int    `json:"format"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&is); err != nil {
+		return 0, err
+	}
+	if is.SelfID != id {
+		return 0, fmt.Errorf("%s is node %q, not %s", addr, is.SelfID, id)
+	}
+	return is.Format, nil
 }
 
 // dropTable drops a table, with what derives from it.

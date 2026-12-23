@@ -361,7 +361,8 @@ type MaterializedViewDescriptor struct {
 // numbers are Unix times in nanoseconds, so that a later one is larger.
 type Derivation struct {
 	// Created tells a view from an earlier one with the same name. It is 0 if a version
-	// that kept the rows in another way made it.
+	// that kept the rows in another way made it, until it has been built again. Up to
+	// then it has no rows to read.
 	Created uint64 `json:"created,omitempty"`
 	// Generation is the start of the last rebuild, or the end of a pause that calls for
 	// one. A rebuild writes every row again, so those that are still of an older

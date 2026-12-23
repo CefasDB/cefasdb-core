@@ -9,12 +9,13 @@ import (
 )
 
 // mvScheduler refreshes the SCHEDULED and FAST views when their interval has elapsed
-// since the last refresh, and builds the derived tables whose build did not end: the node
-// stopped, or an older version made them. It looks every 30 s. ON_DEMAND views refresh
-// only on request.
+// since the last refresh, and builds the derived tables that follow the writes if their
+// build did not end. Those of an earlier version have no rows to read before they are built
+// again, so it does that for ON_DEMAND views too, which otherwise refresh only on request.
 //
-// Only one node does this, the one that can record that it did: the leader of shard 0. A
-// new one begins at once.
+// It looks every 30 s, and every second while a node runs an earlier version. Only one node
+// does this, the one that can record that it did: the leader of shard 0. A new one begins at
+// once.
 type mvScheduler struct {
 	srv      *GRPCServer
 	interval time.Duration
@@ -62,12 +63,11 @@ func (m *mvScheduler) loop(ctx context.Context) {
 			return
 		case <-timer.C:
 		}
-		if m.leads() {
-			timer.Reset(m.interval)
-			refreshes.Go(func() { m.srv.learnUpgraded(ctx) })
-		} else {
+		if !m.leads() || !m.srv.learnUpgraded(ctx) {
 			timer.Reset(soon)
+			continue
 		}
+		timer.Reset(m.interval)
 		for _, refresh := range m.due() {
 			refreshes.Go(func() { refresh(ctx) })
 		}
@@ -82,26 +82,26 @@ func (m *mvScheduler) due() (refreshes []func(ctx context.Context)) {
 	if !m.leads() {
 		return nil
 	}
-	rebuild := func(name string) {
-		refreshes = append(refreshes, func(ctx context.Context) { _, _ = m.srv.rebuild(ctx, name) })
+	add := func(name string, refresh func(ctx context.Context, name string) (int64, error)) {
+		refreshes = append(refreshes, func(ctx context.Context) { _, _ = refresh(ctx, name) })
 	}
 	now := time.Now().Unix()
 	for _, mv := range m.srv.cat.ListViews("") {
-		d := mv.Derivation
+		d, mode := mv.Derivation, mv.RefreshPolicy.Mode
+		timed := mode == types.RefreshModeScheduled || mode == types.RefreshModeFast
 		switch {
 		case mv.Status == types.MVStatusPaused:
-		case mv.RefreshPolicy.Mode == types.RefreshModeEager && d.Built < max(d.Generation, 1):
-			rebuild(mv.Name)
-		case !dueForRefreshUnix(mv, now):
-		case mv.RefreshPolicy.Mode == types.RefreshModeScheduled:
-			rebuild(mv.Name)
-		case mv.RefreshPolicy.Mode == types.RefreshModeFast: // incremental, from the changelog
-			refreshes = append(refreshes, func(ctx context.Context) { _, _ = m.srv.refreshFast(ctx, mv.Name) })
+		case d.Created == 0, mode == types.RefreshModeEager && d.Built < d.Generation, timed && dueForRefreshUnix(mv, now):
+			if mode == types.RefreshModeFast { // incremental, from the changelog
+				add(mv.Name, m.srv.refreshFast)
+			} else {
+				add(mv.Name, m.srv.rebuild)
+			}
 		}
 	}
 	for _, gi := range m.srv.cat.ListGlobalIndexes("") {
-		if d := gi.Derivation; !gi.Paused && d.Built < max(d.Generation, 1) {
-			rebuild(gi.Name)
+		if d := gi.Derivation; !gi.Paused && (d.Created == 0 || d.Built < d.Generation) {
+			add(gi.Name, m.srv.rebuild)
 		}
 	}
 	return refreshes

@@ -169,11 +169,6 @@ func (c *Catalog) StartRebuild(name string) (*derived.Table, error) {
 	}
 	defer c.mu.Unlock()
 	generation := c.next()
-	start := func(d *types.Derivation) {
-		if d.Generation = generation; d.Created == 0 {
-			d.Created = generation // of an older version
-		}
-	}
 	commit := func(key []byte, descriptor any) error {
 		raw, err := json.Marshal(descriptor)
 		if err != nil {
@@ -187,7 +182,7 @@ func (c *Catalog) StartRebuild(name string) (*derived.Table, error) {
 		return c.commit(b, generation)
 	}
 	if mv, ok := c.views[name]; ok {
-		start(&mv.Derivation)
+		mv.Derivation.Generation = generation
 		if mv.Status != types.MVStatusPaused {
 			mv.Status = types.MVStatusBuilding
 		}
@@ -201,7 +196,7 @@ func (c *Catalog) StartRebuild(name string) (*derived.Table, error) {
 	if !ok {
 		return nil, types.ErrTableNotFound
 	}
-	start(&gi.Derivation)
+	gi.Derivation.Generation = generation
 	if !gi.Paused {
 		gi.Status = types.GlobalIndexStatusBuilding
 	}
@@ -226,7 +221,9 @@ func (c *Catalog) EndRebuild(t *derived.Table, failed error) error {
 			}
 		}
 		if failed == nil {
-			d.Built = t.Generation
+			if d.Built = t.Generation; d.Created == 0 {
+				d.Created = t.Generation
+			}
 		}
 		return nil
 	}

@@ -77,6 +77,11 @@ func KeyDroppedTable(name string) []byte { return []byte(pInternal + "dropped/" 
 // of a node must have reached before that node writes rows to the shard.
 func KeyCatalogKnown() []byte { return []byte(pInternal + "catalog-known") }
 
+// Format is what tells the nodes apart by what they write. One that does not give it runs an
+// earlier version: it does not write the rows of views and global indexes together with those
+// of their tables, and does not know ordered sort keys.
+const Format = 2
+
 // KeyUpgraded returns the key, in the store of the catalog, that says that every node runs
 // a version that knows the sort keys of ordered tables (see types.KeySchema), and whose
 // writes change views and global indexes.
