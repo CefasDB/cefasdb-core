@@ -11,7 +11,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/CefasDb/cefasdb/internal/cluster"
 	"github.com/CefasDb/cefasdb/internal/placement"
+	"github.com/CefasDb/cefasdb/internal/server"
 	cefaspb "github.com/CefasDb/cefasdb/pkg/protocol"
 )
 
@@ -487,5 +489,75 @@ func TestBatchWritesDuringSplits(t *testing.T) {
 	}
 	if got := node.mustSQL(t, "SELECT COUNT(*) FROM events ALLOW SCAN"); got.affected != want {
 		t.Errorf("%d rows, want %d", got.affected, want)
+	}
+}
+
+// TestSplitOfItemsThatNobodyCanPut splits a table with items that no client could put as
+// they are: a counter changes only with AtomicUpdate, and a TTL must be a number.
+func TestSplitOfItemsThatNobodyCanPut(t *testing.T) {
+	c := newReplicatedCluster(t, 1)
+	c.createTable(t, &cefaspb.TableDescriptor{
+		Name: "events", KeySchema: &cefaspb.KeySchema{Pk: "id"},
+		AttributeDefinitions: []*cefaspb.AttributeDefinition{{Name: "hits", Type: "COUNTER"}},
+	})
+	ctx := context.Background()
+	anywhere := func(what string, do func(*multiRaftServerNode) error) {
+		t.Helper()
+		var err error
+		for deadline := time.Now().Add(20 * time.Second); time.Now().Before(deadline); time.Sleep(5 * time.Millisecond) {
+			for _, node := range c.nodes {
+				if err = do(node); err == nil {
+					return
+				}
+				if !notNow(err) {
+					t.Fatalf("%s on %s: %v", what, node.id, err)
+				}
+			}
+		}
+		t.Fatalf("%s: %v", what, err)
+	}
+	hit := func(id string) {
+		anywhere("count", func(n *multiRaftServerNode) error {
+			_, err := server.NewAtomicServer(n.server).AtomicUpdate(ctx, &cefaspb.AtomicUpdateRequest{Table: "events", Key: itemKey(id), Actions: []*cefaspb.AtomicAction{{
+				Kind: cefaspb.AtomicActionKind_ATOMIC_INCR_RETURN, Attribute: "hits", Value: &cefaspb.AttributeValue{Value: &cefaspb.AttributeValue_N{N: "1"}},
+			}}})
+			return err
+		})
+	}
+	const items = 20
+	for i := range items {
+		id := fmt.Sprintf("u%d", i)
+		anywhere("put", func(n *multiRaftServerNode) error {
+			_, err := n.server.PutItem(ctx, &cefaspb.PutItemRequest{Table: "events", Item: pbItem{"id": pbString(id), "until": pbString("tomorrow")}})
+			return err
+		})
+		hit(id)
+	}
+	anywhere("enable TTL", func(n *multiRaftServerNode) error {
+		_, err := n.server.UpdateTimeToLive(ctx, &cefaspb.UpdateTimeToLiveRequest{TableName: "events", TimeToLiveSpecification: &cefaspb.TimeToLiveSpecification{Enabled: true, AttributeName: "until"}})
+		return err
+	})
+	c.change(t, "split", 1)
+	moved := 0
+	for i := range items {
+		id := fmt.Sprintf("u%d", i)
+		if err := c.nodes[0].manager.Route(ctx, []byte(id), func(sh *cluster.Shard) error {
+			if sh.ID == 2 {
+				moved++
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		anywhere("read", func(n *multiRaftServerNode) error {
+			got, err := n.server.GetItem(ctx, &cefaspb.GetItemRequest{Table: "events", Key: itemKey(id), Consistency: cefaspb.Consistency_CONSISTENCY_STRONG})
+			if err == nil && (got.GetItem()["until"].GetS() != "tomorrow" || got.GetItem()["hits"].GetN() != "1") {
+				err = fmt.Errorf("%s is %v", id, got.GetItem())
+			}
+			return err
+		})
+	}
+	if moved == 0 || moved == items {
+		t.Errorf("%d of %d items moved", moved, items)
 	}
 }
