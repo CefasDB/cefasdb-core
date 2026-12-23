@@ -82,12 +82,15 @@ func (s *stale) take() (keys [][]byte, clock uint64, all bool) {
 func (c *Catalog) remember(key []byte) { c.stale.again([][]byte{key}, 0) }
 
 // lockToChange locks the catalog for a change of a descriptor. A new leader may still
-// have to apply changes that the leader before it made: they come first.
+// have to apply changes that the leader before it made: they come first. If another node
+// leads in between, commit fails.
 func (c *Catalog) lockToChange() error {
-	if err := c.db.LeaderRead(); err != nil {
+	term, err := c.db.LeadTerm()
+	if err != nil {
 		return err
 	}
 	c.lock()
+	c.term = term
 	return nil
 }
 
@@ -161,13 +164,13 @@ func decodeClock(raw []byte) uint64 {
 // next returns the clock of the next change. The caller holds the lock.
 func (c *Catalog) next() uint64 { return max(uint64(time.Now().UnixNano()), c.clock+1) }
 
-// commit commits a change of tables, views or global indexes. The caller holds the lock,
-// and has what the catalog knows follow.
+// commit commits a change of tables, views or global indexes. The caller has called
+// lockToChange, and has what the catalog knows follow.
 func (c *Catalog) commit(b *pebbledb.Batch, clock uint64) error {
 	if err := b.Set(storage.KeyCatalogClock(), binary.BigEndian.AppendUint64(nil, clock), nil); err != nil {
 		return err
 	}
-	if err := c.db.CommitBatch(b); err != nil {
+	if err := c.db.CommitInTerm(b, c.term); err != nil {
 		return err
 	}
 	c.clock = max(c.clock, clock)

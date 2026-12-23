@@ -264,6 +264,9 @@ func (r *Reaper) sweepTable(ctx context.Context, td types.TableDescriptor, now t
 		if errors.Is(err, ErrRangeBusy) || errors.Is(err, ErrNotOwner) {
 			continue // a row is on its way to another shard, which will expire it
 		}
+		if errors.Is(err, types.ErrTableNotFound) {
+			return nil // it was dropped just now
+		}
 		if err != nil {
 			return err
 		}

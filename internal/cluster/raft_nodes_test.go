@@ -472,6 +472,59 @@ func TestHandoverNodeDies(t *testing.T) {
 	}
 }
 
+// TestDropAfterTheSealOnAnotherNode: the node that moves the rows stops right after the old
+// shard has given them away. The one that leads the shards then does not know that, when it
+// drops the table and creates it again.
+func TestDropAfterTheSealOnAnotherNode(t *testing.T) {
+	for _, mv := range movers() {
+		t.Run(mv.name, func(t *testing.T) {
+			t.Parallel()
+			c := openRaftNodes(t, 3, 2, 0)
+			c.waitHints(t)
+			rows := newTestRows(t, "events", c.nodes...)
+			rows.change(t, 1)
+			to := c.startChange(t, mv, 1)
+			stop := errors.New("stopped by the test")
+			c.nodes[0].testStep = func(step string) error {
+				if step == "sealed" {
+					return stop
+				}
+				return nil
+			}
+			eventually(t, "the seal", func() error {
+				c.lead(t, 0, 0, 1)
+				if _, err := mv.finalize(c.nodes[0], 1, to, 0); !errors.Is(err, stop) {
+					return err
+				}
+				return nil
+			})
+			c.stop(t, 0)
+			next := c.nodes[1]
+			rows.nodes = c.nodes[1:]
+			c.lead(t, 1, 0, 1, to)
+			before := next.RoutingEpoch()
+			eventually(t, "the record of the old shard", func() error {
+				if sh, _ := next.Shard(1); sh.Storage.Ownership().Epoch() <= before {
+					return errors.New("not yet")
+				}
+				return nil
+			})
+			if err := rows.recreate(next); err != nil {
+				t.Fatal(err)
+			}
+			rows.check(t, "after the new table")
+			rows.change(t, 2)
+			rows.check(t, "after more writes")
+			c.onLeader(t, "finish the change", func(m *Manager) error {
+				_, err := mv.finalize(m, 1, to, 0)
+				return err
+			})
+			rows.check(t, "after the end of the change")
+			rows.checkStores(t, "after the end of the change")
+		})
+	}
+}
+
 // TestShard0Behind serves requests on a node whose replica of shard 0 gets nothing
 // any more, so it hears of a move only from the shard that gives the rows away.
 func TestShard0Behind(t *testing.T) {

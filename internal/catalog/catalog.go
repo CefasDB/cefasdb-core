@@ -8,6 +8,7 @@
 package catalog
 
 import (
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -38,9 +39,11 @@ type Catalog struct {
 	serviceLevels map[string]types.ServiceLevelDescriptor
 	globalIndexes map[string]types.GlobalIndexDescriptor
 	clock         uint64 // the catalog has every change up to here
+	term          uint64 // in which this node leads, for the change in progress
 
 	stale          stale
 	derived        atomic.Pointer[derivedTables] // nil after a change of a descriptor
+	asked          atomic.Pointer[derivedTables] // the last ones that anybody got
 	derivedCreated []func(name string)
 
 	slUpdateMu        sync.RWMutex
@@ -550,17 +553,32 @@ func (c *Catalog) Drop(name string) error { return c.drop(name, false) }
 // until RowsCleared.
 func (c *Catalog) DropSharded(name string) error { return c.drop(name, true) }
 
-// RowsLeft reports whether other shards may have rows of a dropped table with this name.
-func (c *Catalog) RowsLeft(name string) (bool, error) {
-	_, err := c.db.Get(storage.KeyDroppedTable(name))
+// RowsLeft says whether other shards may have rows of a dropped table with this name: then
+// drop is what the clock of the catalog was at the last drop, and otherwise it is 0.
+func (c *Catalog) RowsLeft(name string) (drop uint64, err error) {
+	raw, err := c.db.Get(storage.KeyDroppedTable(name))
 	if errors.Is(err, pebble.ErrNotFound) {
-		return false, nil
+		return 0, nil
 	}
-	return err == nil, err
+	return decodeClock(raw), err
 }
 
-// RowsCleared says that no shard has rows of a dropped table any more.
-func (c *Catalog) RowsCleared(name string) error { return c.db.Delete(storage.KeyDroppedTable(name)) }
+// RowsCleared says that no shard has rows from before a drop any more.
+func (c *Catalog) RowsCleared(name string, drop uint64) error {
+	if err := c.lockToChange(); err != nil {
+		return err
+	}
+	defer c.mu.Unlock()
+	if last, err := c.RowsLeft(name); err != nil || last != drop {
+		return err
+	}
+	b := c.db.Batch()
+	defer b.Close()
+	if err := b.Delete(storage.KeyDroppedTable(name), nil); err != nil {
+		return err
+	}
+	return c.db.CommitInTerm(b, c.term)
+}
 
 func (c *Catalog) drop(name string, sharded bool) error {
 	if err := c.lockToChange(); err != nil {
@@ -602,12 +620,13 @@ func (c *Catalog) drop(name string, sharded bool) error {
 	if err := b.Delete(storage.KeyCatalog(name), nil); err != nil {
 		return fmt.Errorf("delete descriptor: %w", err)
 	}
+	now := c.next()
 	if sharded {
-		if err := b.Set(storage.KeyDroppedTable(name), nil, nil); err != nil {
+		if err := b.Set(storage.KeyDroppedTable(name), binary.BigEndian.AppendUint64(nil, now), nil); err != nil {
 			return fmt.Errorf("batch dropped table: %w", err)
 		}
 	}
-	if err := c.commit(b, c.next()); err != nil {
+	if err := c.commit(b, now); err != nil {
 		return fmt.Errorf("drop table: %w", err)
 	}
 	delete(c.tables, name)
@@ -631,11 +650,13 @@ func (c *Catalog) TableRangeShared(name string) bool {
 	return c.tableRangeSharedLocked(name)
 }
 
-func (c *Catalog) tableRangeSharedLocked(name string) bool {
+func (c *Catalog) tableRangeSharedLocked(name string) bool { return rangeShared(c.tables, name) }
+
+func rangeShared[D any](tables map[string]D, name string) bool {
 	if !pebble.TableNameSafe(name) {
 		return true
 	}
-	for other := range c.tables {
+	for other := range tables {
 		if other == name {
 			continue
 		}

@@ -182,15 +182,8 @@ func (s *GRPCServer) buildNew(name string) {
 // changeParts does for every shard what follows from a change of the catalog. It ends with
 // the first error.
 func (c *core) changeParts(ctx context.Context, change cefaspb.ChangePartRequest_Change, table string, clock uint64) (rows int64, err error) {
-	req := func(shard uint32) *cefaspb.ChangePartRequest {
-		return &cefaspb.ChangePartRequest{ShardId: shard, Change: change, Table: table, Clock: clock}
-	}
-	if c.manager == nil {
-		return c.changeHere(ctx, c.db, nil, req(0))
-	}
 	var sum atomic.Int64
-	err = c.manager.EachPart(ctx, true, func(ctx context.Context, sh *cluster.Shard, part pebble.Part) error {
-		n, err := c.changePart(ctx, sh, part, req(sh.ID))
+	err = c.eachPart(ctx, change, table, clock, func(n int64, err error) error {
 		if err == nil {
 			sum.Add(n)
 		}
@@ -204,17 +197,28 @@ func (c *core) changeParts(ctx context.Context, change cefaspb.ChangePartRequest
 func (c *core) tellParts(ctx context.Context, change cefaspb.ChangePartRequest_Change, table string, clock uint64) error {
 	var mu sync.Mutex
 	var failed []error
-	err := c.manager.EachPart(ctx, true, func(ctx context.Context, sh *cluster.Shard, part pebble.Part) error {
-		_, err := c.changePart(ctx, sh, part, &cefaspb.ChangePartRequest{ShardId: sh.ID, Change: change, Table: table, Clock: clock})
-		if err != nil && !cluster.Moving(err) {
-			mu.Lock()
-			defer mu.Unlock()
-			failed = append(failed, err)
-			err = nil
+	err := c.eachPart(ctx, change, table, clock, func(_ int64, err error) error {
+		if err == nil || cluster.Moving(err) {
+			return err
 		}
-		return err
+		mu.Lock()
+		defer mu.Unlock()
+		failed = append(failed, err)
+		return nil
 	})
 	return errors.Join(append(failed, err)...)
+}
+
+func (c *core) eachPart(ctx context.Context, change cefaspb.ChangePartRequest_Change, table string, clock uint64, done func(rows int64, err error) error) error {
+	req := func(shard uint32) *cefaspb.ChangePartRequest {
+		return &cefaspb.ChangePartRequest{ShardId: shard, Change: change, Table: table, Clock: clock}
+	}
+	if c.manager == nil {
+		return done(c.changeHere(ctx, c.db, nil, req(0)))
+	}
+	return c.manager.EachPart(ctx, true, func(ctx context.Context, sh *cluster.Shard, part pebble.Part) error {
+		return done(c.changePart(ctx, sh, part, req(sh.ID)))
+	})
 }
 
 // leaderWait is how long a change waits for a shard to have a leader.
@@ -308,7 +312,7 @@ func (c *core) changeHere(ctx context.Context, db *pebble.DB, part *pebble.Part,
 		if err := c.catalogReaches(ctx, req.GetClock()); err != nil {
 			return 0, err
 		}
-		return 0, db.ClearDropped(name, func() bool { return c.cat.HasTable(name) || c.cat.TableRangeShared(name) })
+		return 0, partOf(db, part).ClearDropped(name, func() bool { return c.cat.InUse(name) })
 	}
 	return 0, status.Errorf(codes.Unimplemented, "change %v", req.GetChange())
 }

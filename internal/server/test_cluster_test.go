@@ -108,6 +108,19 @@ func (c *testCluster) start(t *testing.T, node *multiRaftServerNode) {
 	}
 }
 
+// stores returns the stores of a node.
+func (c *testCluster) stores(node *multiRaftServerNode) (stores []*pebble.DB) {
+	if node.manager == nil {
+		return []*pebble.DB{c.db}
+	}
+	for _, sh := range node.manager.Shards() {
+		if sh.HasReplica() {
+			stores = append(stores, sh.Storage)
+		}
+	}
+	return stores
+}
+
 // moveLead gives a random shard another leader.
 func (c *testCluster) moveLead(t *testing.T, random int) {
 	t.Helper()

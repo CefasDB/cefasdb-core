@@ -354,14 +354,87 @@ func (r *testRows) change(t *testing.T, version int) {
 	}
 }
 
+// recreate drops the table and creates it again, as a server that leads shard 0 does.
+func (r *testRows) recreate(m *Manager) error {
+	defer m.LockTables()()
+	shard0, _ := m.Shard(0)
+	cat, err := catalog.New(shard0.Storage)
+	if err != nil {
+		return err
+	}
+	if err := cat.DropSharded(r.td.Name); err != nil {
+		return err
+	}
+	r.mu.Lock()
+	for id := range r.versions {
+		r.versions[id] = 0
+	}
+	r.mu.Unlock()
+	err = m.EachPart(context.Background(), true, func(_ context.Context, sh *Shard, part pebble.Part) error {
+		return sh.Storage.Part(part).ClearDropped(r.td.Name, func() bool { return false })
+	})
+	if err != nil {
+		return fmt.Errorf("delete the rows: %w", err)
+	}
+	return cat.Create(r.td)
+}
+
+var handoverSteps = []string{phaseCopying, "some copied", "held", phaseCopied, phaseVerified, phasePublishing, "granted", "sealed", phasePublished, phaseCleanup, phaseDone}
+
+// TestDropDuringAHandover drops a table at each step of a handover, and creates it again
+// as it was. The new table must have no row of the old one, on no shard.
+func TestDropDuringAHandover(t *testing.T) {
+	for _, mv := range movers() {
+		for _, step := range handoverSteps {
+			for _, from := range []uint32{0, 1} {
+				t.Run(fmt.Sprintf("%s/%s/shard %d", mv.name, step, from), func(t *testing.T) {
+					t.Parallel()
+					m := openShards(t, 2)
+					rows := newTestRows(t, "events", m)
+					rows.change(t, 1)
+					plan, to := mv.start(t, m, from)
+					rows.change(t, 2)
+					recreated, began := make(chan error, 1), false
+					m.testStep = func(at string) error {
+						if at == step && !began {
+							began = true
+							go func() { recreated <- rows.recreate(m) }()
+						}
+						if began && at != "held" && at != "granted" && at != "sealed" { // when nobody can change a table
+							recreated <- <-recreated
+						}
+						if at == phaseCopied {
+							rows.change(t, 3) // so that there is something to copy later
+						}
+						return nil
+					}
+					if _, err := mv.finalize(m, from, to, plan.AfterEpoch); err != nil {
+						t.Fatal(err)
+					}
+					if !began {
+						t.Fatal("there was no such step")
+					}
+					if err := <-recreated; err != nil {
+						t.Fatal(err)
+					}
+					rows.check(t, "after the handover")
+					rows.checkStores(t, "after the handover")
+					rows.change(t, 4)
+					rows.check(t, "after the handover and more writes")
+					rows.checkStores(t, "after the handover and more writes")
+				})
+			}
+		}
+	}
+}
+
 // TestHandoverStopsAnywhere stops a handover once at each step, then finishes it or
 // gives it up, in the same process or after a restart. The rows must be right at
 // every moment, also those written meanwhile.
 func TestHandoverStopsAnywhere(t *testing.T) {
-	steps := []string{phaseCopying, "some copied", "held", phaseCopied, phaseVerified, phasePublishing, "granted", "sealed", phasePublished, phaseCleanup, phaseDone}
-	turningPoint := slices.Index(steps, "sealed")
+	turningPoint := slices.Index(handoverSteps, "sealed")
 	for _, mv := range movers() {
-		for i, step := range steps {
+		for i, step := range handoverSteps {
 			for _, from := range []uint32{0, 1} {
 				for _, restart := range []bool{false, true} {
 					for _, giveUp := range []bool{false, true} {

@@ -27,8 +27,8 @@ import (
 // DerivedTables knows the derived tables of the catalog.
 type DerivedTables interface {
 	// DerivedFrom returns those that follow the writes of a table, and the table as it is
-	// now, or nil if the catalog does not have it. It is cheap. It fails if the table is a
-	// derived one itself, since nobody else writes its rows, or if it now has other keys.
+	// now. It is cheap. It fails if there is no such table, or now one with other keys, or
+	// if it is a derived one itself, since nobody else writes its rows.
 	DerivedFrom(table string, keys types.KeySchema) (*types.TableDescriptor, []*derived.Table, error)
 	// Clock returns a number that grows with every change of the catalog. DerivedFrom
 	// already knows the changes up to it. It is cheap too.
@@ -67,36 +67,56 @@ func (d *DB) noteCatalog(term uint64) (noted bool, err error) {
 	if from == nil || d.repl == nil {
 		return true, nil
 	}
-	clock := (*from).Clock()
-	has := func() bool {
+	has := func() (clock uint64, ok bool) {
+		clock = (*from).Clock()
 		n := d.derive.noted.Load()
-		return n != nil && n.term == term && n.clock >= clock
+		return clock, n != nil && *n == notedClock{term, clock}
 	}
-	if has() {
+	if _, ok := has(); ok {
 		return true, nil
+	}
+	if err := d.waitForCatalog(*from); err != nil {
+		return false, err
 	}
 	d.derive.noting.Lock()
 	defer d.derive.noting.Unlock()
-	if has() {
+	clock, ok := has()
+	if ok {
 		return false, nil
 	}
-	need, err := d.notedClock()
-	if err != nil {
+	switch need, err := d.notedClock(); {
+	case err != nil:
 		return false, err
-	}
-	for until := time.Now().Add(catalogWait); clock < need; clock = (*from).Clock() {
-		if time.Now().After(until) {
-			return false, fmt.Errorf("%w: it has change %d, and earlier writes of this shard knew change %d", ErrCatalogBehind, clock, need)
-		}
-		time.Sleep(5 * time.Millisecond)
-	}
-	if clock > need {
+	case clock < need:
+		return false, catalogBehind(clock, need)
+	case clock > need:
 		if err := d.SetInTerm(storage.KeyCatalogKnown(), binary.BigEndian.AppendUint64(nil, clock), term); err != nil {
 			return false, err
 		}
 	}
 	d.derive.noted.Store(&notedClock{term, clock})
 	return false, nil
+}
+
+func catalogBehind(clock, need uint64) error {
+	return fmt.Errorf("%w: it has change %d, and earlier writes of this shard knew change %d", ErrCatalogBehind, clock, need)
+}
+
+// waitForCatalog waits until the catalog has what the log of the shard says. In a term
+// this is over with the first write.
+func (d *DB) waitForCatalog(from DerivedTables) error {
+	need, err := d.notedClock()
+	if err != nil {
+		return err
+	}
+	for until := time.Now().Add(catalogWait); ; time.Sleep(5 * time.Millisecond) {
+		switch clock := from.Clock(); {
+		case clock >= need:
+			return nil
+		case time.Now().After(until):
+			return catalogBehind(clock, need)
+		}
+	}
 }
 
 func (d *DB) notedClock() (uint64, error) {
@@ -116,7 +136,7 @@ func (d *DB) notedClock() (uint64, error) {
 // NoteCatalog makes every later leader of the shard, which this node leads, know at least
 // the catalog that this one knows before it writes rows.
 func (d *DB) NoteCatalog() error {
-	term, err := d.leadTerm()
+	term, err := d.LeadTerm()
 	if err == nil {
 		_, err = d.noteCatalog(term)
 	}
@@ -134,25 +154,24 @@ func (w *rowWrite) follow(td types.TableDescriptor) error {
 	}
 	for {
 		now, tables, err := (*from).DerivedFrom(td.Name, td.KeySchema)
-		if err != nil {
-			return err
-		}
 		if noted, err := w.d.noteCatalog(w.term); err != nil {
 			return err
 		} else if !noted {
 			continue
 		}
-		if w.derived = tables; now != nil {
-			w.table = *now
+		if err != nil {
+			return err
 		}
+		w.table, w.derived = *now, tables
 		return nil
 	}
 }
 
-// leadTerm returns the term in which this node leads the shard, once it has applied what
-// earlier leaders wrote. A write that depends on what it read since then must check
-// stillLeads before its commit: in between, another leader can have changed that.
-func (d *DB) leadTerm() (uint64, error) {
+// LeadTerm returns the term in which this node leads the shard, once it has applied what
+// earlier leaders wrote. A write that depends on what it read since then must commit with
+// CommitInTerm: in between, another leader can have changed that. It is 0 without a
+// replicator.
+func (d *DB) LeadTerm() (uint64, error) {
 	if err := d.LeaderRead(); err != nil {
 		return 0, err
 	}
@@ -184,11 +203,10 @@ type rowWrite struct {
 
 // lockRow locks a row for a write, which must unlock it. All that it reads in between is
 // current. The table and its derived tables are those of a catalog that the write finds when
-// it has the lock, so the first build of a derived table can wait for the writes that do not
-// know it.
+// it has the lock. So who waits for the writes in progress after a change of the catalog,
+// as for the first build of a derived table, knows that the others follow the change.
 func (d *DB) lockRow(td types.TableDescriptor, key []byte) (w rowWrite, err error) {
-	w.d = d
-	if w.term, err = d.leadTerm(); err != nil {
+	if w, err = d.beginWrite(); err != nil {
 		return w, err
 	}
 	w.guard = d.lockPrimaryKey(key)
@@ -200,13 +218,22 @@ func (d *DB) lockRow(td types.TableDescriptor, key []byte) (w rowWrite, err erro
 
 // lockRows is lockRow for several rows.
 func (d *DB) lockRows(td types.TableDescriptor, keys [][]byte) (w rowWrite, err error) {
-	w.d = d
-	if w.term, err = d.leadTerm(); err != nil {
+	if w, err = d.beginWrite(); err != nil {
 		return w, err
 	}
 	w.rows = d.lockPrimaryKeys(keys)
 	if err = w.follow(td); err != nil {
 		w.unlock()
+	}
+	return w, err
+}
+
+// beginWrite does what a new leader may have to wait for, before the write keeps others
+// waiting.
+func (d *DB) beginWrite() (w rowWrite, err error) {
+	w.d = d
+	if w.term, err = d.LeadTerm(); err == nil {
+		_, err = d.noteCatalog(w.term)
 	}
 	return w, err
 }
@@ -247,7 +274,7 @@ func (w *rowWrite) commit(b *pebbledb.Batch) error {
 			return err
 		}
 	}
-	return w.d.commitInTerm(b, w.term)
+	return w.d.CommitInTerm(b, w.term)
 }
 
 // WriteDerived changes rows of tables that do not follow the writes of their base table.
@@ -255,7 +282,7 @@ func (d *DB) WriteDerived(ops []derived.Op) error {
 	if len(ops) == 0 {
 		return nil
 	}
-	term, err := d.leadTerm()
+	term, err := d.LeadTerm()
 	if err != nil {
 		return err
 	}
@@ -265,11 +292,12 @@ func (d *DB) WriteDerived(ops []derived.Op) error {
 	if err := d.applyDerived(b, ops); err != nil {
 		return err
 	}
-	return d.commitInTerm(b, term)
+	return d.CommitInTerm(b, term)
 }
 
-// commitInTerm is CommitBatch for what depends on what this node read in a term.
-func (d *DB) commitInTerm(b *pebbledb.Batch, term uint64) error {
+// CommitInTerm is CommitBatch for what depends on what this node read in a term: see
+// LeadTerm.
+func (d *DB) CommitInTerm(b *pebbledb.Batch, term uint64) error {
 	if err := d.stillLeads(term); err != nil {
 		return err
 	}
@@ -531,7 +559,7 @@ type derivedJob struct {
 func (r PartReader) BuildDerived(ctx context.Context, t *derived.Table) (rows int64, err error) {
 	d := r.db
 	defer d.derive.builds.lockAll([][]byte{[]byte(t.Name)})()
-	term, err := d.leadTerm()
+	term, err := d.LeadTerm()
 	if err != nil {
 		return 0, err
 	}
@@ -675,7 +703,7 @@ func (j derivedJob) some(page []baseRow) (rows int64, again []baseRow, err error
 		err = b.Set(storage.BasedOnKey, basedOn, nil)
 	}
 	if err == nil {
-		err = d.commitInTerm(b, j.term)
+		err = d.CommitInTerm(b, j.term)
 	}
 	return rows, again, err
 }
@@ -696,7 +724,7 @@ func (j derivedJob) sweep(ctx context.Context, want *Part) error {
 		if err := b.DeleteRange(lower, upper, nil); err != nil {
 			return err
 		}
-		if err := d.commitInTerm(b, j.term); err != nil {
+		if err := d.CommitInTerm(b, j.term); err != nil {
 			return err
 		}
 	}
@@ -719,7 +747,7 @@ func (j derivedJob) sweep(ctx context.Context, want *Part) error {
 // ForgetDerived removes the rows of a dropped table that were made before a time of the
 // catalog's clock. This node leads the shard and knows of the drop.
 func (d *DB) ForgetDerived(ctx context.Context, name string, before uint64) error {
-	term, err := d.leadTerm()
+	term, err := d.LeadTerm()
 	if err != nil {
 		return err
 	}
@@ -743,33 +771,45 @@ func totalOf(table string) func(addend []byte) []byte {
 	}
 }
 
-// ClearDropped deletes the rows of a dropped table, unless exists says that this node knows
-// a table with this name again.
-func (d *DB) ClearDropped(table string, exists func() bool) error {
-	term, err := d.leadTerm()
+// ClearDropped deletes the rows of a dropped table, unless used says that a write of this
+// node can know a table with this name again. This node leads the shard and knows of the
+// drop. used must not wait for the catalog, which can wait for a commit here.
+//
+// The part is what the caller takes the shard to have. If another one has some of it, that
+// one must delete these rows: a split leaves it those that it copied before the drop.
+func (r PartReader) ClearDropped(table string, used func() bool) error {
+	d := r.db
+	term, err := d.LeadTerm()
 	if err != nil {
 		return err
 	}
-	// If an earlier leader wrote rows of a new table, this node knows that table now.
+	// If an earlier leader wrote rows of a new table, this node knows that table now. And
+	// the later ones know of the drop.
 	if _, err := d.noteCatalog(term); err != nil {
 		return err
 	}
-	if has, err := d.TableHasData(table); err != nil || !has {
-		return err
-	}
+	d.waitForWrites() // some may not know of the drop
 	lower, upper := storage.PrefixTable(table)
 	b := d.Batch()
 	defer b.Close()
 	if err := b.DeleteRange(lower, upper, nil); err != nil {
 		return err
 	}
-	// And the writes of this node know it before they get here.
+	// The writes of a new table get here only after they know it.
 	d.gate.Lock()
 	defer d.gate.Unlock()
-	switch {
-	case exists():
-		return nil
-	case d.repl == nil:
+	if err := d.checkClear(r.part); err != nil || used() {
+		return err
+	}
+	if has, err := d.TableHasData(table); err != nil || !has {
+		return err
+	}
+	for _, w := range d.gate.watches {
+		if err := w.add(b.Repr()); err != nil {
+			return err
+		}
+	}
+	if d.repl == nil {
 		return d.commitLocal(b)
 	}
 	return d.replicateInTerm(b, term)
@@ -870,5 +910,5 @@ func (d *DB) sweepOnce(term uint64, keys, locks [][]byte, gone func(storage.Deri
 	if err := rows.addTo(b); err != nil {
 		return err
 	}
-	return d.commitInTerm(b, term)
+	return d.CommitInTerm(b, term)
 }

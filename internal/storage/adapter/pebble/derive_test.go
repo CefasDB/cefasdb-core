@@ -26,6 +26,7 @@ type testCatalog struct {
 	tables []*derived.Table
 	asked  func()                 // called for each write
 	table  *types.TableDescriptor // that writes ask for, if they do not know it as it is
+	gone   bool                   // there is no table
 }
 
 func (c *testCatalog) set(clock uint64, tables ...*derived.Table) {
@@ -34,13 +35,25 @@ func (c *testCatalog) set(clock uint64, tables ...*derived.Table) {
 	c.clock, c.tables = clock, tables
 }
 
-func (c *testCatalog) DerivedFrom(string, types.KeySchema) (*types.TableDescriptor, []*derived.Table, error) {
+func (c *testCatalog) DerivedFrom(name string, keys types.KeySchema) (*types.TableDescriptor, []*derived.Table, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.asked != nil {
 		c.asked()
 	}
-	return c.table, c.tables, nil
+	switch {
+	case c.gone:
+		return nil, nil, types.ErrTableNotFound
+	case c.table != nil:
+		return c.table, c.tables, nil
+	}
+	return &types.TableDescriptor{Name: name, KeySchema: keys}, c.tables, nil
+}
+
+func (c *testCatalog) drop(clock uint64) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.clock, c.gone = clock, true
 }
 
 func (c *testCatalog) Clock() uint64 {
@@ -398,6 +411,240 @@ func TestNewLeaderWaitsForItsCatalog(t *testing.T) {
 	}
 }
 
+// TestWaitForTheCatalogStopsNobodyElse writes several times on a leader whose catalog stays
+// behind. Each write waits as long as the first, not one after the other, and none keeps
+// its row locked meanwhile: all shards of a server share these locks.
+func TestWaitForTheCatalogStopsNobodyElse(t *testing.T) {
+	t.Parallel()
+	db, cat := openDeriving(t)
+	other := openChangeLogTestDB(t)
+	leader := lead(db, 1)
+	cat.set(5)
+	putEvents(t, db, event("a", "o", "1"))
+	cat.set(4)
+	leader.term.Store(2)
+	start := time.Now()
+	const writes = 4
+	errs := make(chan error, writes)
+	for range writes {
+		go func() { errs <- db.PutItemWith(eventsTable, event("a", "o", "2"), PutOptions{}) }()
+	}
+	time.Sleep(100 * time.Millisecond)
+	putEvents(t, other, event("a", "o", "1"))
+	if took := time.Since(start); took > catalogWait/2 {
+		t.Errorf("a write of another shard took %v", took)
+	}
+	for range writes {
+		if err := <-errs; !errors.Is(err, ErrCatalogBehind) {
+			t.Errorf("error %v, want ErrCatalogBehind", err)
+		}
+	}
+	if took := time.Since(start); took < catalogWait || took > 3*catalogWait/2 {
+		t.Errorf("%d writes at the same time waited %v, want %v", writes, took, catalogWait)
+	}
+}
+
+// TestBlindWritesAfterALostLead: a write that does not have to read the row it replaces
+// depends on the catalog of its term like any other.
+func TestBlindWritesAfterALostLead(t *testing.T) {
+	db, cat := openDeriving(t)
+	leader := lead(db, 1)
+	cat.set(1)
+	for name, write := range map[string]func() error{
+		"put": func() error { return db.PutItemWith(eventsTable, event("a", "o", "1"), PutOptions{}) },
+		"batch": func() error {
+			return db.BatchWriteItem(eventsTable, []BatchOp{{Op: BatchOpPut, Item: event("b", "o", "1")}, {Op: BatchOpPut, Item: event("c", "o", "1")}})
+		},
+	} {
+		cat.asked = func() { leader.term.Add(1) }
+		err := write()
+		cat.asked = nil
+		if !errors.Is(err, ErrNotLeader) {
+			t.Errorf("%s: error %v, want ErrNotLeader", name, err)
+		}
+		if has, err := db.TableHasData("events"); has || err != nil {
+			t.Errorf("%s: it left a row (%v)", name, err)
+		}
+		if err := write(); err != nil { // in the new term
+			t.Errorf("%s: %v", name, err)
+		}
+		if err := db.DeleteTableData("events"); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// TestClearDropped deletes the rows of a dropped table that the drop left.
+func TestClearDropped(t *testing.T) {
+	lower, upper := Part{Ranges: []placement.TokenRange{{End: 1 << 63}}}, Part{Ranges: []placement.TokenRange{upperHalf}}
+	unused := func() bool { return false }
+	setup := func(t *testing.T) (*DB, *testCatalog, *testLeader) {
+		db, cat := openDeriving(t)
+		leader := lead(db, 1)
+		cat.set(1)
+		putEvents(t, db, event("a", "o", "1"), event("b", "o", "2"))
+		if err := db.PutItem("events2", eventsTable.KeySchema, event("a", "o", "1")); err != nil {
+			t.Fatal(err)
+		}
+		return db, cat, leader
+	}
+	left := func(t *testing.T, db *DB, want bool) {
+		t.Helper()
+		if has, err := db.TableHasData("events"); err != nil || has != want {
+			t.Errorf("there are rows: %v (%v), want %v", has, err, want)
+		}
+		if has, err := db.TableHasData("events2"); err != nil || !has {
+			t.Errorf("another table has rows: %v (%v)", has, err)
+		}
+	}
+	busy := func(t *testing.T, err error) *RangeBusyError {
+		t.Helper()
+		var busy *RangeBusyError
+		if !errors.As(err, &busy) {
+			t.Fatalf("error %v, want a RangeBusyError", err)
+		}
+		return busy
+	}
+	// late starts a put, which has read its row, or is in the log, but goes on only when
+	// resume runs.
+	late := func(db *DB, leader *testLeader, inLog bool) (resume func(), wrote chan error) {
+		var once sync.Once
+		reached, goOn := make(chan struct{}), make(chan struct{})
+		pause := func() {
+			once.Do(func() {
+				close(reached)
+				<-goOn
+			})
+		}
+		check := func(types.Item) error { pause(); return nil }
+		if inLog {
+			leader.before = func([]byte) { pause() }
+			check = func(types.Item) error { return nil }
+		}
+		wrote = make(chan error, 1)
+		go func() {
+			_, err := db.PutItemFunc(eventsTable, event("late", "o", "3"), PutOptions{}, check)
+			wrote <- err
+		}()
+		<-reached
+		return func() { close(goOn) }, wrote
+	}
+	waits := func(t *testing.T, cleared chan error) {
+		t.Helper()
+		select {
+		case err := <-cleared:
+			t.Fatalf("it did not wait for the write that began before the drop: error %v", err)
+		case <-time.After(50 * time.Millisecond):
+		}
+	}
+
+	for _, inLog := range []bool{false, true} {
+		t.Run(fmt.Sprintf("with a write from before the drop, in the log %v", inLog), func(t *testing.T) {
+			db, cat, leader := setup(t)
+			resume, wrote := late(db, leader, inLog)
+			cat.drop(2)
+			cleared := make(chan error, 1)
+			go func() { cleared <- db.Owned().ClearDropped("events", unused) }()
+			waits(t, cleared)
+			resume()
+			if err := <-wrote; err != nil {
+				t.Errorf("the write: %v", err)
+			}
+			if err := <-cleared; err != nil {
+				t.Fatal(err)
+			}
+			left(t, db, false)
+			// The next leader cannot write to the table either: see TestNewLeaderWaitsForItsCatalog.
+			if raw, err := db.Get(storage.KeyCatalogKnown()); err != nil || binary.BigEndian.Uint64(raw) != 2 {
+				t.Errorf("the log of the shard has the clock %v (%v), want that of the drop", raw, err)
+			}
+			if err := db.PutItemWith(eventsTable, event("later", "o", "4"), PutOptions{}); !errors.Is(err, types.ErrTableNotFound) {
+				t.Errorf("a write after the drop: error %v", err)
+			}
+			left(t, db, false)
+		})
+	}
+	t.Run("another node leads by then", func(t *testing.T) {
+		db, cat, leader := setup(t)
+		resume, wrote := late(db, leader, true)
+		cat.drop(2)
+		cleared := make(chan error, 1)
+		go func() { cleared <- db.Owned().ClearDropped("events", unused) }()
+		waits(t, cleared)
+		leader.term.Add(1)
+		resume()
+		<-wrote
+		if err := <-cleared; !errors.Is(err, ErrNotLeader) {
+			t.Errorf("error %v, want ErrNotLeader", err)
+		}
+		left(t, db, true)
+	})
+	t.Run("the name is in use again", func(t *testing.T) {
+		db, _, _ := setup(t)
+		if err := db.Owned().ClearDropped("events", func() bool { return true }); err != nil {
+			t.Fatal(err)
+		}
+		left(t, db, true)
+	})
+	t.Run("without a log", func(t *testing.T) {
+		db := openChangeLogTestDB(t)
+		putEvents(t, db, event("a", "o", "1"))
+		if err := db.PutItem("events2", eventsTable.KeySchema, event("a", "o", "1")); err != nil {
+			t.Fatal(err)
+		}
+		if err := db.Owned().ClearDropped("events", unused); err != nil {
+			t.Fatal(err)
+		}
+		left(t, db, false)
+	})
+	t.Run("in a range that is about to move", func(t *testing.T) {
+		db, _, _ := setup(t)
+		release := db.HoldRange(upperHalf)
+		waiting := []*RangeBusyError{busy(t, db.Part(upper).ClearDropped("events", unused)), busy(t, db.Owned().ClearDropped("events", unused))}
+		left(t, db, true)
+		if err := db.Part(lower).ClearDropped("none", unused); err != nil {
+			t.Errorf("the other half: %v", err)
+		}
+		release()
+		for _, b := range waiting {
+			<-b.Done
+		}
+		if err := db.Part(upper).ClearDropped("events", unused); err != nil {
+			t.Fatal(err)
+		}
+		left(t, db, false)
+	})
+	t.Run("while the rows are being copied", func(t *testing.T) {
+		db, _, _ := setup(t)
+		watch := db.WatchRange(upperHalf)
+		defer watch.Stop()
+		if err := db.Owned().ClearDropped("events", unused); err != nil {
+			t.Fatal(err)
+		}
+		left(t, db, false)
+		if _, emptied := watch.Take(); !slices.Equal(emptied, []string{"events"}) {
+			t.Errorf("the copy knows that %v lost their rows", emptied)
+		}
+	})
+	t.Run("another shard has a part", func(t *testing.T) {
+		db, _, _ := setup(t)
+		if err := db.SetOwnership(ownsLowerHalf(t), 1); err != nil {
+			t.Fatal(err)
+		}
+		for _, want := range []Part{upper, {Ranges: []placement.TokenRange{{}}}} {
+			var moved *NotOwnerError
+			if err := db.Part(want).ClearDropped("events", unused); !errors.As(err, &moved) || moved.Ownership.Epoch() != 7 {
+				t.Errorf("error %v, want a NotOwnerError with the placement", err)
+			}
+		}
+		left(t, db, true)
+		if err := db.Part(lower).ClearDropped("events", unused); err != nil {
+			t.Fatal(err)
+		}
+		left(t, db, false)
+	})
+}
+
 // TestDerivedRowsAfterALostLead loses the lead in the middle of writes and rebuilds. Another
 // leader can have changed what they read by then, so they must not commit, even if this node
 // leads again.
@@ -463,7 +710,7 @@ func TestDerivedRowsAfterALostLead(t *testing.T) {
 	_, err := db.Owned().BuildDerived(ctx, later[0])
 	notLeader("rebuild on a follower", err)
 	notLeader("forget on a follower", db.ForgetDerived(ctx, "all", 9))
-	notLeader("clear on a follower", db.ClearDropped("events", func() bool { return false }))
+	notLeader("clear on a follower", db.Owned().ClearDropped("events", func() bool { return false }))
 	leader.follows.Store(false)
 	for _, table := range later {
 		if rows, err := db.Owned().BuildDerived(ctx, table); err != nil || rows != events {
@@ -524,6 +771,7 @@ func TestBatchWithTwoChangesOfARow(t *testing.T) {
 	cat.set(1, tables...)
 	td := eventsTable
 	td.GSIs = []types.GSIDescriptor{{Name: "by_owner", KeySchema: types.KeySchema{PK: "owner"}}}
+	cat.table = &td
 	owned := func(owner string) string {
 		t.Helper()
 		rows, err := db.QueryByGSI(td, "by_owner", streamS(owner), QueryOptions{})

@@ -85,7 +85,7 @@ func (d *DB) CopyRows(ctx context.Context, src *DB, td MovedTable, keys []string
 func (d *DB) DropRange(ctx context.Context, td MovedTable, rng placement.TokenRange) (int64, error) {
 	// First: while the store has base rows of the range, those who read a derived table
 	// leave out what they gave (see hasOthers).
-	term, err := d.leadTerm()
+	term, err := d.LeadTerm()
 	if err != nil {
 		return 0, err
 	}

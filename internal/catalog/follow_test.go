@@ -446,6 +446,44 @@ func TestReadersDuringChanges(t *testing.T) {
 	}
 }
 
+// TestChangeAfterALostLead: a change of a descriptor depends on what this node had read of
+// it. If another node has led in between, it can be another one by now.
+func TestChangeAfterALostLead(t *testing.T) {
+	r := openReplicas(t, 2)
+	ours, theirs := r.nodes[0].cat, r.nodes[1].cat
+	if err := ours.Create(types.TableDescriptor{Name: "a", KeySchema: types.KeySchema{PK: "id"}}); err != nil {
+		t.Fatal(err)
+	}
+	setTTL := func(attribute string) func(td *types.TableDescriptor) error {
+		return func(td *types.TableDescriptor) error {
+			td.TTLAttribute = attribute
+			return nil
+		}
+	}
+	_, err := ours.ChangeTable("a", func(td *types.TableDescriptor) error {
+		r.lead(1)
+		if _, err := theirs.ChangeTable("a", setTTL("theirs")); err != nil {
+			t.Error(err)
+		}
+		r.lead(0)
+		return setTTL("ours")(td)
+	})
+	if !errors.Is(err, pebble.ErrNotLeader) {
+		t.Errorf("error %v, want ErrNotLeader", err)
+	}
+	for _, node := range r.nodes {
+		if err := node.catchUp(); err != nil {
+			t.Fatal(err)
+		}
+		if td, err := node.cat.Describe("a"); err != nil || td.TTLAttribute != "theirs" {
+			t.Errorf("node %d: the table has the TTL %q (%v), want theirs", node.id, td.TTLAttribute, err)
+		}
+	}
+	if td, err := ours.ChangeTable("a", setTTL("ours")); err != nil || td.TTLAttribute != "ours" {
+		t.Errorf("the next change gives the TTL %q, %v", td.TTLAttribute, err)
+	}
+}
+
 // TestServiceLevelListeners checks that a node hears of the changes that others make.
 func TestServiceLevelListeners(t *testing.T) {
 	r := openReplicas(t, 2)

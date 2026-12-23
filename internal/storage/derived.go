@@ -71,7 +71,7 @@ func BaseRow(pk, sk []byte) []byte { return append(pkHash8(pk), sk...) }
 func KeyCatalogClock() []byte { return []byte(pInternal + "catalog-clock") }
 
 // KeyDroppedTable returns the key, in the store of the catalog, that says that shards may
-// still have rows of a dropped table.
+// still have rows of a dropped table. Its value is the clock of the catalog at the drop.
 func KeyDroppedTable(name string) []byte { return []byte(pInternal + "dropped/" + name) }
 
 // KeyCatalogKnown returns the key, in the store of a shard, of the clock that the catalog

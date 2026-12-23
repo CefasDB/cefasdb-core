@@ -149,7 +149,7 @@ func (d *DB) putItemLocked(w *rowWrite, item types.Item, opts PutOptions, primar
 		if err := d.checkStoredOwner(primaryKey, td.KeySchema.PK, item[td.KeySchema.PK].T, pk); err != nil {
 			return err
 		}
-		return d.putPrimaryWithoutPrior(td, primaryKey, encoded, prepared)
+		return w.putWithoutPrior(primaryKey, encoded, prepared)
 	}
 
 	cond, err := storage.ParseCondition(opts.Condition)
@@ -254,14 +254,14 @@ func (d *DB) putItemCanSkipPrior(td types.TableDescriptor, condition string) boo
 	return !d.shouldAppendChangeRecord(td)
 }
 
-func (d *DB) putPrimaryWithoutPrior(td types.TableDescriptor, primaryKey, encoded []byte, prepared time.Time) error {
-	b := d.Batch()
+func (w *rowWrite) putWithoutPrior(primaryKey, encoded []byte, prepared time.Time) error {
+	b := w.d.Batch()
 	defer b.Close()
 	if err := b.Set(primaryKey, encoded, nil); err != nil {
 		return fmt.Errorf("batch set primary: %w", err)
 	}
-	d.writeStats.Since(writestats.Prepare, prepared)
-	return d.CommitBatch(b)
+	w.d.writeStats.Since(writestats.Prepare, prepared)
+	return w.commit(b)
 }
 
 // DeleteItem removes an item identified by its key attributes (no GSI
@@ -778,7 +778,7 @@ func (d *DB) batchWriteItemImpl(td types.TableDescriptor, ops []BatchOp, checks 
 	var stream nativeStreamReservation
 	defer stream.done()
 	if len(checks) == 0 && len(w.derived) == 0 && d.batchPutItemsCanSkipPrior(td, ops) {
-		return d.batchPutItemsWithoutPrior(td, ops, prepared)
+		return w.batchPutWithoutPrior(ops, prepared)
 	}
 	before := d.own()
 	snap := d.db.NewSnapshot()
@@ -975,7 +975,8 @@ func (d *DB) batchPutItemsCanSkipPrior(td types.TableDescriptor, ops []BatchOp) 
 	return true
 }
 
-func (d *DB) batchPutItemsWithoutPrior(td types.TableDescriptor, ops []BatchOp, prepared time.Time) error {
+func (w *rowWrite) batchPutWithoutPrior(ops []BatchOp, prepared time.Time) error {
+	d, td := w.d, w.table
 	b := d.Batch()
 	defer b.Close()
 	owners := batchKeyOwners{}
@@ -1006,7 +1007,7 @@ func (d *DB) batchPutItemsWithoutPrior(td types.TableDescriptor, ops []BatchOp, 
 		}
 	}
 	d.writeStats.Since(writestats.Prepare, prepared)
-	return d.CommitBatch(b)
+	return w.commit(b)
 }
 
 // BatchGetItem fetches multiple items by primary key in one pass. The

@@ -65,7 +65,17 @@ func (c *Catalog) derivedTables() *derivedTables {
 		}
 	}
 	c.derived.Store(all)
+	c.asked.Store(all)
 	return all
+}
+
+// InUse reports whether the rows under a name can be those of a table, a view or a global
+// index, or of a table with a longer name, as far as anyone knows who has asked this catalog
+// for one. So if it returns false, nobody here has written such rows yet. It does not wait
+// for a change of the catalog that is in progress.
+func (c *Catalog) InUse(name string) bool {
+	all := c.asked.Load()
+	return all != nil && (all.tables[name] != nil || all.byName[name] != nil || rangeShared(all.tables, name))
 }
 
 // DerivedTable returns a materialized view or a global index.
@@ -90,7 +100,10 @@ func (c *Catalog) DerivedFrom(table string, keys types.KeySchema) (*types.TableD
 		return nil, nil, fmt.Errorf("%s: %w", t, types.ErrDerivedTable)
 	}
 	td := all.tables[table]
-	if td != nil && !sameKeys(td.KeySchema, keys) { // it was dropped, and there is another one now
+	if td == nil {
+		return nil, nil, fmt.Errorf("%w: %s", types.ErrTableNotFound, table)
+	}
+	if !sameKeys(td.KeySchema, keys) { // it was dropped, and there is another one now
 		return nil, nil, fmt.Errorf("%w: table %q has other keys now", pebble.ErrCatalogBehind, table)
 	}
 	return td, all.live[table], nil

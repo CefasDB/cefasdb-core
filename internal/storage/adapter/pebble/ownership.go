@@ -464,6 +464,21 @@ func (d *DB) checkToken(record *Ownership, token uint64) error {
 	return nil
 }
 
+// checkClear is checkWrite for the deletion of the rows that a table has in a part. The
+// caller holds the gate.
+func (d *DB) checkClear(part *Part) error {
+	part, err := d.checkPart(d.own(), part)
+	if err != nil {
+		return err
+	}
+	for _, h := range d.gate.holds {
+		if part == nil || len(placement.IntersectTokenRanges(part.Ranges, []placement.TokenRange{h.rng})) > 0 {
+			return &RangeBusyError{h.done}
+		}
+	}
+	return nil
+}
+
 // writable reports whether a write to a partition would pass checkWrite now.
 func (d *DB) writable(token uint64) bool {
 	d.gate.RLock()

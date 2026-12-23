@@ -67,15 +67,13 @@ func (c *core) changeTable(ctx context.Context, name string, steps ...func(*type
 }
 
 func (c *core) addTable(ctx context.Context, td types.TableDescriptor) (created types.TableDescriptor, err error) {
-	if c.manager != nil {
-		// Only the leader of the catalog knows that there is no table with this name.
-		if err := c.db.ReadBarrierCtx(ctx, barrierTimeout); err != nil {
-			return td, err
-		}
-		if !c.cat.HasTable(td.Name) {
-			if err := c.clearDropped(ctx, td.Name); err != nil {
-				return td, fmt.Errorf("table %q: %w", td.Name, err)
-			}
+	// Only the leader of the catalog knows that nothing has this name.
+	if err := c.db.ReadBarrierCtx(ctx, barrierTimeout); err != nil {
+		return td, err
+	}
+	if _, derived := c.cat.DerivedTable(td.Name); !derived && !c.cat.HasTable(td.Name) {
+		if err := c.clearDropped(ctx, td.Name); err != nil {
+			return td, fmt.Errorf("table %q: %w", td.Name, err)
 		}
 	}
 	if td.KeySchema.Ordered {
@@ -224,11 +222,9 @@ func (c *core) dropTable(ctx context.Context, name string) error {
 		return err
 	}
 	c.dropPluginIndexes(func(desc index.Descriptor) bool { return desc.Table == name })
-	if c.manager != nil {
-		ctx, cancel := context.WithTimeout(ctx, clearTimeout)
-		defer cancel()
-		_ = c.clearDropped(ctx, name) // what is left goes before a table gets this name again
-	}
+	ctx, cancel := context.WithTimeout(ctx, clearTimeout)
+	defer cancel()
+	_ = c.clearDropped(ctx, name) // what is left goes before a table gets this name again
 	return nil
 }
 
@@ -236,32 +232,33 @@ func (c *core) dropTable(ctx context.Context, name string) error {
 // creation of a table for those that have none, as far as the catalog knows.
 const clearTimeout = 2 * time.Second
 
-// clearDropped deletes the rows of a dropped table on the other shards: they would be those
-// of a new table with its name. It returns an error if some may be left.
+// clearDropped deletes the rows of a dropped table that the drop left: those on the other
+// shards, and those of writes that began before it. They would be rows of a new table with
+// the same name. It returns an error if some may be left.
 func (c *core) clearDropped(ctx context.Context, table string) error {
-	left, err := c.cat.RowsLeft(table)
+	drop, err := c.cat.RowsLeft(table)
 	if err != nil {
 		return err
 	}
 	if c.cat.TableRangeShared(table) {
-		if left {
+		if drop != 0 {
 			return errors.New("the rows of a dropped table with this name are still stored, among those of another table")
 		}
 		return nil
 	}
-	if !left { // unless an older version dropped a table
+	if drop == 0 { // no other shard has rows, unless an older version dropped the table
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(ctx, clearTimeout)
 		defer cancel()
 	}
 	err = c.tellParts(ctx, cefaspb.ChangePartRequest_CHANGE_CLEAR, table, c.cat.Clock())
-	if !left {
+	if drop == 0 {
 		return nil
 	}
 	if err != nil {
 		return fmt.Errorf("%w (%v)", types.ErrRowsLeft, err)
 	}
-	return c.cat.RowsCleared(table)
+	return c.cat.RowsCleared(table, drop)
 }
 
 func (c *core) createView(ctx context.Context, mv types.MaterializedViewDescriptor) (created types.MaterializedViewDescriptor, err error) {
@@ -328,15 +325,10 @@ func (c *core) knows(ctx context.Context, clock uint64) error {
 	if err := c.catalogReaches(ctx, clock); err != nil || clock == 0 || c.manager == nil {
 		return err
 	}
-	notes := make(chan error)
 	shards := slices.DeleteFunc(c.manager.Shards(), func(sh *cluster.Shard) bool { return sh.Raft == nil || !sh.Raft.IsLeader() })
+	notes := make(chan error, len(shards)) // nobody may be waiting any more
 	for _, sh := range shards {
-		c.db.Go(func(ctx context.Context) {
-			select {
-			case notes <- sh.Storage.NoteCatalog():
-			case <-ctx.Done():
-			}
-		})
+		c.db.Go(func(context.Context) { notes <- sh.Storage.NoteCatalog() })
 	}
 	for range shards {
 		select {
@@ -351,10 +343,11 @@ func (c *core) knows(ctx context.Context, clock uint64) error {
 	return nil
 }
 
-// forget deletes the rows of dropped views and global indexes on the other shards, in the
-// background. Until then nobody sees them, also in a new view with the same name.
+// forget deletes the rows of dropped views and global indexes that the drop left, in the
+// background: see clearDropped. Until then nobody sees them, also in a new view with the
+// same name.
 func (c *core) forget(names ...string) {
-	if c.manager == nil || len(names) == 0 {
+	if len(names) == 0 {
 		return
 	}
 	clock := c.cat.Clock()

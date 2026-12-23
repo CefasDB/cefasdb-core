@@ -247,7 +247,7 @@ func TestTableAsItIs(t *testing.T) {
 	if err := c.Drop("events"); err != nil {
 		t.Fatal(err)
 	}
-	if td, _, err := c.DerivedFrom("events", was.KeySchema); err != nil || td != nil {
+	if td, _, err := c.DerivedFrom("events", was.KeySchema); !errors.Is(err, types.ErrTableNotFound) {
 		t.Errorf("a write follows the dropped table %+v, %v", td, err)
 	}
 	other := was

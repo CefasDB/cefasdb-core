@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -272,6 +273,127 @@ func TestNewTableIsEmpty(t *testing.T) {
 			}
 		}
 	})
+}
+
+// TestTakenNames: nobody gets a table with the name of a view or an index, and those stay as
+// they are.
+func TestTakenNames(t *testing.T) {
+	eachEventCluster(t, func(t *testing.T, c *testCluster) {
+		createEvents(t, c)
+		createEventViews(t, c)
+		want := map[string]string{}
+		for i := range 20 {
+			id := fmt.Sprintf("u%d", i)
+			c.put(t, eventItem("o", id, "1"))
+			want[id] = "1"
+		}
+		c.derive(t, "the inserts", "o", want)
+		for _, name := range []string{eventsView, eventsCount, eventsIndex} {
+			for _, node := range c.nodes {
+				if _, err := node.server.CreateTable(context.Background(), &cefaspb.CreateTableRequest{Descriptor_: &cefaspb.TableDescriptor{Name: name, KeySchema: &cefaspb.KeySchema{Pk: "id"}}}); err == nil {
+					t.Fatalf("%s creates a table with the name %s", node.id, name)
+				}
+			}
+			c.derive(t, "a refused table "+name, "o", want)
+		}
+	})
+}
+
+// TestDropWhileClientsWrite drops tables and creates others with their names while clients
+// write to them. Nobody may get stuck. The new table must be there, with an entry in its
+// index for every row, although writes that began before the drop knew no index.
+func TestDropWhileClientsWrite(t *testing.T) {
+	stuck := time.AfterFunc(3*time.Minute, func() { panic("some requests never end") })
+	t.Cleanup(func() { stuck.Stop() })
+	for _, topology := range []struct {
+		name                             string
+		nodes, shards, replicationFactor int
+	}{{"one store", 0, 0, 0}, {"one node, two shards", 1, 2, 0}, {"three nodes", 3, 4, 3}} {
+		t.Run(topology.name, func(t *testing.T) {
+			t.Parallel()
+			c := newTestCluster(t, topology.nodes, topology.shards, topology.replicationFactor, false)
+			ctx := context.Background()
+			create := func(name string, gsis ...*cefaspb.GSIDescriptor) func(n *multiRaftServerNode) error {
+				return func(n *multiRaftServerNode) error {
+					_, err := n.server.CreateTable(ctx, &cefaspb.CreateTableRequest{Descriptor_: &cefaspb.TableDescriptor{Name: name, KeySchema: &cefaspb.KeySchema{Pk: "id"}, Gsis: gsis}})
+					return err
+				}
+			}
+			drop := func(name string) func(n *multiRaftServerNode) error {
+				return func(n *multiRaftServerNode) error {
+					_, err := n.server.DropTable(ctx, &cefaspb.DropTableRequest{Name: name})
+					return err
+				}
+			}
+			clients := func(count int, do func(n *multiRaftServerNode, client, i int)) (stop func()) {
+				var ended atomic.Bool
+				var running sync.WaitGroup
+				for client := range count {
+					running.Go(func() {
+						for i := 0; !ended.Load(); i++ {
+							do(c.nodes[(client+i)%len(c.nodes)], client, i)
+						}
+					})
+				}
+				return func() { ended.Store(true); running.Wait() }
+			}
+			// Other changes of the catalog, and those who read it, wait for each other and for writes.
+			others := clients(2, func(n *multiRaftServerNode, client, i int) {
+				name := fmt.Sprintf("other%d", client)
+				_ = create(name)(n)
+				_, _ = n.server.ListTables(ctx, &cefaspb.ListTablesRequest{})
+				_ = drop(name)(n)
+			})
+			defer others()
+			written := 0
+			for round := range testRounds(12) {
+				c.anywhere(t, "create events", create("events"))
+				writers := clients(16, func(n *multiRaftServerNode, client, i int) {
+					_, _ = n.server.PutItem(ctx, &cefaspb.PutItemRequest{Table: "events", Item: eventItem("o", fmt.Sprintf("%d-%d-%d", round, client, i), "v")})
+				})
+				time.Sleep(20 * time.Millisecond)
+				c.anywhere(t, "drop events", drop("events"))
+				c.anywhere(t, "create events with an index", create("events", &cefaspb.GSIDescriptor{Name: "by_owner", KeySchema: &cefaspb.KeySchema{Pk: "owner"}}))
+				time.Sleep(5 * time.Millisecond)
+				writers()
+				var rows, entries map[string]string
+				for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) { // a follower can be behind
+					c.anywhere(t, "scan", func(n *multiRaftServerNode) (err error) {
+						out := &itemStream{}
+						err = n.server.Scan(&cefaspb.ScanRequest{Table: "events"}, out)
+						rows, err = pbValues(pbItems(out.items), err)
+						return err
+					})
+					c.anywhere(t, "query", func(n *multiRaftServerNode) (err error) {
+						entries, err = valuesOf(n, "events", "by_owner", "o", cefaspb.Consistency_CONSISTENCY_EVENTUAL)
+						return err
+					})
+					if maps.Equal(rows, entries) {
+						break
+					}
+				}
+				if !maps.Equal(rows, entries) {
+					t.Errorf("round %d: the new table has %d rows, and its index %d", round, len(rows), len(entries))
+				}
+				written += len(rows)
+				c.anywhere(t, "drop events", drop("events"))
+			}
+			if written == 0 {
+				t.Error("no write came after a new table")
+			}
+			for _, node := range c.nodes { // a follower gets there a little later
+				for _, db := range c.stores(node) {
+					has, err := db.TableHasData("events")
+					for deadline := time.Now().Add(5 * time.Second); has && time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
+						has, err = db.TableHasData("events")
+					}
+					if has || err != nil {
+						t.Errorf("%s keeps rows of the table (%v)", node.id, err)
+					}
+				}
+			}
+		})
+	}
 }
 
 // TestDropWhileANodeIsDown drops a table while the only replica of some of its items is
