@@ -14,25 +14,35 @@ import (
 	"github.com/CefasDb/cefasdb/pkg/types"
 )
 
-// FanOutFunc replicates a freshly-created table descriptor to every
-// shard the server manages so writes routed to any shard can resolve
-// the schema locally. Shard 0 already has it via Catalog.Create. The
-// table package never knows how many shards exist — that detail
-// stays in pkg/api where the cluster.Manager lives.
-type FanOutFunc func(td types.TableDescriptor)
+// Shards keeps the copies of the table descriptors on every shard but the first,
+// where the catalog is. The table package never knows how many shards exist — that
+// detail stays in internal/server where the cluster.Manager lives. In
+// single-shard / dev mode the zero value will do.
+type Shards struct {
+	// Lock keeps splits and range moves from a table that is being changed.
+	Lock   func() (unlock func())
+	Add    func(types.TableDescriptor)
+	Update func(types.TableDescriptor)
+}
 
 // Handlers carries the dependencies every table handler needs. Build
 // it once during pkg/api.Server.Routes and let the server register
 // the methods with its existing middleware stack.
 type Handlers struct {
 	cat    *catalog.Catalog
-	fanOut FanOutFunc
+	shards Shards
 }
 
-// New constructs the handler set. fanOut may be nil — in that case
-// Create skips the replication step (single-shard / dev mode).
-func New(cat *catalog.Catalog, fanOut FanOutFunc) *Handlers {
-	return &Handlers{cat: cat, fanOut: fanOut}
+// New constructs the handler set.
+func New(cat *catalog.Catalog, shards Shards) *Handlers {
+	return &Handlers{cat: cat, shards: shards}
+}
+
+func (h *Handlers) lock() (unlock func()) {
+	if h.shards.Lock == nil {
+		return func() {}
+	}
+	return h.shards.Lock()
 }
 
 type createTableRequest struct {
@@ -111,6 +121,7 @@ func (h *Handlers) create(w http.ResponseWriter, r *http.Request) {
 		StorageClass:        req.StorageClass,
 		StreamSpecification: req.StreamSpecification,
 	}
+	defer h.lock()()
 	if err := h.cat.Create(td); err != nil {
 		status := http.StatusBadRequest
 		if errors.Is(err, types.ErrTableAlreadyExists) {
@@ -127,8 +138,8 @@ func (h *Handlers) create(w http.ResponseWriter, r *http.Request) {
 		httpx.WriteErr(w, http.StatusInternalServerError, err)
 		return
 	}
-	if h.fanOut != nil {
-		h.fanOut(created)
+	if h.shards.Add != nil {
+		h.shards.Add(created)
 	}
 	httpx.WriteJSON(w, http.StatusCreated, created)
 }
@@ -161,6 +172,7 @@ func (h *Handlers) HandleUpdateTimeToLive(w http.ResponseWriter, r *http.Request
 	if !auth.RequireAnyScope(w, r, auth.TableScopes(auth.ScopeTableCreate, req.Table)...) {
 		return
 	}
+	defer h.lock()()
 	td, err := h.cat.Describe(req.Table)
 	if err != nil {
 		httpx.WriteErr(w, http.StatusNotFound, err)
@@ -184,8 +196,8 @@ func (h *Handlers) HandleUpdateTimeToLive(w http.ResponseWriter, r *http.Request
 			httpx.WriteErr(w, http.StatusBadRequest, err)
 			return
 		}
-		if h.fanOut != nil {
-			h.fanOut(td)
+		if h.shards.Update != nil {
+			h.shards.Update(td)
 		}
 	}
 	httpx.WriteJSON(w, http.StatusOK, map[string]string{"ttlAttribute": td.TTLAttribute})

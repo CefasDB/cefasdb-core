@@ -145,12 +145,33 @@ func (d *DB) rmwReadBarrier() error {
 	return d.ReadBarrier(5 * time.Second)
 }
 
+// leaderRead makes this leader's store current for a write that depends on the
+// row it replaces. A new leader may still have to apply what earlier leaders
+// committed; after that, every write of its term goes through this node, which
+// applies it before it confirms it. So one barrier per term is enough: if another
+// node leads by the time of the commit, the commit fails.
+func (d *DB) leaderRead() error {
+	raft, ok := d.repl.(interface{ Term() uint64 })
+	if !ok {
+		return nil
+	}
+	term := raft.Term()
+	if term == d.readTerm.Load() || !d.repl.IsLeader() {
+		return nil
+	}
+	if err := d.ReadBarrier(5 * time.Second); err != nil {
+		return err
+	}
+	d.readTerm.Store(term)
+	return nil
+}
+
 // readPriorLocked reads the current item for a read-modify-write. The
 // caller holds the primary-key lock. An item hidden from GetItem (TTL
 // visibility) reads as absent; an item of a colliding partition key is
 // ErrKeyCollision.
 func (d *DB) readPriorLocked(td types.TableDescriptor, primaryKey []byte, pkType types.AttrType, pk []byte) (types.Item, error) {
-	raw, err := d.snapshotGet(primaryKey)
+	raw, err := d.readPrimary(primaryKey)
 	if errors.Is(err, ErrNotFound) {
 		return nil, nil
 	}

@@ -5,6 +5,8 @@
 package replication
 
 import (
+	"bytes"
+	"encoding/binary"
 	"fmt"
 	"io"
 
@@ -31,6 +33,9 @@ type fsm struct {
 	// pull it from there.
 }
 
+// inTerm is the Extensions of a log entry that takes effect only in one term.
+func inTerm(term uint64) []byte { return binary.BigEndian.AppendUint64(nil, term) }
+
 func newFSM(pebble *pebbledb.DB, applier CommittedBatchApplier) *fsm {
 	return &fsm{pebble: pebble, applier: applier}
 }
@@ -50,6 +55,9 @@ func (f *fsm) AttachPublisher(p *Publisher) { f.publisher = p }
 func (f *fsm) Apply(log *hraft.Log) any {
 	if log == nil || log.Type != hraft.LogCommand || len(log.Data) == 0 {
 		return nil
+	}
+	if len(log.Extensions) > 0 && !bytes.Equal(log.Extensions, inTerm(log.Term)) {
+		return ErrTermChanged
 	}
 	repr, err := decodeRaftPayload(log.Data)
 	if err != nil {
@@ -93,19 +101,21 @@ func (f *fsm) Snapshot() (hraft.FSMSnapshot, error) {
 // Called by raft on startup or after an install_snapshot RPC.
 func (f *fsm) Restore(rc io.ReadCloser) error {
 	defer rc.Close()
-	err := readSnapshot(rc, f.pebble)
-	if r, ok := f.applier.(interface{ ReloadMemoryTables() }); ok {
-		r.ReloadMemoryTables()
+	// The applier keeps parts of the store in memory, and its reads must not see
+	// a store that is half replaced.
+	store, _ := f.applier.(interface {
+		StoreReplacing()
+		StoreReplaced() error
+	})
+	if store != nil {
+		store.StoreReplacing()
 	}
-	if err != nil {
+	if err := readSnapshot(rc, f.pebble); err != nil {
 		return fmt.Errorf("fsm restore: %w", err)
 	}
-	// The snapshot repopulated the store underneath the applier. Raise its
-	// change-sequence allocator so a promoted node never reuses a sequence
-	// and its committed watermark covers the installed changelog.
-	if r, ok := f.applier.(interface{ ReseedChangeIndex() error }); ok {
-		if err := r.ReseedChangeIndex(); err != nil {
-			return fmt.Errorf("fsm restore: reseed change index: %w", err)
+	if store != nil {
+		if err := store.StoreReplaced(); err != nil {
+			return fmt.Errorf("fsm restore: %w", err)
 		}
 	}
 	return nil

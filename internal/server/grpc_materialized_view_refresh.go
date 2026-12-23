@@ -10,6 +10,7 @@ import (
 	"google.golang.org/grpc/status"
 
 	"github.com/CefasDb/cefasdb/internal/auth"
+	pebble "github.com/CefasDb/cefasdb/internal/storage/adapter/pebble"
 	"github.com/CefasDb/cefasdb/internal/tracing"
 	cefaspb "github.com/CefasDb/cefasdb/pkg/protocol"
 	"github.com/CefasDb/cefasdb/pkg/types"
@@ -111,62 +112,14 @@ func (s *GRPCServer) runCompleteRefresh(ctx context.Context, mv types.Materializ
 	return rows, nil
 }
 
-// driveRefresh scans the base table and writes each derived row into
-// the MV. Reuses the eager hook's deriveMVItem + writeMVRow so the
-// refresh path produces the same MV rows as a write-time application.
-//
-// Single-node / no-manager mode: scan s.db directly.
-// Multi-shard mode: iterate every shard the node hosts locally and
-// scan each one. Cross-shard fan-in via PeerScanShard is out of
-// scope for v1 — operators run refresh on a node that hosts the
-// base's shards or accept partial rebuilds in RF<N clusters.
+// driveRefresh writes the view row of every row of the base table.
 func (s *GRPCServer) driveRefresh(ctx context.Context, mv types.MaterializedViewDescriptor) (int64, error) {
-	td, err := s.cat.Describe(mv.BaseTable)
-	if err != nil {
-		return 0, mapStorageErr(err)
-	}
-	_ = td // base TableDescriptor not currently needed beyond presence check
-
-	var rows int64
-	scan := func(items []types.Item) error {
-		for _, base := range items {
-			if err := ctx.Err(); err != nil {
-				return err
-			}
-			derived := deriveMVItem(mv, base)
-			if derived == nil {
-				continue
-			}
-			if err := s.writeMVRow(ctx, mv, derived); err != nil {
-				return fmt.Errorf("mv %s write: %w", mv.Name, err)
-			}
-			rows++
+	return s.deriveAll(ctx, mv.BaseTable, func(base types.Item) types.Item {
+		return deriveMVItem(mv, base)
+	}, func(ops []pebble.BatchOp) error {
+		if err := s.writeView(ctx, mv, ops); err != nil {
+			return fmt.Errorf("mv %s write: %w", mv.Name, err)
 		}
 		return nil
-	}
-
-	if s.manager == nil {
-		items, err := s.db.ScanTable(mv.BaseTable, 0)
-		if err != nil {
-			return 0, mapStorageErr(err)
-		}
-		if err := scan(items); err != nil {
-			return rows, err
-		}
-		return rows, nil
-	}
-
-	for _, sh := range s.manager.Shards() {
-		if sh == nil || sh.Storage == nil {
-			continue
-		}
-		items, err := sh.Storage.ScanTable(mv.BaseTable, 0)
-		if err != nil {
-			return rows, mapStorageErr(err)
-		}
-		if err := scan(items); err != nil {
-			return rows, err
-		}
-	}
-	return rows, nil
+	})
 }

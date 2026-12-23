@@ -26,8 +26,7 @@ func newHandlers(t *testing.T, stream backuphttp.ChangeStream, compact backuphtt
 	if err != nil {
 		t.Fatalf("catalog: %v", err)
 	}
-	shards := func() []*pebble.DB { return []*pebble.DB{db} }
-	return backuphttp.New(db, cat, stream, shards, compact), db, cat, func() { _ = db.Close() }
+	return backuphttp.New(db, cat, stream, nil, compact), db, cat, func() { _ = db.Close() }
 }
 
 func seedBackup(t *testing.T, db *pebble.DB, cat *catalog.Catalog, name string) {

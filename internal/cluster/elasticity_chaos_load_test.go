@@ -175,7 +175,7 @@ func runSplitChaosScenario(t *testing.T, bucket, phaseName string, crashPhase Sp
 	stop := startElasticityWriteLoad(t, mgr, td, &targetRange, bucket, rec)
 	waitForElasticityWrites(t, rec, 32)
 
-	restoreHook := installSplitCrashHook(crashPhase)
+	restoreHook := installCrashHook(mgr, string(crashPhase))
 	_, err = mgr.FinalizeSplit(ctx, SplitFinalizeRequest{
 		ParentShardID: 0,
 		ChildShardID:  1,
@@ -210,8 +210,8 @@ func runSplitChaosScenario(t *testing.T, bucket, phaseName string, crashPhase Sp
 	if result.Phase != string(SplitFinalizePhaseDone) || !result.Verification.Verified {
 		t.Fatalf("split retry result = %+v", result)
 	}
-	if _, err := mgr.RouteForPK(pkBytes(t, rec.successes()[0].ID), plan.AfterEpoch); !errors.Is(err, ErrStaleRoute) {
-		t.Fatalf("split stale route error = %v, want ErrStaleRoute", err)
+	if got := mgr.RoutingEpoch(); got <= plan.AfterEpoch {
+		t.Fatalf("epoch %d after the split, want one after %d", got, plan.AfterEpoch)
 	}
 
 	report := buildElasticityScenarioReport(t, mgr, td, bucket, rec, plan.BeforeEpoch, mgr.RoutingEpoch(), phaseName)
@@ -250,7 +250,7 @@ func runRangeMoveChaosScenario(t *testing.T, bucket, phaseName string, crashPhas
 	stop := startElasticityWriteLoad(t, mgr, td, &targetRange, bucket, rec)
 	waitForElasticityWrites(t, rec, 32)
 
-	restoreHook := installRangeMoveCrashHook(crashPhase)
+	restoreHook := installCrashHook(mgr, string(crashPhase))
 	_, err = mgr.FinalizeRangeMove(ctx, RangeMoveFinalizeRequest{
 		SourceShardID: 0,
 		TargetShardID: 1,
@@ -285,8 +285,8 @@ func runRangeMoveChaosScenario(t *testing.T, bucket, phaseName string, crashPhas
 	if result.Phase != string(RangeMoveFinalizePhaseDone) || !result.Verification.Verified {
 		t.Fatalf("range move retry result = %+v", result)
 	}
-	if _, err := mgr.RouteForPK(pkBytes(t, rec.successes()[0].ID), plan.AfterEpoch); !errors.Is(err, ErrStaleRoute) {
-		t.Fatalf("range move stale route error = %v, want ErrStaleRoute", err)
+	if got := mgr.RoutingEpoch(); got <= plan.AfterEpoch {
+		t.Fatalf("epoch %d after the range move, want one after %d", got, plan.AfterEpoch)
 	}
 
 	report := buildElasticityScenarioReport(t, mgr, td, bucket, rec, plan.BeforeEpoch, mgr.RoutingEpoch(), phaseName)
@@ -452,26 +452,9 @@ func putElasticityItem(mgr *Manager, td types.TableDescriptor, item types.Item) 
 	if err != nil {
 		return err
 	}
-	targets, err := mgr.WriteTargetsForPK(pk, 0)
-	if err != nil {
-		return err
-	}
-	defer targets.Release()
-	if targets.Primary == nil || targets.Primary.Storage == nil {
-		return fmt.Errorf("missing primary target")
-	}
-	if err := targets.Primary.Storage.PutItemWith(td, item, pebble.PutOptions{}); err != nil {
-		return err
-	}
-	for _, mirror := range targets.Mirrors {
-		if mirror == nil || mirror.Storage == nil {
-			return fmt.Errorf("missing mirror target")
-		}
-		if err := mirror.Storage.PutItemWith(td, item, pebble.PutOptions{}); err != nil {
-			return err
-		}
-	}
-	return nil
+	return mgr.Route(context.Background(), pk, func(sh *Shard) error {
+		return sh.Storage.PutItemWith(td, item, pebble.PutOptions{})
+	})
 }
 
 func nextElasticityKey(router *routing.Router, rng *placement.TokenRange, bucket string, seq int64) (string, error) {
@@ -561,30 +544,16 @@ func (r *elasticityRecorder) stats() (int, int, float64, float64) {
 	return len(r.records), len(r.errors), float64(len(r.records)) / elapsed, float64(p99.Microseconds()) / 1000
 }
 
-func installSplitCrashHook(crashPhase SplitFinalizePhase) func() {
-	prev := splitFinalizeTestHook
+func installCrashHook(mgr *Manager, crashStep string) func() {
 	var fired bool
-	splitFinalizeTestHook = func(phase SplitFinalizePhase, state SplitFinalizeState) error {
-		if phase == crashPhase && !fired {
+	mgr.testStep = func(step string) error {
+		if step == crashStep && !fired {
 			fired = true
-			return fmt.Errorf("injected split crash at %s epoch=%d", phase, state.BeforeEpoch)
+			return fmt.Errorf("injected crash at %s", step)
 		}
 		return nil
 	}
-	return func() { splitFinalizeTestHook = prev }
-}
-
-func installRangeMoveCrashHook(crashPhase RangeMoveFinalizePhase) func() {
-	prev := rangeMoveFinalizeTestHook
-	var fired bool
-	rangeMoveFinalizeTestHook = func(phase RangeMoveFinalizePhase, state RangeMoveFinalizeState) error {
-		if phase == crashPhase && !fired {
-			fired = true
-			return fmt.Errorf("injected range move crash at %s epoch=%d", phase, state.BeforeEpoch)
-		}
-		return nil
-	}
-	return func() { rangeMoveFinalizeTestHook = prev }
+	return func() { mgr.testStep = nil }
 }
 
 func buildElasticityScenarioReport(t *testing.T, mgr *Manager, td types.TableDescriptor, bucket string, rec *elasticityRecorder, beforeEpoch, afterEpoch uint64, phase string) elasticityScenarioReport {
@@ -629,11 +598,11 @@ func verifyElasticityConsistency(t *testing.T, mgr *Manager, td types.TableDescr
 
 	seenRouted := make(map[string]string, len(expected))
 	for id, record := range expected {
-		shard, err := mgr.RouteForPK(pkBytes(t, id), 0)
-		if err != nil {
-			return elasticityConsistency{verdict: "fail", problems: []string{fmt.Sprintf("route %s: %v", id, err)}}
-		}
-		item, err := shard.Storage.GetItem(td.Name, td.KeySchema, types.Item{"id": sAttrElasticity(id)})
+		var item types.Item
+		err := mgr.Route(context.Background(), pkBytes(t, id), func(sh *Shard) (err error) {
+			item, err = sh.Storage.GetItem(td.Name, td.KeySchema, types.Item{"id": sAttrElasticity(id)})
+			return err
+		})
 		if err != nil {
 			return elasticityConsistency{verdict: "fail", problems: []string{fmt.Sprintf("get %s: %v", id, err)}}
 		}

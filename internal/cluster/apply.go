@@ -15,86 +15,89 @@ import (
 	"strings"
 	"time"
 
-	"github.com/CefasDb/cefasdb/internal/placement"
 	"github.com/CefasDb/cefasdb/internal/core/model"
+	"github.com/CefasDb/cefasdb/internal/placement"
 )
 
-func (m *Manager) ApplyPlacement(ctx context.Context, req placement.PlacementApplyRequest) (placement.PlacementApplyResult, error) {
-	if err := m.RefreshPlacement(); err != nil {
-		return placement.PlacementApplyResult{}, err
-	}
-	current := m.Placement()
-	if result, ok, err := m.applyAlreadyPreparedTransition(ctx, current, req); ok || err != nil {
-		return result, err
-	}
-	if err := validateApplyRequest(current, req); err != nil {
-		return placement.PlacementApplyResult{}, err
-	}
+// ApplyPlacement carries out a plan. A split or a range move only gets ready: its
+// finalize step moves the rows.
+func (m *Manager) ApplyPlacement(ctx context.Context, req placement.PlacementApplyRequest) (result placement.PlacementApplyResult, err error) {
 	timeout := applyTimeout(req.TimeoutMS)
-	applied := make([]placement.PlacementApplyStep, 0, len(req.Plan.Steps))
-	if req.Plan.Operation == placement.PlacementOperationSplit || req.Plan.Operation == placement.PlacementOperationRangeMove {
-		if err := m.openMissingShardsForPlacement(ctx, req.Plan.After); err != nil {
-			return placement.PlacementApplyResult{}, err
-		}
-		for _, step := range req.Plan.Steps {
-			status := "ok"
-			if req.Plan.Operation == placement.PlacementOperationRangeMove {
-				status = "pending_finalize"
-				if step.Action == "create_shard" || step.Action == "target_membership" {
-					status = "ok"
-				}
+	err = m.change(ctx, timeout, func(ctx context.Context, c *change) error {
+		plan := req.Plan
+		plan.Before = withFences(plan.Before, c.before)
+		plan.After = withFences(plan.After, c.before)
+		moves := plan.Operation == placement.PlacementOperationSplit || plan.Operation == placement.PlacementOperationRangeMove
+		if moves && samePlacement(c.before, plan.After) {
+			// The plan was applied before.
+			if req.ExpectedEpoch != 0 && req.ExpectedEpoch != c.before.Epoch && req.ExpectedEpoch != plan.BeforeEpoch {
+				return &StaleRouteError{ClientEpoch: req.ExpectedEpoch, CurrentEpoch: c.before.Epoch}
 			}
-			applied = append(applied, placement.PlacementApplyStep{
-				Action:  step.Action,
-				ShardID: step.ShardID,
-				NodeID:  step.NodeID,
-				Status:  status,
-				Detail:  step.Detail,
-			})
+			result = applyResult(plan, c.before.Epoch, "already_applied")
+			return nil
 		}
-	} else if req.Plan.Operation == placement.PlacementOperationDecommission {
-		for _, step := range req.Plan.Steps {
+		req.Plan = plan
+		if err := validateApplyRequest(c.before, req); err != nil {
+			return err
+		}
+		if err := c.finished(nil); err != nil {
+			return err
+		}
+		for _, step := range plan.Steps {
 			if err := ctx.Err(); err != nil {
-				return placement.PlacementApplyResult{}, err
+				return err
 			}
-			applied = append(applied, placement.PlacementApplyStep{
-				Action:  step.Action,
-				ShardID: step.ShardID,
-				NodeID:  step.NodeID,
-				Status:  "ok",
-				Detail:  step.Detail,
-			})
-		}
-	} else {
-		for _, step := range req.Plan.Steps {
-			if err := ctx.Err(); err != nil {
-				return placement.PlacementApplyResult{}, err
+			if moves || plan.Operation == placement.PlacementOperationDecommission {
+				break // these only change the placement
 			}
 			if err := m.executePlacementStep(step, timeout); err != nil {
-				return placement.PlacementApplyResult{}, err
+				return err
 			}
-			applied = append(applied, placement.PlacementApplyStep{
-				Action:  step.Action,
-				ShardID: step.ShardID,
-				NodeID:  step.NodeID,
-				Status:  "ok",
-				Detail:  step.Detail,
-			})
 		}
-	}
-	if err := m.persistPlacementSnapshotStrict(m.placementPath, req.Plan.After); err != nil {
-		return placement.PlacementApplyResult{}, err
-	}
-	if err := m.applyPlacement(req.Plan.After, false); err != nil {
-		return placement.PlacementApplyResult{}, err
+		if err := c.publish(plan.After); err != nil {
+			return err
+		}
+		result = applyResult(plan, c.before.Epoch, "ok")
+		return nil
+	})
+	return result, err
+}
+
+func applyResult(plan placement.PlacementPlan, beforeEpoch uint64, status string) placement.PlacementApplyResult {
+	steps := make([]placement.PlacementApplyStep, 0, len(plan.Steps))
+	for _, step := range plan.Steps {
+		done := status
+		if plan.Operation == placement.PlacementOperationRangeMove && step.Action != "create_shard" && step.Action != "target_membership" {
+			done = "pending_finalize"
+		}
+		steps = append(steps, placement.PlacementApplyStep{
+			Action:  step.Action,
+			ShardID: step.ShardID,
+			NodeID:  step.NodeID,
+			Status:  done,
+			Detail:  step.Detail,
+		})
 	}
 	return placement.PlacementApplyResult{
-		Operation:   req.Plan.Operation,
-		BeforeEpoch: current.Epoch,
-		AfterEpoch:  req.Plan.After.Epoch,
-		Steps:       applied,
-		Placement:   req.Plan.After.Clone(),
-	}, nil
+		Operation:   plan.Operation,
+		BeforeEpoch: beforeEpoch,
+		AfterEpoch:  plan.After.Epoch,
+		Steps:       steps,
+		Placement:   plan.After.Clone(),
+	}
+}
+
+// withFences returns the placement of a plan with the fences that its shards have
+// now. A plan does not change them, and one that came over gRPC lacks them.
+func withFences(cat, current placement.PlacementCatalog) placement.PlacementCatalog {
+	cat = cat.Clone()
+	for i := range cat.Shards {
+		cat.Shards[i].Fence = 0
+		if _, now, err := placement.FindShard(current, cat.Shards[i].ID); err == nil {
+			cat.Shards[i].Fence = now.Fence
+		}
+	}
+	return cat
 }
 
 func validateApplyRequest(current placement.PlacementCatalog, req placement.PlacementApplyRequest) error {
@@ -295,42 +298,6 @@ func validateSplitApplyRequest(current placement.PlacementCatalog, plan placemen
 	return nil
 }
 
-func (m *Manager) applyAlreadyPreparedTransition(ctx context.Context, current placement.PlacementCatalog, req placement.PlacementApplyRequest) (placement.PlacementApplyResult, bool, error) {
-	if (req.Plan.Operation != placement.PlacementOperationSplit && req.Plan.Operation != placement.PlacementOperationRangeMove) || !samePlacement(current, req.Plan.After) {
-		return placement.PlacementApplyResult{}, false, nil
-	}
-	if req.ExpectedEpoch != 0 && req.ExpectedEpoch != current.Epoch && req.ExpectedEpoch != req.Plan.BeforeEpoch {
-		return placement.PlacementApplyResult{}, true, &StaleRouteError{ClientEpoch: req.ExpectedEpoch, CurrentEpoch: current.Epoch}
-	}
-	if err := m.openMissingShardsForPlacement(ctx, current); err != nil {
-		return placement.PlacementApplyResult{}, true, err
-	}
-	steps := make([]placement.PlacementApplyStep, 0, len(req.Plan.Steps))
-	for _, step := range req.Plan.Steps {
-		status := "already_applied"
-		if req.Plan.Operation == placement.PlacementOperationRangeMove {
-			status = "pending_finalize"
-			if step.Action == "create_shard" || step.Action == "target_membership" {
-				status = "already_applied"
-			}
-		}
-		steps = append(steps, placement.PlacementApplyStep{
-			Action:  step.Action,
-			ShardID: step.ShardID,
-			NodeID:  step.NodeID,
-			Status:  status,
-			Detail:  step.Detail,
-		})
-	}
-	return placement.PlacementApplyResult{
-		Operation:   req.Plan.Operation,
-		BeforeEpoch: current.Epoch,
-		AfterEpoch:  current.Epoch,
-		Steps:       steps,
-		Placement:   current.Clone(),
-	}, true, nil
-}
-
 func samePlacement(a, b placement.PlacementCatalog) bool {
 	encA, errA := placement.EncodePlacement(a)
 	encB, errB := placement.EncodePlacement(b)
@@ -368,6 +335,15 @@ func sameStringSet(a, b []string) bool {
 	return true
 }
 
+// finalizeTimeout is how long a step of a split or a range move may wait for the
+// other nodes. A new shard needs it to choose its first leader.
+func finalizeTimeout(timeoutMS int) time.Duration {
+	if timeoutMS <= 0 {
+		return 10 * time.Second
+	}
+	return time.Duration(timeoutMS) * time.Millisecond
+}
+
 func applyTimeout(timeoutMS int) time.Duration {
 	if timeoutMS <= 0 {
 		return 5 * time.Second
@@ -385,7 +361,7 @@ func (m *Manager) executePlacementStep(step placement.PlacementPlanStep, timeout
 		return placement.InvalidPlan("step %q requires shardId", step.Action)
 	}
 	shard, ok := m.Shard(*step.ShardID)
-	if !ok || shard == nil || shard.Raft == nil {
+	if !ok || shard.Raft == nil {
 		return fmt.Errorf("cluster: shard %d has no raft group", *step.ShardID)
 	}
 	switch step.Action {

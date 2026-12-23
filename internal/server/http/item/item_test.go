@@ -2,6 +2,7 @@ package item_test
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -16,22 +17,6 @@ import (
 	"github.com/CefasDb/cefasdb/pkg/types"
 )
 
-// localWriteTargets is the single-shard test stand-in for
-// routedWriteTargets. The item package uses it through the
-// itemhttp.WriteTargets interface so the tests exercise the real Put /
-// Delete code paths against a real pebble.DB.
-type localWriteTargets struct{ db *pebble.DB }
-
-func (t localWriteTargets) PutItemWith(td types.TableDescriptor, item types.Item, opts pebble.PutOptions) error {
-	return t.db.PutItemWith(td, item, opts)
-}
-
-func (t localWriteTargets) DeleteItemWith(td types.TableDescriptor, key types.Item, opts pebble.DeleteOptions) error {
-	return t.db.DeleteItemWith(td, key, opts)
-}
-
-func (t localWriteTargets) Release() {}
-
 func newHandlers(t *testing.T) (*itemhttp.Handlers, *pebble.DB, *catalog.Catalog, func()) {
 	t.Helper()
 	db, err := pebble.Open(pebble.Options{Path: t.TempDir()})
@@ -43,19 +28,24 @@ func newHandlers(t *testing.T) (*itemhttp.Handlers, *pebble.DB, *catalog.Catalog
 		t.Fatalf("catalog: %v", err)
 	}
 	deps := itemhttp.Deps{
-		Cat:        cat,
-		StorageFor: func(_ []byte) (*pebble.DB, error) { return db, nil },
-		WriteTargetsForPK: func(_ []byte) (itemhttp.WriteTargets, error) {
-			return localWriteTargets{db: db}, nil
+		Cat: cat,
+		Put: func(_ context.Context, td types.TableDescriptor, item types.Item, opts pebble.PutOptions) error {
+			return db.PutItemWith(td, item, opts)
 		},
-		BatchWriteByShard: func(td types.TableDescriptor, ops []pebble.BatchOp) error {
+		Delete: func(_ context.Context, td types.TableDescriptor, key types.Item, opts pebble.DeleteOptions) error {
+			return db.DeleteItemWith(td, key, opts)
+		},
+		Get: func(_ context.Context, td types.TableDescriptor, key types.Item, _ bool) (types.Item, error) {
+			return db.GetItem(td.Name, td.KeySchema, key)
+		},
+		BatchWrite: func(_ context.Context, td types.TableDescriptor, ops []pebble.BatchOp) error {
 			return db.BatchWriteItem(td, ops)
 		},
-		BatchGetByShard: func(table string, ks types.KeySchema, keys []types.Item) ([]types.Item, error) {
+		BatchGet: func(_ context.Context, table string, ks types.KeySchema, keys []types.Item) ([]types.Item, error) {
 			return db.BatchGetItem(table, ks, keys)
 		},
 		EnsureStrongRead: func(_ http.ResponseWriter, _ *http.Request) bool { return true },
-		WriteWriteErr: func(w http.ResponseWriter, _ *http.Request, err error) {
+		WriteErr: func(w http.ResponseWriter, _ *http.Request, err error) {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 		},
 		ObserveWrite: func(_ []byte, _ types.Item, _ time.Time) {},

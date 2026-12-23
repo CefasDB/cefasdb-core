@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"strconv"
-	"sync"
 	"time"
 
 	"google.golang.org/grpc/codes"
@@ -77,7 +76,7 @@ func (s *GRPCServer) applyMVEagerMutation(ctx context.Context, td types.TableDes
 				s.mvObserveDuration(mv.Name, "skip_missing_key", time.Now())
 				continue
 			}
-			if err := s.writeMVRow(ctx, mv, mvItem); err != nil {
+			if err := s.writeView(ctx, mv, []pebble.BatchOp{{Op: pebble.BatchOpPut, Item: mvItem}}); err != nil {
 				return status.Errorf(codes.Internal, "mv %s write: %v", mv.Name, err)
 			}
 			s.mvObserveDuration(mv.Name, "put", started)
@@ -92,7 +91,7 @@ func (s *GRPCServer) applyMVEagerMutation(ctx context.Context, td types.TableDes
 			continue
 		}
 		mvKey := itemKeyOnly(mvItem, mv.KeySchema)
-		if err := s.deleteMVRow(ctx, mv, mvKey); err != nil {
+		if err := s.writeView(ctx, mv, []pebble.BatchOp{{Op: pebble.BatchOpDelete, Key: mvKey}}); err != nil {
 			return status.Errorf(codes.Internal, "mv %s delete: %v", mv.Name, err)
 		}
 		s.mvObserveDuration(mv.Name, "delete", started)
@@ -158,7 +157,6 @@ func (s *GRPCServer) applyMVEagerBatch(ctx context.Context, td types.TableDescri
 //     EAGER read-your-write is preserved: the call blocks until every
 //     bucket has committed (locally or remotely).
 func (s *GRPCServer) applyMVEagerBatchOneView(ctx context.Context, mv types.MaterializedViewDescriptor, ops []pebble.BatchOp) error {
-	mvTD := mvSyntheticTableDescriptor(mv)
 	mvOps := make([]pebble.BatchOp, 0, len(ops))
 	for _, op := range ops {
 		switch op.Op {
@@ -177,129 +175,12 @@ func (s *GRPCServer) applyMVEagerBatchOneView(ctx context.Context, mv types.Mate
 			mvOps = append(mvOps, pebble.BatchOp{Op: pebble.BatchOpDelete, Key: itemKeyOnly(mvItem, mv.KeySchema)})
 		}
 	}
-	if len(mvOps) == 0 {
-		return nil
-	}
-
-	if s.manager == nil {
-		// Single-node fallback: no manager, only one pebble.DB. Write
-		// every MV op against s.db with the synthetic descriptor — same
-		// behaviour the pre-cross-shard cascade gave for unit fixtures.
-		started := time.Now()
-		if err := s.db.BatchWriteItemCtx(ctx, mvTD, mvOps); err != nil {
-			return status.Errorf(codes.Internal, "mv %s: %v", mv.Name, err)
-		}
-		s.mvObserveDuration(mv.Name, "batch", started)
-		return nil
-	}
-
-	router := s.manager.Router()
-	buckets := make(map[uint32][]pebble.BatchOp, 16)
-	for _, op := range mvOps {
-		probe := op.Item
-		if op.Op == pebble.BatchOpDelete {
-			probe = op.Key
-		}
-		pkBytes, err := pkBytesFromItem(probe, mv.KeySchema)
-		if err != nil {
-			return status.Errorf(codes.Internal, "mv %s pk: %v", mv.Name, err)
-		}
-		shardID, err := router.ShardForPK(pkBytes)
-		if err != nil {
-			return status.Errorf(codes.Internal, "mv %s shard: %v", mv.Name, err)
-		}
-		buckets[shardID] = append(buckets[shardID], op)
-	}
-
 	started := time.Now()
-	if err := s.dispatchMVBuckets(ctx, mvTD, buckets); err != nil {
+	if err := s.writeView(ctx, mv, mvOps); err != nil {
 		return status.Errorf(codes.Internal, "mv %s: %v", mv.Name, err)
 	}
 	s.mvObserveDuration(mv.Name, "batch", started)
 	return nil
-}
-
-// dispatchMVBuckets runs every (shardID → ops) bucket in parallel,
-// returning the first error after all goroutines drain. Each bucket
-// routes through dispatchMVBucket which decides local vs remote.
-func (s *GRPCServer) dispatchMVBuckets(ctx context.Context, mvTD types.TableDescriptor, buckets map[uint32][]pebble.BatchOp) error {
-	switch len(buckets) {
-	case 0:
-		return nil
-	case 1:
-		for shardID, ops := range buckets {
-			return s.dispatchMVBucket(ctx, mvTD, shardID, ops)
-		}
-	}
-	var wg sync.WaitGroup
-	errCh := make(chan error, len(buckets))
-	for shardID, ops := range buckets {
-		shardID, ops := shardID, ops
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			if err := s.dispatchMVBucket(ctx, mvTD, shardID, ops); err != nil {
-				errCh <- err
-			}
-		}()
-	}
-	wg.Wait()
-	close(errCh)
-	for err := range errCh {
-		if err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-// dispatchMVBucket commits one bucket of MV ops to its owning shard.
-// MVs are RF=1: only the owning leader carries authoritative state.
-// If the local node is the current leader the bucket is written
-// directly to local pebble via BatchWriteItemLocal (no raft).
-// Otherwise the bucket is forwarded to the leader peer through
-// Replica.BatchWriteMV, which also writes locally without raft.
-//
-// MV synthetic descriptors carry no attached MVs of their own, so
-// no recursive cascade fires on either side.
-func (s *GRPCServer) dispatchMVBucket(ctx context.Context, mvTD types.TableDescriptor, shardID uint32, ops []pebble.BatchOp) error {
-	peerID, addr, isSelf, err := s.manager.LeaderEndpoint(shardID)
-	if err != nil {
-		return err
-	}
-	if isSelf {
-		sh, ok := s.manager.Shard(shardID)
-		if !ok || sh == nil || sh.Storage == nil {
-			return status.Errorf(codes.Internal, "mv %s shard %d not local", mvTD.Name, shardID)
-		}
-		return sh.Storage.BatchWriteItemLocal(mvTD, ops)
-	}
-	req := mvBatchOpsToMVPB(mvTD.Name, ops)
-	return s.manager.BatchWriteMVToPeer(ctx, peerID, addr, req)
-}
-
-// mvBatchOpsToMVPB converts MV-side BatchOps to the protobuf
-// BatchWriteMV request format used for peer dispatch.
-func mvBatchOpsToMVPB(view string, ops []pebble.BatchOp) *cefaspb.BatchWriteMVRequest {
-	out := &cefaspb.BatchWriteMVRequest{
-		View: view,
-		Ops:  make([]*cefaspb.BatchWriteOp, 0, len(ops)),
-	}
-	for _, op := range ops {
-		switch op.Op {
-		case pebble.BatchOpPut:
-			out.Ops = append(out.Ops, &cefaspb.BatchWriteOp{
-				Kind: cefaspb.BatchWriteOp_KIND_PUT,
-				Item: itemToPB(op.Item),
-			})
-		case pebble.BatchOpDelete:
-			out.Ops = append(out.Ops, &cefaspb.BatchWriteOp{
-				Kind: cefaspb.BatchWriteOp_KIND_DELETE,
-				Key:  itemToPB(op.Key),
-			})
-		}
-	}
-	return out
 }
 
 // applyMVEagerDelete cascades a base delete to every attached EAGER
@@ -353,10 +234,9 @@ func captureMVEagerMutation(db *pebble.DB, td types.TableDescriptor, newItem, de
 	return mut, nil
 }
 
-func captureMVEagerBatchMutations(dbForOp func(int) *pebble.DB, td types.TableDescriptor, ops []pebble.BatchOp) ([]mvBaseMutation, error) {
+func captureMVEagerBatchMutations(db *pebble.DB, td types.TableDescriptor, ops []pebble.BatchOp) ([]mvBaseMutation, error) {
 	muts := make([]mvBaseMutation, 0, len(ops))
 	for i, op := range ops {
-		db := dbForOp(i)
 		switch op.Op {
 		case pebble.BatchOpPut:
 			mut, err := captureMVEagerMutation(db, td, op.Item, nil)
@@ -412,7 +292,7 @@ func (s *GRPCServer) applyMVAggregateMutations(ctx context.Context, mv types.Mat
 		if len(actions) == 0 {
 			continue
 		}
-		if err := s.dispatchMVAtomicUpdate(ctx, mv, delta.key, actions); err != nil {
+		if err := s.addToView(ctx, mv, delta.key, actions); err != nil {
 			return err
 		}
 	}
@@ -494,39 +374,6 @@ func formatMVNumber(f float64) string {
 		return strconv.FormatInt(int64(f), 10)
 	}
 	return strconv.FormatFloat(f, 'g', -1, 64)
-}
-
-func (s *GRPCServer) dispatchMVAtomicUpdate(ctx context.Context, mv types.MaterializedViewDescriptor, key types.Item, actions []pebble.AtomicAction) error {
-	td := mvSyntheticTableDescriptor(mv)
-	if s.manager == nil {
-		_, err := s.db.AtomicUpdate(td, key, pebble.AtomicOptions{Actions: actions})
-		return err
-	}
-	pkBytes, err := pkBytesFromItem(key, td.KeySchema)
-	if err != nil {
-		return err
-	}
-	shardID, err := s.manager.Router().ShardForPK(pkBytes)
-	if err != nil {
-		return err
-	}
-	peerID, addr, isSelf, err := s.manager.LeaderEndpoint(shardID)
-	if err != nil {
-		return err
-	}
-	if isSelf {
-		sh, ok := s.manager.Shard(shardID)
-		if !ok || sh == nil || sh.Storage == nil {
-			return status.Errorf(codes.Internal, "mv %s shard %d not local", mv.Name, shardID)
-		}
-		_, err := sh.Storage.AtomicUpdate(td, key, pebble.AtomicOptions{Actions: actions})
-		return err
-	}
-	return s.manager.AtomicUpdateMVToPeer(ctx, peerID, addr, &cefaspb.AtomicUpdateMVRequest{
-		View:    mv.Name,
-		Key:     itemToPB(key),
-		Actions: mvAtomicActionsToPB(actions),
-	})
 }
 
 func mvAtomicActionsToPB(actions []pebble.AtomicAction) []*cefaspb.AtomicAction {
@@ -612,38 +459,6 @@ func mvSyntheticTableDescriptor(mv types.MaterializedViewDescriptor) types.Table
 		}
 	}
 	return td
-}
-
-func (s *GRPCServer) writeMVRow(ctx context.Context, mv types.MaterializedViewDescriptor, mvItem types.Item) error {
-	td := mvSyntheticTableDescriptor(mv)
-	if s.manager == nil {
-		return s.db.PutItemWithCtx(ctx, td, mvItem, pebble.PutOptions{})
-	}
-	pkBytes, err := pkBytesFromItem(mvItem, td.KeySchema)
-	if err != nil {
-		return err
-	}
-	shardID, err := s.manager.Router().ShardForPK(pkBytes)
-	if err != nil {
-		return err
-	}
-	return s.dispatchMVBucket(ctx, td, shardID, []pebble.BatchOp{{Op: pebble.BatchOpPut, Item: mvItem}})
-}
-
-func (s *GRPCServer) deleteMVRow(ctx context.Context, mv types.MaterializedViewDescriptor, mvKey types.Item) error {
-	td := mvSyntheticTableDescriptor(mv)
-	if s.manager == nil {
-		return s.db.DeleteItemWithCtx(ctx, td, mvKey, pebble.DeleteOptions{})
-	}
-	pkBytes, err := pkBytesFromItem(mvKey, td.KeySchema)
-	if err != nil {
-		return err
-	}
-	shardID, err := s.manager.Router().ShardForPK(pkBytes)
-	if err != nil {
-		return err
-	}
-	return s.dispatchMVBucket(ctx, td, shardID, []pebble.BatchOp{{Op: pebble.BatchOpDelete, Key: mvKey}})
 }
 
 // mvObserveDuration records a per-view write latency sample if

@@ -2,6 +2,7 @@ package cluster
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -9,8 +10,11 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 
+	"github.com/CefasDb/cefasdb/internal/placement"
+	pebble "github.com/CefasDb/cefasdb/internal/storage/adapter/pebble"
 	cefaspb "github.com/CefasDb/cefasdb/pkg/protocol"
 )
 
@@ -24,99 +28,105 @@ func dialPeerGRPC(ctx context.Context, addr string) (*grpc.ClientConn, error) {
 	)
 }
 
-// PeerScanShard streams every primary item from the requested logical
-// shard via a peer that hosts a replica. It tries peers in order of
-// LeaderHint → voters → non-voters, skipping this node itself. An
-// UNAVAILABLE response from a peer (it does not host the shard, or it
-// is briefly unreachable) falls through to the next peer; any other
-// gRPC error fails the whole call.
-//
-// The returned item channel closes when the stream completes or fails.
-// On failure the error channel receives one error before being closed.
-// On success the error channel is closed without sending.
-//
-// Cancelling ctx tears down the in-flight stream.
-//
-// Complexity: O(items) over the network. No retry beyond peer fallback.
-func (m *Manager) PeerScanShard(ctx context.Context, shardID uint32, table string) (<-chan *cefaspb.Item, <-chan error) {
-	items := make(chan *cefaspb.Item, 64)
-	errs := make(chan error, 1)
+// partHeader is the gRPC header that asks a peer for a part of a shard. A peer of
+// an older version ignores it and sends all the rows it has.
+const partHeader = "cefas-shard-part"
 
-	sh, ok := m.Shard(shardID)
-	if !ok {
-		errs <- fmt.Errorf("cluster: shard %d not in placement", shardID)
-		close(errs)
-		close(items)
-		return items, errs
-	}
+type wantedPart struct {
+	Ranges []placement.TokenRange `json:"ranges"`
+	Fence  uint64                 `json:"fence,omitempty"`
+}
 
+// ScanPeer visits the rows of a part of a shard that has no replica on this node,
+// from a peer that has one: its leader if that answers, or else any other. It visits
+// the rows that the peer sends, which may also be of other partitions.
+//
+// Another peer cannot go on where one stopped, so a peer that fails after its first
+// row fails the scan. Before that, an error that Moving accepts means that a peer
+// answered, and does not have the part, or not yet.
+func (m *Manager) ScanPeer(ctx context.Context, sh *Shard, part pebble.Part, table string, visit func(*cefaspb.Item) (more bool, err error)) error {
 	peers := m.candidatePeersForShard(sh)
 	if len(peers) == 0 {
-		errs <- fmt.Errorf("cluster: shard %d has no reachable peer (voters=%v nonVoters=%v)", shardID, sh.Voters, sh.NonVoters)
-		close(errs)
-		close(items)
-		return items, errs
+		return fmt.Errorf("cluster: shard %d has no reachable peer (voters=%v nonVoters=%v)", sh.ID, sh.Voters, sh.NonVoters)
 	}
-
-	go m.runPeerScanShard(ctx, peers, shardID, table, items, errs)
-	return items, errs
-}
-
-func (m *Manager) runPeerScanShard(ctx context.Context, peers []peerCandidate, shardID uint32, table string, items chan<- *cefaspb.Item, errs chan<- error) {
-	defer close(items)
-	defer close(errs)
-
-	var lastErr error
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	if part.Owns == nil {
+		raw, err := json.Marshal(wantedPart{Ranges: part.Ranges, Fence: sh.Fence})
+		if err != nil {
+			return err
+		}
+		ctx = metadata.AppendToOutgoingContext(ctx, partHeader, string(raw))
+	}
+	var behind, last error
 	for _, p := range peers {
-		err := m.streamScanShardFromPeer(ctx, p, shardID, table, items)
-		if err == nil {
-			return
+		started, err := m.scanFromPeer(ctx, p, sh.ID, table, visit)
+		if err == nil || started || ctx.Err() != nil {
+			return err
 		}
-		if ctx.Err() != nil {
-			errs <- ctx.Err()
-			return
+		switch status.Code(err) {
+		case codes.Aborted, codes.NotFound: // the peer may not know the shard yet
+			behind = err
+		case codes.Unavailable:
+			last = err
+		default:
+			return err
 		}
-		if status.Code(err) == codes.Unavailable {
-			lastErr = err
-			continue
-		}
-		errs <- fmt.Errorf("peer %s (%s) ScanShard(%s, %d): %w", p.id, p.addr, table, shardID, err)
-		return
 	}
-	if lastErr == nil {
-		lastErr = fmt.Errorf("cluster: all peers refused shard %d", shardID)
+	if behind != nil {
+		return fmt.Errorf("%w: %v", ErrReplicaBehind, behind)
 	}
-	errs <- fmt.Errorf("cluster: shard %d unreachable: %w", shardID, lastErr)
+	return fmt.Errorf("cluster: shard %d unreachable: %w", sh.ID, last)
 }
 
-func (m *Manager) streamScanShardFromPeer(ctx context.Context, p peerCandidate, shardID uint32, table string, items chan<- *cefaspb.Item) error {
-	conn, err := m.dialer()(ctx, p.addr)
+func (m *Manager) scanFromPeer(ctx context.Context, p peerCandidate, shardID uint32, table string, visit func(*cefaspb.Item) (bool, error)) (started bool, err error) {
+	conn, err := m.peerWriteConn(ctx, p.id, p.addr)
 	if err != nil {
-		return err
+		return false, status.Errorf(codes.Unavailable, "dial peer %s: %v", p.id, err)
 	}
-	defer conn.Close()
-
-	stream, err := cefaspb.NewReplicaClient(conn).ScanShard(ctx, &cefaspb.ScanShardRequest{
-		Table:   table,
-		ShardId: shardID,
-	})
+	stream, err := cefaspb.NewReplicaClient(conn).ScanShard(ctx, &cefaspb.ScanShardRequest{Table: table, ShardId: shardID})
 	if err != nil {
-		return err
+		return false, err
 	}
 	for {
 		item, err := stream.Recv()
 		if errors.Is(err, io.EOF) {
-			return nil
+			return started, nil
 		}
 		if err != nil {
-			return err
+			return started, fmt.Errorf("peer %s (%s) ScanShard(%s, %d): %w", p.id, p.addr, table, shardID, err)
 		}
-		select {
-		case items <- item:
-		case <-ctx.Done():
-			return ctx.Err()
+		started = true
+		if more, err := visit(item); err != nil || !more {
+			return true, err
 		}
 	}
+}
+
+// WantedPart returns the part of a shard that a peer asks for with ScanPeer, nil
+// for all its rows, and checks that this node has a replica which has got its rows.
+func (m *Manager) WantedPart(ctx context.Context, sh *Shard) (*pebble.Part, error) {
+	if !sh.HasReplica() {
+		return nil, m.Local(sh)
+	}
+	want := wantedPart{Fence: sh.Fence}
+	asked := false
+	if md, ok := metadata.FromIncomingContext(ctx); ok {
+		for _, raw := range md.Get(partHeader) {
+			if err := json.Unmarshal([]byte(raw), &want); err != nil {
+				return nil, fmt.Errorf("header %s: %w", partHeader, err)
+			}
+			asked = true
+		}
+	}
+	// The peer can know of a newer placement than this node.
+	if sh.Storage.Ownership().Epoch() < max(want.Fence, sh.Fence) {
+		return nil, fmt.Errorf("%w (shard %d)", ErrReplicaBehind, sh.ID)
+	}
+	if !asked {
+		return nil, nil
+	}
+	return &pebble.Part{Ranges: want.Ranges}, nil
 }
 
 type peerCandidate struct {

@@ -3,6 +3,7 @@ package pebble
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"strconv"
@@ -29,10 +30,9 @@ func planTTL(
 	if ttlAttr == "" {
 		return nil, nil
 	}
-	priorKey, err := ttlKey(table, ks, ttlAttr, prior)
-	if err != nil {
-		return nil, fmt.Errorf("ttl (prior): %w", err)
-	}
+	// A row that is older than the TTL setting can have a value that is not a
+	// time. It has no pointer to delete.
+	priorKey, _ := ttlKey(table, ks, ttlAttr, prior)
 	nextKey, err := ttlKey(table, ks, ttlAttr, next)
 	if err != nil {
 		return nil, fmt.Errorf("ttl (next): %w", err)
@@ -260,7 +260,11 @@ func (r *Reaper) sweepTable(ctx context.Context, td types.TableDescriptor, now t
 	sw := &ttlSweep{r: r, td: td, now: now}
 	for start := 0; start < len(victims) && !sw.stopped; start += ttlReaperLockGroup {
 		end := min(start+ttlReaperLockGroup, len(victims))
-		if err := sw.group(ctx, victims[start:end], keys[start:end]); err != nil {
+		err := sw.group(ctx, victims[start:end], keys[start:end])
+		if errors.Is(err, ErrRangeBusy) || errors.Is(err, ErrNotOwner) {
+			continue // a row is on its way to another shard, which will expire it
+		}
+		if err != nil {
 			return err
 		}
 	}
@@ -283,7 +287,7 @@ func (r *Reaper) collectVictims(ctx context.Context, td types.TableDescriptor, u
 		}
 		k := append([]byte(nil), it.Key()...)
 		pkHash, sk, ok := storage.ParseTTLKey(td.Name, k)
-		if !ok {
+		if !ok || !r.db.writable(binary.BigEndian.Uint64(pkHash)) {
 			continue
 		}
 		victims = append(victims, ttlVictim{

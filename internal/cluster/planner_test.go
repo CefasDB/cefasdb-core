@@ -190,7 +190,7 @@ func TestPlanSplitPolicyAvoidsDrainingAndSpreadsZones(t *testing.T) {
 
 func TestPlanRangeMovePolicyPrefersCapacitySkew(t *testing.T) {
 	cat := plannerCatalog(1)
-	cat.Shards[0].Voters = []string{"n1"}
+	cat.Shards[0].Voters = []string{"n1", "n3"}
 	n1 := cat.Nodes["n1"]
 	n1.Capacity = placement.NodeCapacity{Weight: 1, Zone: "az-a"}
 	cat.Nodes["n1"] = n1
@@ -220,8 +220,8 @@ func TestPlanRangeMovePolicyPrefersCapacitySkew(t *testing.T) {
 		t.Fatal(err)
 	}
 	got := plan.After.Shards[1].Voters
-	if len(got) != 1 || got[0] != "n2" {
-		t.Fatalf("target voters = %v, want n2", got)
+	if !sameStrings(got, []string{"n1", "n2"}) {
+		t.Fatalf("target voters = %v, want n2 and the source's first voter", got)
 	}
 	if !containsWarning(plan.Warnings, "n2(score=") {
 		t.Fatalf("missing selected-node explanation: %v", plan.Warnings)
@@ -774,8 +774,11 @@ func TestFinalizeSplitCopiesRangeAndActivatesChild(t *testing.T) {
 	if got["v"].S != "moved" {
 		t.Fatalf("child value = %q", got["v"].S)
 	}
-	if _, err := parent.Storage.GetItem(td.Name, td.KeySchema, types.Item{"id": {T: types.AttrS, S: key}}); !errors.Is(err, types.ErrItemNotFound) {
-		t.Fatalf("parent get error = %v, want ErrItemNotFound", err)
+	if _, err := parent.Storage.GetItem(td.Name, td.KeySchema, types.Item{"id": {T: types.AttrS, S: key}}); !errors.Is(err, pebble.ErrNotOwner) {
+		t.Fatalf("parent get error = %v, want ErrNotOwner", err)
+	}
+	if got := countTableDataKeys(t, parent.Storage, td.Name); got != 0 {
+		t.Fatalf("parent has %d keys of the moved row, want 0", got)
 	}
 }
 
@@ -998,8 +1001,11 @@ func TestFinalizeRangeMoveCopiesRangeAndActivatesTarget(t *testing.T) {
 	if got["v"].S != "moved" {
 		t.Fatalf("target value = %q", got["v"].S)
 	}
-	if _, err := source.Storage.GetItem(td.Name, td.KeySchema, types.Item{"id": {T: types.AttrS, S: movedKey}}); !errors.Is(err, types.ErrItemNotFound) {
-		t.Fatalf("source moved get error = %v, want ErrItemNotFound", err)
+	if _, err := source.Storage.GetItem(td.Name, td.KeySchema, types.Item{"id": {T: types.AttrS, S: movedKey}}); !errors.Is(err, pebble.ErrNotOwner) {
+		t.Fatalf("source moved get error = %v, want ErrNotOwner", err)
+	}
+	if got := countTableDataKeys(t, source.Storage, td.Name); got != 1 {
+		t.Fatalf("source has %d keys, want the row that stays", got)
 	}
 	got, err = source.Storage.GetItem(td.Name, td.KeySchema, types.Item{"id": {T: types.AttrS, S: stayKey}})
 	if err != nil {

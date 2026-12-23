@@ -301,8 +301,12 @@ func (it *textCandidateIterator) advance() {
 
 func (d *DB) walkText(ctx context.Context, td types.TableDescriptor, p textQueryPlan, visit func(types.Item, []byte) (bool, error)) error {
 	return d.runReadCtx(ctx, func() error {
+		before := d.own()
 		snap := d.db.NewSnapshot()
 		defer snap.Close()
+		if err := d.checkOwner(before, p.primaryPrefix); err != nil {
+			return err
+		}
 		first, err := openTextCandidates(snap, p, p.prefix)
 		if err != nil {
 			return err

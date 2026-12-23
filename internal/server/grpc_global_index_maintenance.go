@@ -2,14 +2,12 @@ package server
 
 import (
 	"context"
-	"sync"
 	"time"
 
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
 	pebble "github.com/CefasDb/cefasdb/internal/storage/adapter/pebble"
-	cefaspb "github.com/CefasDb/cefasdb/pkg/protocol"
 	"github.com/CefasDb/cefasdb/pkg/types"
 )
 
@@ -39,7 +37,7 @@ func (s *GRPCServer) applyGlobalIndexPut(ctx context.Context, td types.TableDesc
 			continue
 		}
 		started := time.Now()
-		if err := s.writeGIRow(ctx, gi, td.KeySchema.PK, giItem); err != nil {
+		if err := s.writeGlobalIndex(ctx, gi, td.KeySchema.PK, []pebble.BatchOp{{Op: pebble.BatchOpPut, Item: giItem}}); err != nil {
 			return status.Errorf(codes.Internal, "gi %s write: %v", gi.Name, err)
 		}
 		s.giObserveDuration(gi.Name, "put", started)
@@ -69,7 +67,7 @@ func (s *GRPCServer) applyGlobalIndexDelete(ctx context.Context, td types.TableD
 		}
 		giKey := giKeyOnly(giItem, gi.IndexedColumn, td.KeySchema.PK)
 		started := time.Now()
-		if err := s.deleteGIRow(ctx, gi, td.KeySchema.PK, giKey); err != nil {
+		if err := s.writeGlobalIndex(ctx, gi, td.KeySchema.PK, []pebble.BatchOp{{Op: pebble.BatchOpDelete, Key: giKey}}); err != nil {
 			return status.Errorf(codes.Internal, "gi %s delete: %v", gi.Name, err)
 		}
 		s.giObserveDuration(gi.Name, "delete", started)
@@ -101,7 +99,6 @@ func (s *GRPCServer) applyGlobalIndexBatch(ctx context.Context, td types.TableDe
 }
 
 func (s *GRPCServer) applyGlobalIndexBatchOneIndex(ctx context.Context, td types.TableDescriptor, gi types.GlobalIndexDescriptor, ops []pebble.BatchOp) error {
-	giTD := giSyntheticTableDescriptor(gi, td.KeySchema.PK)
 	giOps := make([]pebble.BatchOp, 0, len(ops))
 	for _, op := range ops {
 		switch op.Op {
@@ -122,150 +119,12 @@ func (s *GRPCServer) applyGlobalIndexBatchOneIndex(ctx context.Context, td types
 			})
 		}
 	}
-	if len(giOps) == 0 {
-		return nil
-	}
-
-	if s.manager == nil {
-		started := time.Now()
-		if err := s.db.BatchWriteItemCtx(ctx, giTD, giOps); err != nil {
-			return status.Errorf(codes.Internal, "gi %s: %v", gi.Name, err)
-		}
-		s.giObserveDuration(gi.Name, "batch", started)
-		return nil
-	}
-
-	router := s.manager.Router()
-	buckets := make(map[uint32][]pebble.BatchOp, 16)
-	for _, op := range giOps {
-		probe := op.Item
-		if op.Op == pebble.BatchOpDelete {
-			probe = op.Key
-		}
-		pkBytes, err := pkBytesFromItem(probe, giTD.KeySchema)
-		if err != nil {
-			return status.Errorf(codes.Internal, "gi %s pk: %v", gi.Name, err)
-		}
-		shardID, err := router.ShardForPK(pkBytes)
-		if err != nil {
-			return status.Errorf(codes.Internal, "gi %s shard: %v", gi.Name, err)
-		}
-		buckets[shardID] = append(buckets[shardID], op)
-	}
-
 	started := time.Now()
-	if err := s.dispatchGIBuckets(ctx, gi, giTD, buckets); err != nil {
+	if err := s.writeGlobalIndex(ctx, gi, td.KeySchema.PK, giOps); err != nil {
 		return status.Errorf(codes.Internal, "gi %s: %v", gi.Name, err)
 	}
 	s.giObserveDuration(gi.Name, "batch", started)
 	return nil
-}
-
-func (s *GRPCServer) dispatchGIBuckets(ctx context.Context, gi types.GlobalIndexDescriptor, giTD types.TableDescriptor, buckets map[uint32][]pebble.BatchOp) error {
-	switch len(buckets) {
-	case 0:
-		return nil
-	case 1:
-		for shardID, ops := range buckets {
-			return s.dispatchGIBucket(ctx, gi, giTD, shardID, ops)
-		}
-	}
-	var wg sync.WaitGroup
-	errCh := make(chan error, len(buckets))
-	for shardID, ops := range buckets {
-		shardID, ops := shardID, ops
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			if err := s.dispatchGIBucket(ctx, gi, giTD, shardID, ops); err != nil {
-				errCh <- err
-			}
-		}()
-	}
-	wg.Wait()
-	close(errCh)
-	for err := range errCh {
-		if err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-// dispatchGIBucket commits one bucket of GI pointer ops to its
-// owning shard. Same RF=1 contract as the MV cascade: local-leader
-// writes go straight to pebble (BatchWriteItemLocal), remote-leader
-// buckets are forwarded via Replica.BatchWriteGI.
-func (s *GRPCServer) dispatchGIBucket(ctx context.Context, gi types.GlobalIndexDescriptor, giTD types.TableDescriptor, shardID uint32, ops []pebble.BatchOp) error {
-	peerID, addr, isSelf, err := s.manager.LeaderEndpoint(shardID)
-	if err != nil {
-		return err
-	}
-	if isSelf {
-		sh, ok := s.manager.Shard(shardID)
-		if !ok || sh == nil || sh.Storage == nil {
-			return status.Errorf(codes.Internal, "gi %s shard %d not local", gi.Name, shardID)
-		}
-		return sh.Storage.BatchWriteItemLocal(giTD, ops)
-	}
-	req := giBatchOpsToPB(gi.Name, ops)
-	return s.manager.BatchWriteGIToPeer(ctx, peerID, addr, req)
-}
-
-func giBatchOpsToPB(index string, ops []pebble.BatchOp) *cefaspb.BatchWriteGIRequest {
-	out := &cefaspb.BatchWriteGIRequest{
-		Index: index,
-		Ops:   make([]*cefaspb.BatchWriteOp, 0, len(ops)),
-	}
-	for _, op := range ops {
-		switch op.Op {
-		case pebble.BatchOpPut:
-			out.Ops = append(out.Ops, &cefaspb.BatchWriteOp{
-				Kind: cefaspb.BatchWriteOp_KIND_PUT,
-				Item: itemToPB(op.Item),
-			})
-		case pebble.BatchOpDelete:
-			out.Ops = append(out.Ops, &cefaspb.BatchWriteOp{
-				Kind: cefaspb.BatchWriteOp_KIND_DELETE,
-				Key:  itemToPB(op.Key),
-			})
-		}
-	}
-	return out
-}
-
-// writeGIRow dispatches a single put to the index's owning shard,
-// reusing the per-bucket pipeline.
-func (s *GRPCServer) writeGIRow(ctx context.Context, gi types.GlobalIndexDescriptor, basePKCol string, giItem types.Item) error {
-	giTD := giSyntheticTableDescriptor(gi, basePKCol)
-	if s.manager == nil {
-		return s.db.PutItemWithCtx(ctx, giTD, giItem, pebble.PutOptions{})
-	}
-	pkBytes, err := pkBytesFromItem(giItem, giTD.KeySchema)
-	if err != nil {
-		return err
-	}
-	shardID, err := s.manager.Router().ShardForPK(pkBytes)
-	if err != nil {
-		return err
-	}
-	return s.dispatchGIBucket(ctx, gi, giTD, shardID, []pebble.BatchOp{{Op: pebble.BatchOpPut, Item: giItem}})
-}
-
-func (s *GRPCServer) deleteGIRow(ctx context.Context, gi types.GlobalIndexDescriptor, basePKCol string, giKey types.Item) error {
-	giTD := giSyntheticTableDescriptor(gi, basePKCol)
-	if s.manager == nil {
-		return s.db.DeleteItemWithCtx(ctx, giTD, giKey, pebble.DeleteOptions{})
-	}
-	pkBytes, err := pkBytesFromItem(giKey, giTD.KeySchema)
-	if err != nil {
-		return err
-	}
-	shardID, err := s.manager.Router().ShardForPK(pkBytes)
-	if err != nil {
-		return err
-	}
-	return s.dispatchGIBucket(ctx, gi, giTD, shardID, []pebble.BatchOp{{Op: pebble.BatchOpDelete, Key: giKey}})
 }
 
 // deriveGIItem builds the pointer-row item from a base mutation.

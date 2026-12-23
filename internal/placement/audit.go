@@ -101,7 +101,7 @@ func (c *placementAuditCollector) add(issue PlacementAuditIssue) bool {
 }
 
 func AuditPlacementCatalog(cat PlacementCatalog, req PlacementAuditRequest) PlacementAuditReport {
-	cat.Normalize()
+	cat = cat.normalized()
 	report := PlacementAuditReport{
 		CheckedAtUnix:          time.Now().Unix(),
 		PlacementEpoch:         cat.Epoch,

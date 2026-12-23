@@ -103,36 +103,31 @@ func (d *DB) memoryGet(table string, key []byte) ([]byte, bool) {
 	return append([]byte(nil), v...), true
 }
 
-// memoryVisit is visitRowsCtx over the in-memory copy of a table. Stored
-// rows are replaced, never modified, so they can be visited without a copy
-// and without holding the lock.
-func (d *DB) memoryVisit(table string, lower, upper []byte, desc bool, visit RowVisitor) error {
-	type entry struct {
-		key string
-		row []byte
-	}
-	var rows []entry
+type memRow struct {
+	key string
+	row []byte
+}
+
+// memorySorted returns the rows in [lower, upper) of the in-memory copy of a
+// table, in the order of a scan. Stored rows are replaced, never modified, so
+// they need no copy, and no lock after this.
+func (d *DB) memorySorted(table string, lower, upper []byte, desc bool) []memRow {
+	var rows []memRow
 	low, high := string(lower), string(upper)
 	d.memMu.RLock()
 	for k, v := range d.memTables[table] {
 		if k >= low && (upper == nil || k < high) {
-			rows = append(rows, entry{k, v})
+			rows = append(rows, memRow{k, v})
 		}
 	}
 	d.memMu.RUnlock()
-
-	slices.SortFunc(rows, func(a, b entry) int {
+	slices.SortFunc(rows, func(a, b memRow) int {
 		if desc {
 			a, b = b, a
 		}
 		return strings.Compare(a.key, b.key)
 	})
-	for _, r := range rows {
-		if more, err := visit([]byte(r.key), r.row); err != nil || !more {
-			return err
-		}
-	}
-	return nil
+	return rows
 }
 
 func (d *DB) MemoryTableFootprint(table string) int64 {

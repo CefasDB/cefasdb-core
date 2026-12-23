@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"net/http"
 	"time"
+
+	"github.com/CefasDb/cefasdb/internal/cluster"
 )
 
 const probeTimeout = time.Second
@@ -129,18 +131,19 @@ func (s *Server) storageProbeComponents(ctx context.Context) []probeComponent {
 	shards := s.manager.Shards()
 	out := make([]probeComponent, 0, len(shards))
 	for _, sh := range shards {
-		name := "storage"
-		if sh != nil {
-			name = fmt.Sprintf("storage/shard-%d", sh.ID)
-		}
-		if sh == nil || sh.Storage == nil {
+		name := fmt.Sprintf("storage/shard-%d", sh.ID)
+		switch {
+		case sh.HasReplica():
+			out = append(out, probeComponentFromError(name, sh.Storage.Health(ctx)))
+		case onThisNode(sh):
 			out = append(out, probeComponentFromError(name, fmt.Errorf("storage not open")))
-			continue
 		}
-		out = append(out, probeComponentFromError(name, sh.Storage.Health(ctx)))
 	}
 	return out
 }
+
+// onThisNode reports whether this node must have a replica of a shard.
+func onThisNode(sh *cluster.Shard) bool { return sh.IsLocalVoter || sh.IsLocalNonVoter }
 
 func probeComponentFromError(name string, err error) probeComponent {
 	c := probeComponent{Name: name, OK: err == nil}
@@ -220,10 +223,7 @@ func (s *Server) raftReadinessError() error {
 		}
 		var first error
 		for _, sh := range shards {
-			if sh == nil {
-				if first == nil {
-					first = fmt.Errorf("missing shard")
-				}
+			if !onThisNode(sh) {
 				continue
 			}
 			if sh.Storage == nil {

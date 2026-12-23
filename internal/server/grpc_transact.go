@@ -58,14 +58,7 @@ func (s *GRPCServer) TransactWriteItems(ctx context.Context, req *cefaspb.Transa
 	// its check and the write.
 	batchOps := make([]pebble.BatchOp, 0, len(ops))
 	var checks []pebble.BatchCheck
-	mirrorBuckets := make(map[*pebble.DB][]pebble.BatchOp)
-	var primary *pebble.DB
-	var releases []func()
-	defer func() {
-		for i := len(releases) - 1; i >= 0; i-- {
-			releases[i]()
-		}
-	}()
+	pks := make([][]byte, 0, len(ops))
 	seen := make(map[string]int, len(ops))
 	for i, op := range ops {
 		key, err := transactKey(op, td.KeySchema)
@@ -84,16 +77,7 @@ func (s *GRPCServer) TransactWriteItems(ctx context.Context, req *cefaspb.Transa
 			return nil, status.Errorf(codes.InvalidArgument, "ops[%d]: same item as ops[%d]; a transaction may touch each item once", i, first)
 		}
 		seen[dup] = i
-		targets, err := s.writeTargetsForPK(pkBytes)
-		if err != nil {
-			return nil, mapStorageErr(err)
-		}
-		releases = append(releases, targets.Release)
-		if primary == nil {
-			primary = targets.primary
-		} else if primary != targets.primary {
-			return nil, status.Errorf(codes.FailedPrecondition, "ops[%d]: cross-shard transactions not supported in v1", i)
-		}
+		pks = append(pks, pkBytes)
 
 		if cond := strings.TrimSpace(op.GetConditionExpression()); cond != "" {
 			if _, err := storage.ParseCondition(cond); err != nil {
@@ -109,53 +93,60 @@ func (s *GRPCServer) TransactWriteItems(ctx context.Context, req *cefaspb.Transa
 			}
 			checks = append(checks, pebble.BatchCheck{Index: i, Key: key, Condition: cond, Binds: binds})
 		}
-		var batchOp *pebble.BatchOp
 		switch x := op.GetOp().(type) {
 		case *cefaspb.TransactWriteOp_Put_:
 			item, err := pbToItem(x.Put.GetItem())
 			if err != nil {
 				return nil, status.Errorf(codes.InvalidArgument, "ops[%d].put.item: %v", i, err)
 			}
-			next := pebble.BatchOp{Op: pebble.BatchOpPut, Item: item}
-			batchOp = &next
+			batchOps = append(batchOps, pebble.BatchOp{Op: pebble.BatchOpPut, Item: item})
 		case *cefaspb.TransactWriteOp_Delete_:
-			next := pebble.BatchOp{Op: pebble.BatchOpDelete, Key: key}
-			batchOp = &next
+			batchOps = append(batchOps, pebble.BatchOp{Op: pebble.BatchOpDelete, Key: key})
 		case *cefaspb.TransactWriteOp_ConditionCheck_:
 			// Only a check; emits no mutation.
 		default:
 			return nil, status.Errorf(codes.InvalidArgument, "ops[%d]: missing op", i)
 		}
-		if batchOp != nil {
-			batchOps = append(batchOps, *batchOp)
-			for _, mirror := range targets.mirrors {
-				mirrorBuckets[mirror] = append(mirrorBuckets[mirror], *batchOp)
-			}
-		}
 	}
-	if len(batchOps) == 0 && len(checks) > 0 {
-		if err := primary.BatchWriteItemCheckedCtx(ctx, td, nil, checks); err != nil {
-			return nil, mapTransactErr(err)
+	var pluginPlan pluginIndexWritePlan
+	err = s.on(ctx, pks[0], func(db *pebble.DB) (err error) {
+		if err := s.onOneShard(pks); err != nil {
+			return err
 		}
+		if pluginPlan, err = s.planPluginIndexBatch(db, td, batchOps); err != nil {
+			return err
+		}
+		return db.BatchWriteItemCheckedCtx(ctx, td, batchOps, checks)
+	})
+	if err != nil {
+		return nil, mapTransactErr(err)
 	}
-	if len(batchOps) > 0 {
-		pluginPlan, err := s.planPluginIndexBatch(primary, td, batchOps)
-		if err != nil {
-			return nil, mapWriteMutationErr(err)
-		}
-		if err := primary.BatchWriteItemCheckedCtx(ctx, td, batchOps, checks); err != nil {
-			return nil, mapTransactErr(err)
-		}
-		for mirror, mirrorOps := range mirrorBuckets {
-			if err := mirror.BatchWriteItemCtx(ctx, td, mirrorOps); err != nil {
-				return nil, mapStorageErr(err)
-			}
-		}
-		if err := s.applyPluginIndexPlan(pluginPlan); err != nil {
-			return nil, mapWriteMutationErr(err)
-		}
+	if err := s.applyPluginIndexPlan(pluginPlan); err != nil {
+		return nil, mapWriteMutationErr(err)
 	}
 	return &cefaspb.TransactWriteItemsResponse{}, nil
+}
+
+// onOneShard returns an error unless one shard has the partitions of all the ops of
+// a transaction. If that is by an old placement, the shard itself refuses the ops.
+func (s *GRPCServer) onOneShard(pks [][]byte) error {
+	if s.manager == nil {
+		return nil
+	}
+	router := s.manager.Router()
+	var first uint32
+	for i, pk := range pks {
+		shard, err := router.ShardForPK(pk)
+		if err != nil {
+			return err
+		}
+		if i == 0 {
+			first = shard
+		} else if shard != first {
+			return status.Errorf(codes.FailedPrecondition, "ops[%d]: cross-shard transactions not supported in v1", i)
+		}
+	}
+	return nil
 }
 
 // TransactGetItems fans a single round of reads. v1 single-table,
@@ -197,7 +188,7 @@ func (s *GRPCServer) TransactGetItems(ctx context.Context, req *cefaspb.Transact
 		}
 		keys = append(keys, k)
 	}
-	got, err := s.batchGetFanOut(ctx, table, td.KeySchema, keys)
+	got, err := s.batchGet(ctx, table, td.KeySchema, keys)
 	if err != nil {
 		return nil, mapStorageErr(err)
 	}
@@ -292,5 +283,5 @@ func mapTransactErr(err error) error {
 	if errors.As(err, &failed) {
 		return status.Error(codes.FailedPrecondition, failed.Error())
 	}
-	return mapStorageErr(err)
+	return mapWriteMutationErr(err)
 }

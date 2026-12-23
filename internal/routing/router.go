@@ -10,9 +10,8 @@ import (
 	"fmt"
 	"sort"
 
-	"github.com/cespare/xxhash/v2"
-
 	"github.com/CefasDb/cefasdb/internal/placement"
+	"github.com/CefasDb/cefasdb/internal/storage"
 )
 
 // ErrNoShardForToken is returned by Router.ShardForPK / ShardForUint64
@@ -60,11 +59,12 @@ func NewRouter(n int) *Router {
 }
 
 func NewRouterFromCatalog(cat placement.PlacementCatalog) (*Router, error) {
+	cat = cat.Clone()
 	cat.Normalize()
 	if err := placement.ValidatePlacement(cat); err != nil {
 		return nil, err
 	}
-	r := &Router{catalog: cat.Clone()}
+	r := &Router{catalog: cat}
 	if cat.Strategy == placement.PlacementStrategyTokenRange {
 		for _, sh := range cat.Shards {
 			if !sh.State.Routable() {
@@ -151,7 +151,7 @@ func (r *Router) ShardForPK(pkBytes []byte) (uint32, error) {
 }
 
 func (r *Router) TokenForPK(pkBytes []byte) uint64 {
-	return xxhash.Sum64(pkBytes)
+	return storage.TokenForPK(pkBytes)
 }
 
 // ShardForUint64 routes a precomputed hash directly. Useful when the

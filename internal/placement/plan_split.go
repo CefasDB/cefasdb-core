@@ -1,6 +1,10 @@
 package placement
 
-import "fmt"
+import (
+	"fmt"
+	"slices"
+	"strings"
+)
 
 // planSplit derives the placement-plan that splits one
 // PlacementStrategyTokenRange shard in two. The parent shard keeps
@@ -20,7 +24,7 @@ func planSplit(cat PlacementCatalog, req PlacementPlanRequest) (PlacementPlan, e
 	if err != nil {
 		return PlacementPlan{}, err
 	}
-	voters, policyWarnings, err := splitChildVoters(cat, shard, req)
+	voters, policyWarnings, err := newShardVoters(cat, shard, req)
 	if err != nil {
 		return PlacementPlan{}, err
 	}
@@ -84,20 +88,34 @@ func splitNewShardID(cat PlacementCatalog, req PlacementPlanRequest) (uint32, er
 	return newShardID, nil
 }
 
-// splitChildVoters resolves the voter set for the child shard:
-// either the explicit TargetVoters list (validated against the
+// newShardVoters resolves the voter set of a shard that gets its rows from
+// another one: either the explicit TargetVoters list (validated against the
 // catalog) or one chosen by the placement policy. policyWarnings is
 // non-empty only when the policy selected the voters and produced
-// advisory notes.
-func splitChildVoters(cat PlacementCatalog, parent ShardPlacement, req PlacementPlanRequest) ([]string, []string, error) {
+// advisory notes. The two shards have a voter in common, because the node
+// that moves the rows leads both.
+func newShardVoters(cat PlacementCatalog, source ShardPlacement, req PlacementPlanRequest) (voters, policyWarnings []string, err error) {
 	if len(req.TargetVoters) > 0 {
 		if err := validateNodeSet(cat, req.TargetVoters, minVoters(req.MinVoters)); err != nil {
 			return nil, nil, err
 		}
-		return sortedUnique(req.TargetVoters), nil, nil
+		voters = sortedUnique(req.TargetVoters)
+	} else {
+		var required []string
+		for _, id := range append([]string{source.LeaderHint}, source.Voters...) {
+			if node, ok := cat.Nodes[id]; ok && (node.State == "" || node.State == NodeStateActive) {
+				required = []string{id}
+				break
+			}
+		}
+		if voters, policyWarnings, err = selectPlacementVoters(cat, targetVoterCount(req.MinVoters, source.Voters), required); err != nil {
+			return nil, nil, err
+		}
 	}
-	voterCount := targetVoterCount(req.MinVoters, parent.Voters)
-	return selectPlacementVoters(cat, voterCount, nil)
+	if len(source.Voters) > 0 && !slices.ContainsFunc(voters, func(id string) bool { return containsString(source.Voters, id) }) {
+		return nil, nil, InvalidPlan("the new shard needs a voter of shard %d (%s), because one node leads both while it moves the rows", source.ID, strings.Join(source.Voters, ","))
+	}
+	return voters, policyWarnings, nil
 }
 
 // applySplitTransition mutates the catalog to reflect the in-flight
@@ -129,7 +147,7 @@ func applySplitTransition(cat PlacementCatalog, shardIdx int, newShardID uint32,
 func buildSplitPlan(cat, after PlacementCatalog, newShardID uint32, childRange TokenRange, policyWarnings []string) PlacementPlan {
 	warnings := []string{
 		"split apply opens the child shard online and publishes a transition placement; the parent keeps serving the full range until split finalize copies data and activates the child",
-		"split finalize still requires writesQuiesced=true until live split catch-up is implemented",
+		"until then one node leads shard 0, the parent and the child; the writes to the child's range wait for a moment when it takes over",
 	}
 	warnings = append(warnings, policyWarnings...)
 	return PlacementPlan{

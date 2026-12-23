@@ -254,24 +254,6 @@ func TestManagerPreservesLegacyModuloForExistingShardState(t *testing.T) {
 	}
 }
 
-func TestRouteForPKRejectsStaleEpoch(t *testing.T) {
-	mgr, err := cluster.Open(context.Background(), cluster.Config{
-		Root:      t.TempDir(),
-		Shards:    2,
-		SelfID:    "n0",
-		LogOutput: io.Discard,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer mgr.Close()
-
-	_, err = mgr.RouteForPK([]byte("k"), mgr.RoutingEpoch()+1)
-	if !errors.Is(err, cluster.ErrStaleRoute) {
-		t.Fatalf("error = %v, want ErrStaleRoute", err)
-	}
-}
-
 func TestManagerSeparatesRaftStore(t *testing.T) {
 	if testing.Short() {
 		t.Skip("short")

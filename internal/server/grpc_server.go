@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -38,14 +37,10 @@ type GRPCServer struct {
 	cefaspb.UnimplementedCefasServer
 	cefaspb.UnimplementedReplicaServer
 
-	db        *pebble.DB
-	cat       *catalog.Catalog
-	cluster   Cluster          // nil in single-node mode
+	core
 	stream    ChangeStream     // nil when no CDC source attached
-	manager   *cluster.Manager // nil in single-shard mode
 	plugins   *plugin.Registry // nil → uses plugin.Default
 	pluginsMu sync.RWMutex
-	metrics   *metrics.Metrics // nil when metrics disabled
 	backups   BackupSchedulerStatusProvider
 	lifecycle *Lifecycle
 
@@ -55,7 +50,7 @@ type GRPCServer struct {
 // NewGRPCServer wires the gRPC handler over the same storage / catalog
 // instances the HTTP server uses. Cluster may be nil.
 func NewGRPCServer(db *pebble.DB, cat *catalog.Catalog, cluster Cluster) *GRPCServer {
-	s := &GRPCServer{db: db, cat: cat, cluster: cluster}
+	s := &GRPCServer{core: core{db: db, cat: cat, cluster: cluster}}
 	if db != nil {
 		if cat != nil {
 			db.AttachTTLResolver(cat.Describe)
@@ -86,15 +81,10 @@ func (s *GRPCServer) StopMVScheduler() {
 // AttachManager wires the multi-shard manager onto the gRPC handler.
 // Without it the handler routes every write to s.db (single-shard).
 func (s *GRPCServer) AttachManager(m *cluster.Manager) {
-	s.manager = m
-	if m != nil && s.cat != nil {
-		for _, sh := range m.Shards() {
-			if sh != nil && sh.Storage != nil {
-				sh.Storage.AttachTTLResolver(s.cat.Describe)
-			}
-		}
+	s.attachManager(m)
+	if m != nil {
+		m.OnOpen(func(sh *cluster.Shard) { s.attachServiceLevelLaneResolver(sh.Storage) })
 	}
-	s.attachServiceLevelLaneResolvers()
 }
 
 // AttachPluginRegistry overrides the default plugin registry. The
@@ -111,12 +101,6 @@ func (s *GRPCServer) AttachPluginRegistry(r *plugin.Registry) {
 func (s *GRPCServer) AttachMetrics(m *metrics.Metrics) { s.metrics = m }
 
 func (s *GRPCServer) AttachBackupScheduler(p BackupSchedulerStatusProvider) { s.backups = p }
-
-func (s *GRPCServer) attachServiceLevelLaneResolvers() {
-	for _, db := range s.allShards() {
-		s.attachServiceLevelLaneResolver(db)
-	}
-}
 
 func (s *GRPCServer) attachServiceLevelLaneResolver(db *pebble.DB) {
 	if db == nil {
@@ -138,7 +122,7 @@ func (s *GRPCServer) attachServiceLevelLaneResolver(db *pebble.DB) {
 }
 
 func (s *GRPCServer) invalidateServiceLevelLaneShares(name string) {
-	for _, db := range s.allShards() {
+	for _, db := range s.allStores() {
 		if db != nil {
 			db.InvalidateServiceLevelShares(name)
 		}
@@ -154,90 +138,6 @@ func (s *GRPCServer) pluginRegistry() *plugin.Registry {
 	return plugin.Default
 }
 
-func (s *GRPCServer) readStorageFor(pkBytes []byte) (*pebble.DB, error) {
-	if s.manager == nil {
-		return s.db, nil
-	}
-	shard, err := s.manager.ReadShardForPK(pkBytes, 0)
-	if err != nil {
-		return nil, err
-	}
-	if shard.Storage == nil {
-		return nil, fmt.Errorf("cluster: read shard %d has no storage", shard.ID)
-	}
-	if s.cat != nil {
-		shard.Storage.AttachTTLResolver(s.cat.Describe)
-	}
-	return shard.Storage, nil
-}
-
-func (s *GRPCServer) allShards() []*pebble.DB {
-	if s.manager == nil {
-		return []*pebble.DB{s.db}
-	}
-	out := make([]*pebble.DB, 0, len(s.manager.Shards()))
-	for _, sh := range s.manager.Shards() {
-		if sh == nil || sh.Storage == nil {
-			continue
-		}
-		if s.cat != nil {
-			sh.Storage.AttachTTLResolver(s.cat.Describe)
-		}
-		out = append(out, sh.Storage)
-	}
-	return out
-}
-
-func (s *GRPCServer) readShardStores() ([]*pebble.DB, error) {
-	if s.manager == nil {
-		return []*pebble.DB{s.db}, nil
-	}
-	shards, err := s.manager.ReadShards(0)
-	if err != nil {
-		return nil, err
-	}
-	out := make([]*pebble.DB, 0, len(shards))
-	for _, sh := range shards {
-		if sh.Storage == nil {
-			return nil, fmt.Errorf("cluster: read shard %d has no storage", sh.ID)
-		}
-		if s.cat != nil {
-			sh.Storage.AttachTTLResolver(s.cat.Describe)
-		}
-		out = append(out, sh.Storage)
-	}
-	return out, nil
-}
-
-func (s *GRPCServer) compact(table string, lower, upper []byte, parallelize bool) ([]pebble.CompactionResult, error) {
-	dbs := s.allShards()
-	results := make([]pebble.CompactionResult, 0, len(dbs))
-	if table != "" {
-		if _, err := s.cat.Describe(table); err != nil {
-			return nil, err
-		}
-		for _, db := range dbs {
-			res, err := db.CompactTable(table, parallelize)
-			if err != nil {
-				return nil, err
-			}
-			results = append(results, res)
-		}
-		return results, nil
-	}
-	if len(lower) == 0 || len(upper) == 0 {
-		return nil, fmt.Errorf("table or lower/upper range is required")
-	}
-	for _, db := range dbs {
-		res, err := db.CompactRange(lower, upper, parallelize)
-		if err != nil {
-			return nil, err
-		}
-		results = append(results, res)
-	}
-	return results, nil
-}
-
 // ---------- schema ----------
 
 func (s *GRPCServer) CreateTable(ctx context.Context, req *cefaspb.CreateTableRequest) (*cefaspb.CreateTableResponse, error) {
@@ -247,6 +147,7 @@ func (s *GRPCServer) CreateTable(ctx context.Context, req *cefaspb.CreateTableRe
 	if err := requireTableScope(ctx, auth.ScopeTableCreate, td.Name); err != nil {
 		return nil, err
 	}
+	defer s.lockTables()()
 	if err := s.cat.Create(td); err != nil {
 		return nil, mapStorageErr(err)
 	}
@@ -254,7 +155,7 @@ func (s *GRPCServer) CreateTable(ctx context.Context, req *cefaspb.CreateTableRe
 	if err != nil {
 		return nil, mapStorageErr(err)
 	}
-	addTableToShards(s.manager, created)
+	s.addTableToShards(created)
 	return &cefaspb.CreateTableResponse{Descriptor_: tableDescriptorToPB(created)}, nil
 }
 
@@ -292,7 +193,7 @@ func (s *GRPCServer) enrichTableDescriptor(td types.TableDescriptor) types.Table
 		return td
 	}
 	var bytes int64
-	for _, db := range s.allShards() {
+	for _, db := range s.allStores() {
 		_ = db.LoadMemoryTable(td.Name)
 		bytes += db.MemoryTableFootprint(td.Name)
 	}
@@ -306,10 +207,11 @@ func (s *GRPCServer) DropTable(ctx context.Context, req *cefaspb.DropTableReques
 	if err := requireTableScope(ctx, auth.ScopeTableDrop, req.GetName()); err != nil {
 		return nil, err
 	}
+	defer s.lockTables()()
 	if err := s.cat.Drop(req.GetName()); err != nil {
 		return nil, mapStorageErr(err)
 	}
-	if err := removeDroppedTable(s.db, s.manager, s.cat, req.GetName()); err != nil {
+	if err := s.removeDroppedTable(req.GetName()); err != nil {
 		return nil, mapStorageErr(err)
 	}
 	return &cefaspb.DropTableResponse{}, nil
@@ -325,6 +227,7 @@ func (s *GRPCServer) UpdateTimeToLive(ctx context.Context, req *cefaspb.UpdateTi
 	if spec == nil {
 		return nil, status.Error(codes.InvalidArgument, "TimeToLiveSpecification required")
 	}
+	defer s.lockTables()()
 	td, err := s.cat.Describe(req.GetTableName())
 	if err != nil {
 		return nil, mapStorageErr(err)
@@ -340,19 +243,7 @@ func (s *GRPCServer) UpdateTimeToLive(ctx context.Context, req *cefaspb.UpdateTi
 	if err := s.cat.UpdateTable(td); err != nil {
 		return nil, mapStorageErr(err)
 	}
-	if s.manager != nil {
-		for i, sh := range s.manager.Shards() {
-			if i == 0 {
-				continue
-			}
-			if sh == nil || sh.Storage == nil {
-				continue
-			}
-			if cat, cerr := catalog.New(sh.Storage); cerr == nil {
-				_ = cat.UpdateTable(td)
-			}
-		}
-	}
+	s.updateTableOnShards(td)
 	return &cefaspb.UpdateTimeToLiveResponse{
 		TimeToLiveSpecification: &cefaspb.TimeToLiveSpecification{
 			Enabled:       td.TTLAttribute != "",
@@ -406,28 +297,25 @@ func (s *GRPCServer) PutItem(ctx context.Context, req *cefaspb.PutItemRequest) (
 	if err != nil {
 		return nil, status.Error(codes.InvalidArgument, err.Error())
 	}
-	targets, err := s.writeTargetsForPK(pkBytes)
-	if err != nil {
-		return nil, mapStorageErr(err)
-	}
-	defer targets.Release()
-	pluginPlan, err := s.planPluginIndexPut(targets.primary, td, item)
-	if err != nil {
-		return nil, mapWriteMutationErr(err)
-	}
 	hasAggMV, err := s.tableHasAggregatingEagerMV(td)
 	if err != nil {
 		return nil, mapWriteMutationErr(err)
 	}
+	var pluginPlan pluginIndexWritePlan
 	var mvMut mvBaseMutation
-	if hasAggMV {
-		mvMut, err = captureMVEagerMutation(targets.primary, td, item, nil)
-		if err != nil {
-			return nil, mapWriteMutationErr(err)
+	err = s.on(ctx, pkBytes, func(db *pebble.DB) (err error) {
+		if pluginPlan, err = s.planPluginIndexPut(db, td, item); err != nil {
+			return err
 		}
-	}
-	if err := targets.PutItemWithCtx(ctx, td, item, pebble.PutOptions{Condition: req.GetCondition(), Binds: binds}); err != nil {
-		return nil, mapStorageErr(err)
+		if hasAggMV {
+			if mvMut, err = captureMVEagerMutation(db, td, item, nil); err != nil {
+				return err
+			}
+		}
+		return db.PutItemWithCtx(ctx, td, item, pebble.PutOptions{Condition: req.GetCondition(), Binds: binds})
+	})
+	if err != nil {
+		return nil, mapWriteMutationErr(err)
 	}
 	if err := s.applyPluginIndexPlan(pluginPlan); err != nil {
 		return nil, mapWriteMutationErr(err)
@@ -457,8 +345,9 @@ func (s *GRPCServer) GetItem(ctx context.Context, req *cefaspb.GetItemRequest) (
 		auth.WildcardScope(auth.ScopeItemRead)); err != nil {
 		return nil, err
 	}
-	if req.GetConsistency() == cefaspb.Consistency_CONSISTENCY_STRONG {
-		if err := s.strongReadGate(); err != nil {
+	strong := req.GetConsistency() == cefaspb.Consistency_CONSISTENCY_STRONG
+	if strong {
+		if err := s.nodeStrongReadGate(); err != nil {
 			return nil, err
 		}
 	}
@@ -470,11 +359,11 @@ func (s *GRPCServer) GetItem(ctx context.Context, req *cefaspb.GetItemRequest) (
 	if err != nil {
 		return nil, status.Error(codes.InvalidArgument, err.Error())
 	}
-	db, err := s.readStorageFor(pkBytes)
-	if err != nil {
-		return nil, mapStorageErr(err)
-	}
-	rawItem, err := db.GetEncodedItemForKeyCtx(ctx, req.GetTable(), ks, pbKeyType(req.GetKey(), ks), pkBytes, skBytes)
+	var rawItem []byte
+	err = s.read(ctx, pkBytes, strong, func(db *pebble.DB) (err error) {
+		rawItem, err = db.GetEncodedItemForKeyCtx(ctx, req.GetTable(), ks, pbKeyType(req.GetKey(), ks), pkBytes, skBytes)
+		return err
+	})
 	if err != nil {
 		if errors.Is(err, types.ErrItemNotFound) {
 			s.observeRangeMetric(rangeMetricRead, pkBytes, uint64(len(pkBytes)), started)
@@ -532,62 +421,13 @@ func (s *GRPCServer) UpdateItem(ctx context.Context, req *cefaspb.UpdateItemRequ
 	if err != nil {
 		return nil, status.Error(codes.InvalidArgument, err.Error())
 	}
-	targets, err := s.writeTargetsForPK(pkBytes)
-	if err != nil {
-		return nil, mapStorageErr(err)
-	}
-	defer targets.Release()
-	db := targets.primary
-	hasAggMV, err := s.tableHasAggregatingEagerMV(td)
-	if err != nil {
-		return nil, mapWriteMutationErr(err)
-	}
-	var oldForMV types.Item
-	if hasAggMV {
-		oldForMV, err = db.GetItemCtx(ctx, req.GetTable(), td.KeySchema, key)
-		if errors.Is(err, types.ErrItemNotFound) {
-			oldForMV = nil
-		} else if err != nil {
-			return nil, mapStorageErr(err)
-		}
-	}
 	plan, err := cefassql.PlanStmt(stmt, s.cat)
 	if err != nil {
 		return nil, status.Error(codes.InvalidArgument, fmt.Sprintf("plan: %v", err))
 	}
-	ex := &cefassql.Executor{Storage: db, Catalog: s.cat}
-	ex.MutationHook = s.pluginIndexMutationHookForPlan(plan)
-	res, err := ex.Execute(plan)
+	res, err := s.executeSQL(ctx, &cefassql.Executor{MutationHook: s.mutationHook(ctx, plan)}, plan)
 	if err != nil {
 		return nil, mapWriteMutationErr(err)
-	}
-	var finalItem types.Item
-	if res.AffectedRows > 0 && (len(targets.mirrors) > 0 || len(td.MaterializedViews) > 0) {
-		finalItem, err = db.GetItemCtx(ctx, req.GetTable(), td.KeySchema, key)
-		if err != nil {
-			return nil, mapStorageErr(err)
-		}
-	}
-	if len(targets.mirrors) > 0 && res.AffectedRows > 0 {
-		if err := targets.MirrorPutItemCtx(ctx, td, finalItem); err != nil {
-			return nil, mapStorageErr(err)
-		}
-	}
-	if len(td.MaterializedViews) > 0 && res.AffectedRows > 0 {
-		if hasAggMV {
-			if err := s.applyMVEagerMutation(ctx, td, mvBaseMutation{OldItem: oldForMV, NewItem: finalItem}); err != nil {
-				return nil, mapWriteMutationErr(err)
-			}
-		} else {
-			if err := s.applyMVEagerPut(ctx, td, finalItem); err != nil {
-				return nil, mapWriteMutationErr(err)
-			}
-		}
-	}
-	if len(td.GlobalIndexes) > 0 {
-		if err := s.applyGlobalIndexPut(ctx, td, finalItem); err != nil {
-			return nil, mapWriteMutationErr(err)
-		}
 	}
 	resp := &cefaspb.UpdateItemResponse{}
 	if wantImage != "" && len(res.Rows) > 0 {
@@ -640,28 +480,25 @@ func (s *GRPCServer) DeleteItem(ctx context.Context, req *cefaspb.DeleteItemRequ
 	if err != nil {
 		return nil, status.Error(codes.InvalidArgument, err.Error())
 	}
-	targets, err := s.writeTargetsForPK(pkBytes)
-	if err != nil {
-		return nil, mapStorageErr(err)
-	}
-	defer targets.Release()
-	pluginPlan, err := s.planPluginIndexDelete(targets.primary, td, key)
-	if err != nil {
-		return nil, mapWriteMutationErr(err)
-	}
 	hasAggMV, err := s.tableHasAggregatingEagerMV(td)
 	if err != nil {
 		return nil, mapWriteMutationErr(err)
 	}
-	mvMut := mvBaseMutation{DeleteKey: key}
-	if hasAggMV {
-		mvMut, err = captureMVEagerMutation(targets.primary, td, nil, key)
-		if err != nil {
-			return nil, mapWriteMutationErr(err)
+	var pluginPlan pluginIndexWritePlan
+	var mvMut mvBaseMutation
+	err = s.on(ctx, pkBytes, func(db *pebble.DB) (err error) {
+		if pluginPlan, err = s.planPluginIndexDelete(db, td, key); err != nil {
+			return err
 		}
-	}
-	if err := targets.DeleteItemWithCtx(ctx, td, key, pebble.DeleteOptions{Condition: req.GetCondition(), Binds: binds}); err != nil {
-		return nil, mapStorageErr(err)
+		if hasAggMV {
+			if mvMut, err = captureMVEagerMutation(db, td, nil, key); err != nil {
+				return err
+			}
+		}
+		return db.DeleteItemWithCtx(ctx, td, key, pebble.DeleteOptions{Condition: req.GetCondition(), Binds: binds})
+	})
+	if err != nil {
+		return nil, mapWriteMutationErr(err)
 	}
 	if err := s.applyPluginIndexPlan(pluginPlan); err != nil {
 		return nil, mapWriteMutationErr(err)
@@ -719,164 +556,36 @@ func (s *GRPCServer) BatchWriteItem(ctx context.Context, req *cefaspb.BatchWrite
 	return &cefaspb.BatchWriteItemResponse{}, nil
 }
 
+// batchWriteFanOut applies ops, each shard's in one atomic batch, and then
+// updates what derives from the table.
 func (s *GRPCServer) batchWriteFanOut(ctx context.Context, td types.TableDescriptor, ops []pebble.BatchOp) error {
-	if s.manager == nil {
-		return s.batchWriteFanOutSingleShard(ctx, td, ops)
-	}
-	return s.batchWriteFanOutMultiShard(ctx, td, ops)
-}
-
-type batchWriteOpMeta struct {
-	pkBytes     []byte
-	approxBytes uint64
-	routeIdx    int
-}
-
-func extractBatchOpMeta(op pebble.BatchOp, ks types.KeySchema) (pkBytes []byte, approxBytes uint64, err error) {
-	probe := op.Item
-	approxBytes = estimatedItemBytes(op.Item)
-	if op.Op == pebble.BatchOpDelete {
-		probe = op.Key
-		approxBytes = estimatedItemBytes(op.Key)
-	}
-	pkBytes, err = pkBytesFromItem(probe, ks)
-	return pkBytes, approxBytes, err
-}
-
-func (s *GRPCServer) batchWriteFanOutSingleShard(ctx context.Context, td types.TableDescriptor, ops []pebble.BatchOp) error {
-	started := time.Now()
-	pluginPlan, err := s.planPluginIndexBatch(s.db, td, ops)
-	if err != nil {
-		return err
-	}
-	type obs struct {
-		pkBytes     []byte
-		approxBytes uint64
-	}
-	observations := make([]obs, 0, len(ops))
-	for _, op := range ops {
-		pkBytes, approxBytes, err := extractBatchOpMeta(op, td.KeySchema)
-		if err != nil {
-			return err
-		}
-		observations = append(observations, obs{pkBytes: append([]byte(nil), pkBytes...), approxBytes: approxBytes})
-	}
 	hasAggMV, err := s.tableHasAggregatingEagerMV(td)
 	if err != nil {
 		return err
 	}
+	var mu sync.Mutex
+	var pluginPlans []pluginIndexWritePlan
 	var mvMuts []mvBaseMutation
-	if hasAggMV {
-		mvMuts, err = captureMVEagerBatchMutations(func(int) *pebble.DB { return s.db }, td, ops)
-		if err != nil {
-			return err
-		}
-	}
-	if err := s.db.BatchWriteItemCtx(ctx, td, ops); err != nil {
-		return err
-	}
-	if err := s.applyPluginIndexPlan(pluginPlan); err != nil {
-		return err
-	}
-	if err := s.applyMVEagerBatch(ctx, td, ops, mvMuts); err != nil {
-		return err
-	}
-	if err := s.applyGlobalIndexBatch(ctx, td, ops); err != nil {
-		return err
-	}
-	for _, o := range observations {
-		s.observeRangeMetric(rangeMetricWrite, o.pkBytes, o.approxBytes, started)
-	}
-	return nil
-}
-
-// batchWriteFanOutMultiShard groups ops by their owning shard and the
-// matching mirror set. Before issue #455 the implementation rebuilt
-// the per-mirror bucket map by appending on every op; with K = 500
-// batch ops that produced O(K * M) map appends plus K splitMu RLock
-// cycles. The new shape splits the work in two passes: first a
-// routing dedup that hits writeTargetsForPK once per unique PK, then
-// a single bucket-fill loop on pre-sized slices.
-func (s *GRPCServer) batchWriteFanOutMultiShard(ctx context.Context, td types.TableDescriptor, ops []pebble.BatchOp) error {
-	metas := make([]batchWriteOpMeta, 0, len(ops))
-	keyToRoute := make(map[string]int, len(ops))
-	routes := make([]routedWriteTargets, 0, len(ops))
-	defer func() {
-		for i := len(routes) - 1; i >= 0; i-- {
-			routes[i].Release()
-		}
-	}()
-
-	for _, op := range ops {
-		pkBytes, approxBytes, err := extractBatchOpMeta(op, td.KeySchema)
-		if err != nil {
-			return err
-		}
-		key := string(pkBytes)
-		idx, ok := keyToRoute[key]
-		if !ok {
-			targets, err := s.writeTargetsForPK(pkBytes)
-			if err != nil {
-				return err
-			}
-			idx = len(routes)
-			routes = append(routes, targets)
-			keyToRoute[key] = idx
-		}
-		metas = append(metas, batchWriteOpMeta{
-			pkBytes:     append([]byte(nil), pkBytes...),
-			approxBytes: approxBytes,
-			routeIdx:    idx,
-		})
-	}
-
-	primaryBuckets := make(map[*pebble.DB][]pebble.BatchOp, len(routes))
-	mirrorBuckets := make(map[*pebble.DB][]pebble.BatchOp, len(routes))
-	for _, r := range routes {
-		if _, ok := primaryBuckets[r.primary]; !ok {
-			primaryBuckets[r.primary] = make([]pebble.BatchOp, 0, len(ops))
-		}
-		for _, mirror := range r.mirrors {
-			if _, ok := mirrorBuckets[mirror]; !ok {
-				mirrorBuckets[mirror] = make([]pebble.BatchOp, 0, len(ops))
-			}
-		}
-	}
-	for i, meta := range metas {
-		r := routes[meta.routeIdx]
-		op := ops[i]
-		primaryBuckets[r.primary] = append(primaryBuckets[r.primary], op)
-		for _, mirror := range r.mirrors {
-			mirrorBuckets[mirror] = append(mirrorBuckets[mirror], op)
-		}
-	}
-
-	started := time.Now()
-	pluginPlans := make([]pluginIndexWritePlan, 0, len(primaryBuckets))
-	for db, group := range primaryBuckets {
+	err = s.batchWrite(ctx, td, ops, func(db *pebble.DB, group []pebble.BatchOp) error {
 		pluginPlan, err := s.planPluginIndexBatch(db, td, group)
 		if err != nil {
 			return err
 		}
-		pluginPlans = append(pluginPlans, pluginPlan)
-	}
-	hasAggMV, err := s.tableHasAggregatingEagerMV(td)
-	if err != nil {
-		return err
-	}
-	var mvMuts []mvBaseMutation
-	if hasAggMV {
-		mvMuts, err = captureMVEagerBatchMutations(func(i int) *pebble.DB {
-			return routes[metas[i].routeIdx].primary
-		}, td, ops)
-		if err != nil {
+		var muts []mvBaseMutation
+		if hasAggMV {
+			if muts, err = captureMVEagerBatchMutations(db, td, group); err != nil {
+				return err
+			}
+		}
+		if err := db.BatchWriteItemCtx(ctx, td, group); err != nil {
 			return err
 		}
-	}
-	if err := batchWriteBucketsCtx(ctx, td, primaryBuckets); err != nil {
-		return err
-	}
-	if err := batchWriteBucketsCtx(ctx, td, mirrorBuckets); err != nil {
+		mu.Lock()
+		defer mu.Unlock()
+		pluginPlans, mvMuts = append(pluginPlans, pluginPlan), append(mvMuts, muts...)
+		return nil
+	})
+	if err != nil {
 		return err
 	}
 	for _, pluginPlan := range pluginPlans {
@@ -887,13 +596,7 @@ func (s *GRPCServer) batchWriteFanOutMultiShard(ctx context.Context, td types.Ta
 	if err := s.applyMVEagerBatch(ctx, td, ops, mvMuts); err != nil {
 		return err
 	}
-	if err := s.applyGlobalIndexBatch(ctx, td, ops); err != nil {
-		return err
-	}
-	for _, meta := range metas {
-		s.observeRangeMetric(rangeMetricWrite, meta.pkBytes, meta.approxBytes, started)
-	}
-	return nil
+	return s.applyGlobalIndexBatch(ctx, td, ops)
 }
 
 func (s *GRPCServer) BatchGetItem(ctx context.Context, req *cefaspb.BatchGetItemRequest) (*cefaspb.BatchGetItemResponse, error) {
@@ -916,7 +619,7 @@ func (s *GRPCServer) BatchGetItem(ctx context.Context, req *cefaspb.BatchGetItem
 		}
 		keys = append(keys, ka)
 	}
-	items, err := s.batchGetFanOut(ctx, req.GetTable(), td.KeySchema, keys)
+	items, err := s.batchGet(ctx, req.GetTable(), td.KeySchema, keys)
 	if err != nil {
 		return nil, mapStorageErr(err)
 	}
@@ -942,8 +645,9 @@ func (s *GRPCServer) Query(req *cefaspb.QueryRequest, stream cefaspb.Cefas_Query
 		auth.WildcardScope(auth.ScopeQuery)); err != nil {
 		return err
 	}
-	if req.GetConsistency() == cefaspb.Consistency_CONSISTENCY_STRONG {
-		if err := s.strongReadGate(); err != nil {
+	strong := req.GetConsistency() == cefaspb.Consistency_CONSISTENCY_STRONG
+	if strong {
+		if err := s.nodeStrongReadGate(); err != nil {
 			return err
 		}
 	}
@@ -975,21 +679,17 @@ func (s *GRPCServer) Query(req *cefaspb.QueryRequest, stream cefaspb.Cefas_Query
 	}
 	var items []types.Item
 	limit := int(req.GetLimit())
-	switch {
-	case req.GetIndexName() != "":
-		items, err = s.queryByIndex(ctx, td, req.GetIndexName(), pkVal, pebble.QueryOptions{SKLow: lo, SKHigh: hi, Limit: limit})
-	case req.GetSkLow() == nil && req.GetSkHigh() == nil:
-		queryDB, qerr := s.readStorageFor(pkBytes)
-		if qerr != nil {
-			return mapStorageErr(qerr)
-		}
-		items, err = queryDB.QueryByPKCtx(ctx, req.GetTable(), td.KeySchema, pkVal, limit)
-	default:
-		queryDB, qerr := s.readStorageFor(pkBytes)
-		if qerr != nil {
-			return mapStorageErr(qerr)
-		}
-		items, err = queryDB.QueryByPKRangeCtx(ctx, req.GetTable(), td.KeySchema, pkVal, lo, hi, limit)
+	if name := req.GetIndexName(); name != "" {
+		items, err = s.queryByIndex(ctx, td, name, pkVal, pebble.QueryOptions{SKLow: lo, SKHigh: hi, Limit: limit}, strong)
+	} else {
+		err = s.read(ctx, pkBytes, strong, func(db *pebble.DB) (err error) {
+			if req.GetSkLow() == nil && req.GetSkHigh() == nil {
+				items, err = db.QueryByPKCtx(ctx, req.GetTable(), td.KeySchema, pkVal, limit)
+			} else {
+				items, err = db.QueryByPKRangeCtx(ctx, req.GetTable(), td.KeySchema, pkVal, lo, hi, limit)
+			}
+			return err
+		})
 	}
 	if err != nil {
 		return mapStorageErr(err)
@@ -1041,7 +741,7 @@ func (s *GRPCServer) Scan(req *cefaspb.ScanRequest, stream cefaspb.Cefas_ScanSer
 	limit := int(req.GetLimit())
 
 	sent := 0
-	emit := func(it types.Item) (bool, error) {
+	err = s.scanTable(ctx, req.GetTable(), func(it types.Item) (bool, error) {
 		if !cond.IsZero() {
 			ok, err := cond.Evaluate(it, binds)
 			if err != nil {
@@ -1055,146 +755,9 @@ func (s *GRPCServer) Scan(req *cefaspb.ScanRequest, stream cefaspb.Cefas_ScanSer
 			return false, err
 		}
 		sent++
-		if limit > 0 && sent >= limit {
-			return false, nil
-		}
-		return true, nil
-	}
-
-	// Single-shard / no-manager fallback: stream the local pebble.DB
-	// directly via the predicate-pushdown variant so a permissive
-	// filter never materialises the whole table.
-	if s.manager == nil {
-		var emitErr error
-		err := s.db.ScanTableWithCtx(ctx, req.GetTable(), func(it types.Item) bool {
-			cont, err := emit(it)
-			if err != nil {
-				emitErr = err
-				return false
-			}
-			return cont
-		})
-		if emitErr != nil {
-			return emitErr
-		}
-		if err != nil {
-			return mapStorageErr(err)
-		}
-		return nil
-	}
-
-	// Multi-shard: scan every logical shard exactly once. Shards
-	// this node hosts locally come from the in-process pebble.DB;
-	// remote shards stream through Replica.ScanShard on a peer that
-	// holds a replica. The seen map dedups across transitional
-	// placements that briefly leave two shards holding the same key.
-	seen := make(map[string]struct{})
-	emitOnce := func(it types.Item) (bool, error) {
-		id := scanItemKeyString(it)
-		if id != "" {
-			if _, dup := seen[id]; dup {
-				return true, nil
-			}
-			seen[id] = struct{}{}
-		}
-		return emit(it)
-	}
-
-	for _, sh := range s.manager.Shards() {
-		if sh == nil {
-			continue
-		}
-		if sh.IsLocalVoter || sh.IsLocalNonVoter {
-			if sh.Storage == nil {
-				return status.Errorf(codes.Unavailable, "cluster: local shard %d has no storage", sh.ID)
-			}
-			var stopErr error
-			stopped := false
-			err := sh.Storage.ScanTableWithCtx(ctx, req.GetTable(), func(it types.Item) bool {
-				cont, err := emitOnce(it)
-				if err != nil {
-					stopErr = err
-					return false
-				}
-				if !cont {
-					stopped = true
-					return false
-				}
-				return true
-			})
-			if stopErr != nil {
-				return stopErr
-			}
-			if err != nil {
-				return mapStorageErr(err)
-			}
-			if stopped {
-				return nil
-			}
-			continue
-		}
-		if err := s.scanRemoteShard(ctx, sh.ID, req.GetTable(), emitOnce); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-func (s *GRPCServer) scanRemoteShard(ctx context.Context, shardID uint32, table string, sink func(types.Item) (bool, error)) error {
-	itemCh, errCh := s.manager.PeerScanShard(ctx, shardID, table)
-	stopRecv := false
-	for it := range itemCh {
-		if stopRecv {
-			continue
-		}
-		decoded, err := pbToItem(it.GetAttributes())
-		if err != nil {
-			return status.Errorf(codes.Internal, "decode peer item: %v", err)
-		}
-		cont, err := sink(decoded)
-		if err != nil {
-			return err
-		}
-		if !cont {
-			stopRecv = true
-		}
-	}
-	if err := <-errCh; err != nil {
-		return status.Errorf(codes.Unavailable, "peer scan shard %d: %v", shardID, err)
-	}
-	return nil
-}
-
-// scanItemKeyString builds a stable identity string for dedup across
-// shards. Scan does not see the table descriptor's key schema at this
-// layer, so it sorts and concatenates the primitive (S/N/B) attributes
-// found in the item — enough to detect "same item served by two
-// shards" without dragging the catalog into the hot path.
-func scanItemKeyString(it types.Item) string {
-	type kv struct{ k, v string }
-	pairs := make([]kv, 0, len(it))
-	for k, v := range it {
-		switch v.T {
-		case types.AttrS:
-			pairs = append(pairs, kv{k, "S:" + v.S})
-		case types.AttrN:
-			pairs = append(pairs, kv{k, "N:" + v.N})
-		}
-	}
-	if len(pairs) == 0 {
-		return ""
-	}
-	sort.Slice(pairs, func(i, j int) bool { return pairs[i].k < pairs[j].k })
-	var sb strings.Builder
-	for i, p := range pairs {
-		if i > 0 {
-			sb.WriteByte('|')
-		}
-		sb.WriteString(p.k)
-		sb.WriteByte('=')
-		sb.WriteString(p.v)
-	}
-	return sb.String()
+		return limit <= 0 || sent < limit, nil
+	})
+	return mapWriteMutationErr(err)
 }
 
 func (s *GRPCServer) SpatialQuery(req *cefaspb.SpatialQueryRequest, stream cefaspb.Cefas_SpatialQueryServer) error {
@@ -1222,7 +785,7 @@ func (s *GRPCServer) SpatialQuery(req *cefaspb.SpatialQueryRequest, stream cefas
 	default:
 		return status.Error(codes.InvalidArgument, "one of bbox/radius/z required")
 	}
-	items, err := s.scatterSpatial(td, req.GetIndexName(), q)
+	items, err := s.spatialQuery(ctx, td, req.GetIndexName(), q)
 	if err != nil {
 		return mapStorageErr(err)
 	}
@@ -1232,32 +795,6 @@ func (s *GRPCServer) SpatialQuery(req *cefaspb.SpatialQueryRequest, stream cefas
 		}
 	}
 	return nil
-}
-
-// scatterSpatial fans the spatial query across every shard. Spatial
-// indexes are partitioned by the item's PK so the matching rows can
-// live on any shard.
-func (s *GRPCServer) scatterSpatial(td types.TableDescriptor, idxName string, q pebble.SpatialQuery) ([]types.Item, error) {
-	if s.manager == nil {
-		return s.db.SpatialQueryItems(td, idxName, q)
-	}
-	dbs, err := s.readShardStores()
-	if err != nil {
-		return nil, err
-	}
-	var out []types.Item
-	for _, db := range dbs {
-		got, err := db.SpatialQueryItems(td, idxName, q)
-		if err != nil {
-			return nil, err
-		}
-		out = append(out, got...)
-		if q.Limit > 0 && len(out) >= q.Limit {
-			out = out[:q.Limit]
-			break
-		}
-	}
-	return out, nil
 }
 
 // ---------- sql ----------
@@ -1276,14 +813,11 @@ func (s *GRPCServer) Sql(ctx context.Context, req *cefaspb.SqlRequest) (*cefaspb
 	if err != nil {
 		return nil, status.Error(codes.InvalidArgument, err.Error())
 	}
-	res, err := executeSQL(ctx, &cefassql.Executor{
+	res, err := s.executeSQL(ctx, &cefassql.Executor{
 		DistanceResolver:     s.sqlDistanceResolver,
 		ANNCandidateResolver: s.sqlANNCandidateResolver,
-		MutationHook: combineMutationHooks(
-			s.pluginIndexMutationHookForPlan(plan),
-			s.mvMutationHookForPlan(ctx, plan),
-		),
-	}, s.db, s.manager, s.cat, plan)
+		MutationHook:         s.mutationHook(ctx, plan),
+	}, plan)
 	if err != nil {
 		if _, ok := status.FromError(err); ok {
 			return nil, err
@@ -1304,6 +838,12 @@ func (s *GRPCServer) sqlDistanceResolver(table, field string, target types.Attri
 func (s *GRPCServer) sqlANNCandidateResolver(table, field string, target types.AttributeValue, limit int) ([]cquery.TopKResult, bool, error) {
 	ann, ok, err := s.indexedANNTopK(table, field, target, limit, "")
 	return ann.rows, ok, err
+}
+
+// mutationHook returns what updates the data that derives from the table of a
+// statement, after it wrote an item; nil if there is none.
+func (s *GRPCServer) mutationHook(ctx context.Context, plan cefassql.Plan) cefassql.MutationHook {
+	return combineMutationHooks(s.pluginIndexMutationHookForPlan(plan), s.mvMutationHookForPlan(ctx, plan))
 }
 
 func combineMutationHooks(hooks ...cefassql.MutationHook) cefassql.MutationHook {
@@ -1446,7 +986,7 @@ func (s *GRPCServer) createBackupAcrossShards(name string, tables []string) (peb
 	primarySet := false
 	coverage := make([]pebble.BackupShardCoverage, 0, len(s.manager.Shards()))
 	for _, sh := range s.manager.Shards() {
-		if sh == nil || sh.Storage == nil {
+		if !sh.HasReplica() {
 			continue
 		}
 		meta, err := sh.Storage.CreateBackupForShard(name, tables, fmt.Sprint(sh.ID), sh.Epoch)
@@ -1532,23 +1072,12 @@ func (s *GRPCServer) RestoreTableFromBackup(ctx context.Context, req *cefaspb.Re
 	if err := requireScope(ctx, auth.ScopeClusterAdmin); err != nil {
 		return nil, err
 	}
+	defer s.lockTables()()
 	register := func(td types.TableDescriptor) error {
 		if err := s.cat.Create(td); err != nil {
 			return err
 		}
-		if s.manager != nil {
-			for i, sh := range s.manager.Shards() {
-				if i == 0 {
-					continue
-				}
-				if sh == nil || sh.Storage == nil {
-					continue
-				}
-				if cat, cerr := catalog.New(sh.Storage); cerr == nil {
-					_ = cat.Create(td)
-				}
-			}
-		}
+		s.addTableToShards(td)
 		return nil
 	}
 	var res pebble.RestoreResult
@@ -1731,53 +1260,6 @@ func (s *GRPCServer) Compact(ctx context.Context, req *cefaspb.CompactRequest) (
 }
 
 // ---------- cluster ----------
-
-func (s *GRPCServer) batchGetFanOut(ctx context.Context, table string, ks types.KeySchema, keys []types.Item) ([]types.Item, error) {
-	if s.manager == nil {
-		started := time.Now()
-		out, err := s.db.BatchGetItemCtx(ctx, table, ks, keys)
-		if err != nil {
-			return nil, err
-		}
-		for i, k := range keys {
-			pkBytes, err := pkBytesFromItem(k, ks)
-			if err != nil {
-				return nil, err
-			}
-			approxBytes := uint64(len(pkBytes))
-			if i < len(out) && out[i] != nil {
-				approxBytes = estimatedItemBytes(out[i])
-			}
-			s.observeRangeMetric(rangeMetricRead, pkBytes, approxBytes, started)
-		}
-		return out, nil
-	}
-	out := make([]types.Item, len(keys))
-	for i, k := range keys {
-		started := time.Now()
-		pkBytes, err := pkBytesFromItem(k, ks)
-		if err != nil {
-			return nil, err
-		}
-		db, err := s.readStorageFor(pkBytes)
-		if err != nil {
-			return nil, err
-		}
-		single, err := db.BatchGetItemCtx(ctx, table, ks, []types.Item{k})
-		if err != nil {
-			return nil, err
-		}
-		if len(single) == 1 {
-			out[i] = single[0]
-		}
-		approxBytes := uint64(len(pkBytes))
-		if out[i] != nil {
-			approxBytes = estimatedItemBytes(out[i])
-		}
-		s.observeRangeMetric(rangeMetricRead, pkBytes, approxBytes, started)
-	}
-	return out, nil
-}
 
 func (s *GRPCServer) ClusterStatus(ctx context.Context, _ *cefaspb.ClusterStatusRequest) (*cefaspb.ClusterStatusResponse, error) {
 	_, span := tracing.Tracer().Start(ctx, "ClusterStatus")
@@ -2287,26 +1769,26 @@ func pbPlacementApplySteps(in []placement.PlacementApplyStep) []*cefaspb.Placeme
 	return out
 }
 
-// strongReadGate redirects the caller to the leader and waits for the
-// raft barrier before serving a strong read. Single-node mode is a
-// no-op.
-func (s *GRPCServer) strongReadGate() error {
-	if s.cluster == nil {
+// nodeStrongReadGate lets a strong read through if this node leads. With several
+// shards, the leader of the partition's shard decides instead: see core.read.
+func (s *GRPCServer) nodeStrongReadGate() error {
+	if s.manager != nil {
 		return nil
 	}
-	if !s.cluster.IsLeader() {
-		leader := s.cluster.LeaderHTTPAddr()
-		if leader == "" {
-			return status.Error(codes.Unavailable, "no leader currently elected")
-		}
-		// gRPC has no built-in 307; encode the leader URL in the
-		// status message so the client SDK can retarget.
-		return status.Errorf(codes.FailedPrecondition, "not leader; retry at %s", leader)
+	return s.strongReadGate()
+}
+
+// strongReadGate is core.strongRead with a gRPC status.
+func (s *GRPCServer) strongReadGate() error {
+	err := s.strongRead()
+	var other *pebble.NotLeaderError
+	switch {
+	case err == nil:
+		return nil
+	case errors.As(err, &other) && other.LeaderURL == "":
+		return status.Error(codes.Unavailable, "no leader currently elected")
 	}
-	if err := s.cluster.Barrier(5 * time.Second); err != nil {
-		return status.Errorf(codes.Internal, "barrier: %v", err)
-	}
-	return nil
+	return mapStorageErr(err)
 }
 
 // mapStorageErr translates internal sentinels to gRPC status codes
@@ -2349,7 +1831,7 @@ func mapStorageErr(err error) error {
 		return status.Error(codes.InvalidArgument, err.Error())
 	case errors.Is(err, cluster.ErrStaleRoute):
 		return status.Error(codes.FailedPrecondition, err.Error())
-	case errors.Is(err, cluster.ErrNoLocalReplica):
+	case errors.Is(err, cluster.ErrNoLocalReplica), cluster.Moving(err):
 		return status.Error(codes.Unavailable, err.Error())
 	case errors.Is(err, types.ErrSpatialNotFound):
 		return status.Error(codes.NotFound, err.Error())

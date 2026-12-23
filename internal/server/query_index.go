@@ -9,30 +9,32 @@ import (
 	"github.com/CefasDb/cefasdb/pkg/types"
 )
 
-func (s *GRPCServer) queryByIndex(ctx context.Context, td types.TableDescriptor, indexName string, pkVal types.AttributeValue, opts pebble.QueryOptions) ([]types.Item, error) {
-	// ScyllaDB-style GLOBAL index — partitioned by the indexed value
-	// (#509). One shard owns the partition, so the query lands on
-	// exactly one DB. Same RF=1 contract as #537 MV cascade.
-	if hasGlobalIndex(td, indexName) {
+// queryByIndex reads the rows of an index of any kind. The strong read of a GSI or
+// a global index is that of core.strongRead.
+func (s *core) queryByIndex(ctx context.Context, td types.TableDescriptor, indexName string, pkVal types.AttributeValue, opts pebble.QueryOptions, strong bool) (items []types.Item, err error) {
+	pk, err := storage.AttrCanonicalBytes(pkVal)
+	if err != nil {
+		return nil, fmt.Errorf("index PK: %w", err)
+	}
+	if strong && s.manager != nil && !hasLSI(td, indexName) {
+		if err := s.strongRead(); err != nil {
+			return nil, err
+		}
+	}
+	switch {
+	case hasGlobalIndex(td, indexName):
+		// ScyllaDB-style GLOBAL index — partitioned by the indexed value
+		// (#509). One shard owns the partition, so the query lands on
+		// exactly one DB. Same RF=1 contract as #537 MV cascade.
 		return s.queryByGlobalIndex(ctx, td, indexName, pkVal, opts)
-	}
-	if hasGSI(td, indexName) {
-		dbs, err := s.readShardStores()
-		if err != nil {
-			return nil, err
-		}
-		return queryGSIAcrossShards(ctx, dbs, td, indexName, pkVal, opts)
-	}
-	if hasLSI(td, indexName) {
-		pkBytes, err := storage.AttrCanonicalBytes(pkVal)
-		if err != nil {
-			return nil, fmt.Errorf("primary PK: %w", err)
-		}
-		db, err := s.readStorageFor(pkBytes)
-		if err != nil {
-			return nil, err
-		}
-		return db.QueryByLSICtx(ctx, td, indexName, pkVal, opts)
+	case hasGSI(td, indexName):
+		return s.queryGSI(ctx, td, indexName, pkVal, opts)
+	case hasLSI(td, indexName):
+		err := s.read(ctx, pk, strong, func(db *pebble.DB) (err error) {
+			items, err = db.QueryByLSICtx(ctx, td, indexName, pkVal, opts)
+			return err
+		})
+		return items, err
 	}
 	return nil, fmt.Errorf("table %q has no index named %q", td.Name, indexName)
 }
@@ -49,7 +51,7 @@ func (s *GRPCServer) queryByIndex(ctx context.Context, td types.TableDescriptor,
 // follow up with GetItem against the base table — one extra read
 // per pointer in the worst case, documented as the GSI v1 read
 // shape in ADR 0005 §3.
-func (s *GRPCServer) queryByGlobalIndex(ctx context.Context, td types.TableDescriptor, indexName string, pkVal types.AttributeValue, opts pebble.QueryOptions) ([]types.Item, error) {
+func (s *core) queryByGlobalIndex(ctx context.Context, td types.TableDescriptor, indexName string, pkVal types.AttributeValue, opts pebble.QueryOptions) ([]types.Item, error) {
 	if s.cat == nil {
 		return nil, fmt.Errorf("catalog not attached")
 	}
@@ -64,11 +66,12 @@ func (s *GRPCServer) queryByGlobalIndex(ctx context.Context, td types.TableDescr
 	if err != nil {
 		return nil, fmt.Errorf("indexed value: %w", err)
 	}
-	db, err := s.readStorageFor(pkBytes)
-	if err != nil {
-		return nil, err
-	}
-	return db.QueryByPKCtx(ctx, giTD.Name, giTD.KeySchema, pkVal, opts.Limit)
+	var items []types.Item
+	err = s.on(ctx, pkBytes, func(db *pebble.DB) (err error) {
+		items, err = db.QueryByPKCtx(ctx, giTD.Name, giTD.KeySchema, pkVal, opts.Limit)
+		return err
+	})
+	return items, err
 }
 
 func hasGlobalIndex(td types.TableDescriptor, name string) bool {
@@ -80,39 +83,26 @@ func hasGlobalIndex(td types.TableDescriptor, name string) bool {
 	return false
 }
 
-func queryGSIAcrossShards(ctx context.Context, dbs []*pebble.DB, td types.TableDescriptor, indexName string, pkVal types.AttributeValue, opts pebble.QueryOptions) ([]types.Item, error) {
+// queryGSI reads the entries of a GSI partition, which can be on any shard: they
+// are on the shard of their item.
+func (c *core) queryGSI(ctx context.Context, td types.TableDescriptor, indexName string, pkVal types.AttributeValue, opts pebble.QueryOptions) ([]types.Item, error) {
 	var out []types.Item
-	seen := make(map[string]struct{})
-
-	// Push the caller's limit down to each shard. A GSI key uniquely
-	// belongs to one shard in a steady-state placement, so a per-shard
-	// limit equal to the caller's limit cannot under-fill the answer:
-	// when shard S contributes K rows, the remaining shards contribute
-	// the rest. The seen-map dedup still guards against transitional
-	// placements where the same row is briefly visible on two shards.
-	// In that rare case the cross-shard result may dip below limit;
-	// that is acceptable — the previous shape returned the right count
-	// only by transferring the entire partition from every shard.
-	shardOpts := opts
-	for _, db := range dbs {
-		got, err := db.QueryByGSICtx(ctx, td, indexName, pkVal, shardOpts)
-		if err != nil {
-			return nil, err
+	more := func() bool { return opts.Limit <= 0 || len(out) < opts.Limit }
+	err := c.onParts(ctx, false, func(ctx context.Context, r pebble.PartReader) error {
+		if !more() {
+			return nil
 		}
-		for _, item := range got {
-			id, err := primaryIdentity(item, td.KeySchema)
+		return r.VisitGSICtx(ctx, td, indexName, pkVal, pebble.KeyRange{Low: opts.SKLow, High: opts.SKHigh}, func(key, row []byte) (bool, error) {
+			item, err := storage.DecodeItem(row)
 			if err != nil {
-				return nil, err
+				return false, fmt.Errorf("decode at key %q: %w", key, err)
 			}
-			if _, ok := seen[id]; ok {
-				continue
-			}
-			seen[id] = struct{}{}
 			out = append(out, item)
-			if opts.Limit > 0 && len(out) >= opts.Limit {
-				return out, nil
-			}
-		}
+			return more(), nil
+		})
+	})
+	if err != nil {
+		return nil, err
 	}
 	return out, nil
 }

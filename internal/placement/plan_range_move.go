@@ -18,7 +18,7 @@ func planRangeMove(cat PlacementCatalog, req PlacementPlanRequest) (PlacementPla
 	if err != nil {
 		return PlacementPlan{}, err
 	}
-	voters, policyWarnings, err := rangeMoveVoters(cat, source, req)
+	voters, policyWarnings, err := newShardVoters(cat, source, req)
 	if err != nil {
 		return PlacementPlan{}, err
 	}
@@ -123,23 +123,12 @@ func rangeMoveTargetID(cat PlacementCatalog, req PlacementPlanRequest) (uint32, 
 	return targetShardID, nil
 }
 
-func rangeMoveVoters(cat PlacementCatalog, source ShardPlacement, req PlacementPlanRequest) ([]string, []string, error) {
-	if len(req.TargetVoters) > 0 {
-		if err := validateNodeSet(cat, req.TargetVoters, minVoters(req.MinVoters)); err != nil {
-			return nil, nil, err
-		}
-		return sortedUnique(req.TargetVoters), nil, nil
-	}
-	voterCount := targetVoterCount(req.MinVoters, source.Voters)
-	return selectPlacementVoters(cat, voterCount, nil)
-}
-
 func rangeMoveSteps(sourceID, targetID uint32, moveRange TokenRange, voters []string) []PlacementPlanStep {
 	return []PlacementPlanStep{
 		{Action: "create_shard", ShardID: u32ptr(targetID), Detail: fmt.Sprintf("open target shard %d online with pending range [%d,%d)", targetID, moveRange.Start, moveRange.End)},
 		{Action: "target_membership", ShardID: u32ptr(targetID), Detail: fmt.Sprintf("target shard voters: %s", strings.Join(voters, ","))},
 		{Action: "copy_range", ShardID: u32ptr(sourceID), Detail: fmt.Sprintf("copy range [%d,%d) from shard %d to shard %d", moveRange.Start, moveRange.End, sourceID, targetID)},
-		{Action: "wait_catchup", ShardID: u32ptr(targetID), Detail: "dual-write catch-up fence for writes accepted during range movement"},
+		{Action: "wait_catchup", ShardID: u32ptr(targetID), Detail: "copy the writes accepted during range movement, and hold new ones for a moment"},
 		{Action: "publish_cutover", ShardID: u32ptr(targetID), Detail: fmt.Sprintf("publish routing cutover for range [%d,%d)", moveRange.Start, moveRange.End)},
 		{Action: "cleanup_source", ShardID: u32ptr(sourceID), Detail: fmt.Sprintf("delete moved range [%d,%d) from source shard %d", moveRange.Start, moveRange.End, sourceID)},
 	}

@@ -3,6 +3,7 @@ package server_test
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math/rand/v2"
 	"net/http"
@@ -10,6 +11,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -156,6 +158,15 @@ func (n sqlNode) finishSplit(t *testing.T, shard uint32, plan placement.Placemen
 	}
 }
 
+func shardOf(t *testing.T, mgr *cluster.Manager, pk string) uint32 {
+	t.Helper()
+	id, err := mgr.Router().ShardForPK([]byte(pk))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return id
+}
+
 func (n sqlNode) getItem(t *testing.T, id, seq string) string {
 	t.Helper()
 	resp, err := n.grpc.GetItem(context.Background(), &cefaspb.GetItemRequest{
@@ -230,9 +241,6 @@ func TestSQLAnswersDoNotDependOnShards(t *testing.T) {
 	during := map[int]func(){
 		200: func() { split = splitting.startSplit(t, 1) },
 		700: func() { splitting.finishSplit(t, 1, split) },
-		// What the split leaves until it deletes it: old versions of rows that
-		// the child now owns.
-		701: func() { leaveOldRows(t, splitting, 1) },
 		800: func() { split = splitting.startSplit(t, 2) },
 		1000: func() {
 			if _, err := splitting.mgr.RollbackSplit(context.Background(), cluster.SplitRollbackRequest{ParentShardID: 2, ChildShardID: 4}); err != nil {
@@ -259,27 +267,35 @@ func TestSQLAnswersDoNotDependOnShards(t *testing.T) {
 		if !write && wantErr != nil {
 			t.Fatalf("%s: %v", stmt, wantErr)
 		}
+		if !ordered {
+			slices.Sort(expected.rows)
+		}
 		overHTTP := rng.IntN(2) == 0
+		var wg sync.WaitGroup
 		for name, node := range nodes {
-			for _, http := range []bool{false, true} {
-				if write && http != overHTTP {
-					continue
+			wg.Go(func() {
+				for _, http := range []bool{false, true} {
+					if write && http != overHTTP {
+						continue
+					}
+					var got sqlAnswer
+					var err error
+					if http {
+						got, err = node.overHTTP(t, stmt)
+					} else {
+						got, err = node.overGRPC(stmt)
+					}
+					if !ordered {
+						slices.Sort(got.rows)
+					}
+					if fmt.Sprint(got) != fmt.Sprint(expected) {
+						t.Errorf("step %d, %s, HTTP %v: %s\n got: %v (error: %v)\nwant: %v (error: %v)", step, name, http, stmt, got, err, expected, wantErr)
+					}
 				}
-				var got sqlAnswer
-				var err error
-				if http {
-					got, err = node.overHTTP(t, stmt)
-				} else {
-					got, err = node.overGRPC(stmt)
-				}
-				if !ordered {
-					slices.Sort(got.rows)
-					slices.Sort(expected.rows)
-				}
-				if fmt.Sprint(got) != fmt.Sprint(expected) {
-					t.Fatalf("step %d, %s, HTTP %v: %s\n got: %v (error: %v)\nwant: %v (error: %v)", step, name, http, stmt, got, err, expected, wantErr)
-				}
-			}
+			})
+		}
+		if wg.Wait(); t.Failed() {
+			return
 		}
 	}
 	// SQL writes are where the item API looks for them.
@@ -295,61 +311,32 @@ func TestSQLAnswersDoNotDependOnShards(t *testing.T) {
 	}
 }
 
-// leaveOldRows stores rows on a shard that does not own them.
-func leaveOldRows(t *testing.T, node sqlNode, shard uint32) {
-	t.Helper()
-	sh, _ := node.mgr.Shard(shard)
-	left := 0
-	for id := range 15 {
-		id := types.AttributeValue{T: types.AttrS, S: fmt.Sprintf("u%d", id)}
-		if owner := node.mgr.ShardForPK([]byte(id.S)); owner.ID == shard {
-			continue
-		}
-		left++
-		for seq := range 8 {
-			num := types.AttributeValue{T: types.AttrN, N: "1"}
-			seq := types.AttributeValue{T: types.AttrS, S: fmt.Sprint(seq)}
-			if err := sh.Storage.PutItemWith(eventsTable, types.Item{
-				"id": id, "seq": seq, "lat": num, "lon": num,
-				"status": {T: types.AttrS, S: "open"}, "note": {T: types.AttrS, S: "n1"}, "tag": {T: types.AttrS, S: "old"},
-			}, pebble.PutOptions{}); err != nil {
-				t.Fatal(err)
-			}
-		}
-	}
-	if left == 0 {
-		t.Fatal("the shard owns every row")
-	}
-}
-
-// TestSQLWritesDuringSplit checks that a write to a row that is moving reaches
-// both shards, like the writes of the item API.
+// TestSQLWritesDuringSplit writes to rows that are moving, and finds them on the
+// new shard after the split, and no longer on the old one.
 func TestSQLWritesDuringSplit(t *testing.T) {
 	node := newSQLNode(t, 2, placement.PlacementStrategyTokenRange)
 	if err := node.cat.Create(eventsTable); err != nil {
 		t.Fatal(err)
 	}
 	split := node.startSplit(t, 1)
-	parent, _ := node.mgr.Shard(1)
-	child, _ := node.mgr.Shard(2)
-	moving := 0
-	for i := range 40 {
+	child := split.After.Shards[2].Ranges[0]
+	want := map[string]string{}
+	for i := range 60 {
 		id := fmt.Sprintf("u%d", i)
-		if !child.Ranges[0].Contains(node.mgr.Router().TokenForPK([]byte(id))) {
+		if !child.Contains(node.mgr.Router().TokenForPK([]byte(id))) {
 			continue
 		}
-		moving++
-		key := types.Item{"id": {T: types.AttrS, S: id}, "seq": {T: types.AttrS, S: "1"}}
-		for _, stmt := range []string{
+		stmts := []string{
 			"INSERT INTO events (id, seq, status) VALUES ('%s', '1', 'open')",
 			"UPDATE events SET status = 'closed' WHERE id = '%s' AND seq = '1'",
 			"DELETE FROM events WHERE id = '%s' AND seq = '1'",
 			"INSERT INTO events (id, seq, status) VALUES ('%s', '1', 'late') IF NOT EXISTS",
 			"DELETE FROM events WHERE id = '%s' AND seq = '1' IF status = 'late'",
-		} {
+		}[:1+len(want)%5]
+		for _, stmt := range stmts {
 			stmt = fmt.Sprintf(stmt, id)
 			var err error
-			if moving%2 == 0 {
+			if len(want)%2 == 0 {
 				_, err = node.overGRPC(stmt)
 			} else {
 				_, err = node.overHTTP(t, stmt)
@@ -357,17 +344,28 @@ func TestSQLWritesDuringSplit(t *testing.T) {
 			if err != nil {
 				t.Fatalf("%s: %v", stmt, err)
 			}
-			want, wantErr := parent.Storage.GetItem("events", eventsTable.KeySchema, key)
-			got, err := child.Storage.GetItem("events", eventsTable.KeySchema, key)
-			if fmt.Sprint(got, err) != fmt.Sprint(want, wantErr) {
-				t.Fatalf("after %s, the new shard has %v (%v) and the old one %v (%v)", stmt, got, err, want, wantErr)
-			}
 		}
+		want[id] = []string{"open", "closed", "", "late", ""}[len(stmts)-1]
 	}
-	if moving < 2 {
-		t.Fatal("too few rows are moving")
+	if len(want) < 10 {
+		t.Fatalf("only %d rows are moving", len(want))
 	}
 	node.finishSplit(t, 1, split)
+	from, _ := node.mgr.Shard(1)
+	to, _ := node.mgr.Shard(2)
+	for id, status := range want {
+		if got, expected := node.getItem(t, id, "1"), fmt.Sprintf("%s/1 found=%v status=%s note=", id, status != "", status); got != expected {
+			t.Errorf("after the split: %s, want %s", got, expected)
+		}
+		key := types.Item{"id": {T: types.AttrS, S: id}, "seq": {T: types.AttrS, S: "1"}}
+		if row, err := from.Storage.GetItem("events", eventsTable.KeySchema, key); !errors.Is(err, pebble.ErrNotOwner) {
+			t.Errorf("the old shard still answers for %s: %v, error %v", id, row, err)
+		}
+		row, err := to.Storage.GetItem("events", eventsTable.KeySchema, key)
+		if status == "" && !errors.Is(err, types.ErrItemNotFound) || status != "" && row["status"].S != status {
+			t.Errorf("the new shard has %v for %s, error %v, want status %q", row, id, err, status)
+		}
+	}
 }
 
 func TestSQLPredicateThatCannotRun(t *testing.T) {
@@ -480,7 +478,7 @@ func TestSQLWithShardsOnOtherNodes(t *testing.T) {
 	for i := range rows {
 		key := fmt.Sprintf("u%d", i)
 		insert := fmt.Sprintf("INSERT INTO events (id, status) VALUES ('%s', 'open')", key)
-		owner := nodes[0].manager.ShardForPK([]byte(key)).ID
+		owner := shardOf(t, nodes[0].manager, key)
 		onLeader(owner, func(leader *multiRaftServerNode) error {
 			for _, node := range nodes {
 				if _, err := sql(node, insert); owner != 0 && node != leader && err == nil {
@@ -496,7 +494,7 @@ func TestSQLWithShardsOnOtherNodes(t *testing.T) {
 	// not deleted yet.
 	for i := range rows {
 		key := fmt.Sprintf("u%d", i)
-		if nodes[0].manager.ShardForPK([]byte(key)).ID == 3 {
+		if shardOf(t, nodes[0].manager, key) == 3 {
 			continue
 		}
 		onLeader(3, func(leader *multiRaftServerNode) error {

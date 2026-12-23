@@ -632,9 +632,6 @@ func splitFinalizeCmd() *cobra.Command {
 			if !cmd.Flags().Changed("expected-epoch") {
 				return fmt.Errorf("--expected-epoch is required")
 			}
-			if !writesQuiesced {
-				return fmt.Errorf("--writes-quiesced is required")
-			}
 			if !yes {
 				return fmt.Errorf("--yes is required to finalize a split")
 			}
@@ -666,7 +663,8 @@ func splitFinalizeCmd() *cobra.Command {
 	f.Uint32Var(&childShardID, "child-shard", 0, "Prepared child shard ID")
 	f.Uint64Var(&expectedEpoch, "expected-epoch", 0, "Expected current routing epoch")
 	f.IntVar(&timeoutMS, "timeout-ms", 5000, "Per-write timeout in milliseconds")
-	f.BoolVar(&writesQuiesced, "writes-quiesced", false, "Confirm writes to the split range are paused")
+	f.BoolVar(&writesQuiesced, "writes-quiesced", false, "Has no effect")
+	_ = f.MarkDeprecated("writes-quiesced", "writes may go on during a split")
 	f.BoolVar(&yes, "yes", false, "Confirm finalizing the split")
 	return c
 }

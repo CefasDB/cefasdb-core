@@ -8,6 +8,7 @@ import (
 	"google.golang.org/grpc/status"
 
 	"github.com/CefasDb/cefasdb/internal/auth"
+	pebble "github.com/CefasDb/cefasdb/internal/storage/adapter/pebble"
 	"github.com/CefasDb/cefasdb/internal/tracing"
 	cefaspb "github.com/CefasDb/cefasdb/pkg/protocol"
 	"github.com/CefasDb/cefasdb/pkg/types"
@@ -27,13 +28,9 @@ var rebuildGISingleFlight = struct {
 // concurrent-safe with live mutations from the Phase 2 hook
 // (last-writer-wins per (indexed value, base PK)).
 //
-// v1 limitations (locked in ADR 0005 §3):
-//   - Single-node scan: walks the local shards via ScanTable. A
-//     non-coordinator node only sees the rows whose base shard it
-//     hosts; operators run rebuild against a node that hosts the
-//     base's shards or run it on every node.
-//   - No resume cursor: a crashed rebuild restarts from scratch.
-//     Idempotency keeps the data correct; only the cost is wasted.
+// v1 limitation (locked in ADR 0005 §3): there is no resume cursor,
+// so a crashed rebuild restarts from scratch. Idempotency keeps the
+// data correct; only the cost is wasted.
 func (s *GRPCServer) RebuildGlobalIndex(ctx context.Context, req *cefaspb.RebuildGlobalIndexRequest) (*cefaspb.RebuildGlobalIndexResponse, error) {
 	_, span := tracing.Tracer().Start(ctx, "RebuildGlobalIndex")
 	defer span.End()
@@ -99,54 +96,11 @@ func (s *GRPCServer) rebuildGlobalIndex(ctx context.Context, name string) (int64
 	return rows, nil
 }
 
-// driveGIBackfill walks the base table's local rows and writes a
-// pointer row for each one. In single-node mode it scans s.db
-// directly; in multi-shard mode it iterates every locally-hosted
-// shard. Rows whose owning shard is on another node are skipped
-// here — operators backfill from a node that hosts the shard or
-// run rebuild on every node.
+// driveGIBackfill writes the pointer row of every row of the base table.
 func (s *GRPCServer) driveGIBackfill(ctx context.Context, gi types.GlobalIndexDescriptor, base types.TableDescriptor) (int64, error) {
-	var rows int64
-
-	scan := func(items []types.Item) error {
-		for _, item := range items {
-			if err := ctx.Err(); err != nil {
-				return err
-			}
-			derived := deriveGIItem(gi, base.KeySchema, item)
-			if derived == nil {
-				continue
-			}
-			if err := s.writeGIRow(ctx, gi, base.KeySchema.PK, derived); err != nil {
-				return err
-			}
-			rows++
-		}
-		return nil
-	}
-
-	if s.manager == nil {
-		items, err := s.db.ScanTable(gi.BaseTable, 0)
-		if err != nil {
-			return rows, mapStorageErr(err)
-		}
-		if err := scan(items); err != nil {
-			return rows, err
-		}
-		return rows, nil
-	}
-
-	for _, sh := range s.manager.Shards() {
-		if sh == nil || sh.Storage == nil {
-			continue
-		}
-		items, err := sh.Storage.ScanTable(gi.BaseTable, 0)
-		if err != nil {
-			return rows, mapStorageErr(err)
-		}
-		if err := scan(items); err != nil {
-			return rows, err
-		}
-	}
-	return rows, nil
+	return s.deriveAll(ctx, gi.BaseTable, func(item types.Item) types.Item {
+		return deriveGIItem(gi, base.KeySchema, item)
+	}, func(ops []pebble.BatchOp) error {
+		return s.writeGlobalIndex(ctx, gi, base.KeySchema.PK, ops)
+	})
 }

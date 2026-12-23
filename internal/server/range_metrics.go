@@ -15,12 +15,12 @@ const (
 	rangeMetricWrite = "write"
 )
 
-func (s *Server) observeRangeMetric(op string, pkBytes []byte, approxBytes uint64, started time.Time) {
-	if s == nil || s.metrics == nil {
+func (c *core) observeRangeMetric(op string, pkBytes []byte, approxBytes uint64, started time.Time) {
+	if c.metrics == nil {
 		return
 	}
-	shardID, token := rangeMetricRoute(s.manager, pkBytes)
-	s.metrics.ObserveRangeOperation(shardID, token, op, approxBytes, time.Since(started))
+	shardID, token := rangeMetricRoute(c.manager, pkBytes)
+	c.metrics.ObserveRangeOperation(shardID, token, op, approxBytes, time.Since(started))
 }
 
 // observeItemWrite / observeItemRead are the (pkBytes, item, started)
@@ -40,14 +40,6 @@ func itemOrPKBytes(item types.Item, pkBytes []byte) uint64 {
 		return uint64(len(pkBytes))
 	}
 	return estimatedItemBytes(item)
-}
-
-func (s *GRPCServer) observeRangeMetric(op string, pkBytes []byte, approxBytes uint64, started time.Time) {
-	if s == nil || s.metrics == nil {
-		return
-	}
-	shardID, token := rangeMetricRoute(s.manager, pkBytes)
-	s.metrics.ObserveRangeOperation(shardID, token, op, approxBytes, time.Since(started))
 }
 
 // rangeMetricRoute returns the routing decision for a metric

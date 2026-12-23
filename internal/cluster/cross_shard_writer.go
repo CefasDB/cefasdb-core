@@ -6,6 +6,8 @@ import (
 	"sync"
 
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 
 	cefaspb "github.com/CefasDb/cefasdb/pkg/protocol"
 )
@@ -19,30 +21,24 @@ type peerWriterCache struct {
 	conns map[string]*grpc.ClientConn
 }
 
-// LeaderEndpoint resolves the current leader of shardID into routing
-// information the caller can act on. isSelf=true means the local node
-// holds leadership and should write directly to its pebble.DB; isSelf=false
-// means the caller should forward via grpcAddr.
+// LeaderEndpoint resolves the node that the placement names as the leader
+// of a shard into routing information the caller can act on. isSelf=true
+// means that it is this one, which should write directly to its pebble.DB;
+// isSelf=false means the caller should forward via grpcAddr.
 //
-// Returns an error when the shard is unknown, the leader hint is empty
-// (no election yet), or the leader's gRPC address is not configured.
-func (m *Manager) LeaderEndpoint(shardID uint32) (peerID, grpcAddr string, isSelf bool, err error) {
-	m.mu.RLock()
-	defer m.mu.RUnlock()
-	if int(shardID) >= len(m.shards) || m.shards[shardID] == nil {
-		return "", "", false, fmt.Errorf("cluster: shard %d not in placement", shardID)
-	}
-	sh := m.shards[shardID]
+// Returns an error when the leader hint is empty, or the leader's gRPC
+// address is not configured.
+func (m *Manager) LeaderEndpoint(sh *Shard) (peerID, grpcAddr string, isSelf bool, err error) {
 	hint := sh.LeaderHint
 	if hint == "" {
-		return "", "", false, fmt.Errorf("cluster: shard %d has no leader hint", shardID)
+		return "", "", false, fmt.Errorf("cluster: shard %d has no leader hint", sh.ID)
 	}
 	if hint == m.cfg.SelfID {
 		return hint, "", true, nil
 	}
 	addr, ok := m.cfg.PeerGRPCAddrs[hint]
 	if !ok || addr == "" {
-		return "", "", false, fmt.Errorf("cluster: shard %d leader %s has no gRPC address", shardID, hint)
+		return "", "", false, fmt.Errorf("cluster: shard %d leader %s has no gRPC address", sh.ID, hint)
 	}
 	return hint, addr, false, nil
 }
@@ -89,33 +85,42 @@ func (m *Manager) BatchWriteItemToPeer(ctx context.Context, peerID, addr string,
 // owns the routed shard. The receiver applies the ops without raft —
 // MVs are RF=1 by design (see Replica.BatchWriteMV in cefas.proto).
 func (m *Manager) BatchWriteMVToPeer(ctx context.Context, peerID, addr string, req *cefaspb.BatchWriteMVRequest) error {
-	conn, err := m.peerWriteConn(ctx, peerID, addr)
-	if err != nil {
-		return fmt.Errorf("dial peer %s: %w", peerID, err)
-	}
-	_, err = cefaspb.NewReplicaClient(conn).BatchWriteMV(ctx, req)
-	return err
+	return m.toReplica(ctx, peerID, addr, func(peer cefaspb.ReplicaClient) error {
+		_, err := peer.BatchWriteMV(ctx, req)
+		return err
+	})
 }
 
 // AtomicUpdateMVToPeer forwards aggregate-MV counter deltas to the
 // peer that owns the routed view row.
 func (m *Manager) AtomicUpdateMVToPeer(ctx context.Context, peerID, addr string, req *cefaspb.AtomicUpdateMVRequest) error {
-	conn, err := m.peerWriteConn(ctx, peerID, addr)
-	if err != nil {
-		return fmt.Errorf("dial peer %s: %w", peerID, err)
-	}
-	_, err = cefaspb.NewReplicaClient(conn).AtomicUpdateMV(ctx, req)
-	return err
+	return m.toReplica(ctx, peerID, addr, func(peer cefaspb.ReplicaClient) error {
+		_, err := peer.AtomicUpdateMV(ctx, req)
+		return err
+	})
 }
 
 // BatchWriteGIToPeer forwards a global-index cascade bucket. Same
 // RF=1 contract as BatchWriteMVToPeer; see Replica.BatchWriteGI.
 func (m *Manager) BatchWriteGIToPeer(ctx context.Context, peerID, addr string, req *cefaspb.BatchWriteGIRequest) error {
+	return m.toReplica(ctx, peerID, addr, func(peer cefaspb.ReplicaClient) error {
+		_, err := peer.BatchWriteGI(ctx, req)
+		return err
+	})
+}
+
+// toReplica runs a call to the peer. When that answers with ABORTED, because the
+// partitions move or it routes by another placement, the error is one that Moving
+// accepts: the caller must route again.
+func (m *Manager) toReplica(ctx context.Context, peerID, addr string, call func(cefaspb.ReplicaClient) error) error {
 	conn, err := m.peerWriteConn(ctx, peerID, addr)
 	if err != nil {
 		return fmt.Errorf("dial peer %s: %w", peerID, err)
 	}
-	_, err = cefaspb.NewReplicaClient(conn).BatchWriteGI(ctx, req)
+	err = call(cefaspb.NewReplicaClient(conn))
+	if status.Code(err) == codes.Aborted {
+		return fmt.Errorf("%w: peer %s: %v", ErrReplicaBehind, peerID, err)
+	}
 	return err
 }
 
@@ -124,9 +129,7 @@ func (m *Manager) BatchWriteGIToPeer(ctx context.Context, peerID, addr string, r
 // peer's catalog can resolve the view; gRPC NotFound surfaces as a
 // distinct error so the caller can retry until raft catches up.
 func (m *Manager) PeerDescribeView(ctx context.Context, peerID, name string) error {
-	m.mu.RLock()
 	addr, ok := m.cfg.PeerGRPCAddrs[peerID]
-	m.mu.RUnlock()
 	if !ok || addr == "" {
 		return fmt.Errorf("peer %s: no gRPC address", peerID)
 	}
@@ -141,8 +144,6 @@ func (m *Manager) PeerDescribeView(ctx context.Context, peerID, name string) err
 // PeerIDs returns every peer's SelfID excluding the local node.
 // Empty when single-node or when no PeerGRPCAddrs are configured.
 func (m *Manager) PeerIDs() []string {
-	m.mu.RLock()
-	defer m.mu.RUnlock()
 	self := m.cfg.SelfID
 	out := make([]string, 0, len(m.cfg.PeerGRPCAddrs))
 	for id := range m.cfg.PeerGRPCAddrs {

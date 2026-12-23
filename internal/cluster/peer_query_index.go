@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"slices"
 
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -94,34 +95,12 @@ func (m *Manager) runPeerQueryIndex(ctx context.Context, peerID, addr, table, in
 // QueryIndex coordinator to fan out reads. Order is stable across
 // calls so retry behaviour stays predictable.
 func (m *Manager) PeersForTable() []string {
-	m.mu.RLock()
-	defer m.mu.RUnlock()
-	self := m.cfg.SelfID
-	seen := map[string]struct{}{}
-	out := make([]string, 0)
-	for _, sh := range m.shards {
-		if sh == nil {
-			continue
-		}
-		for _, id := range sh.Voters {
-			if id == "" || id == self {
-				continue
+	var out []string
+	for _, sh := range m.now.Load().shards {
+		for _, id := range slices.Concat(sh.Voters, sh.NonVoters) {
+			if id != "" && id != m.cfg.SelfID && !slices.Contains(out, id) {
+				out = append(out, id)
 			}
-			if _, dup := seen[id]; dup {
-				continue
-			}
-			seen[id] = struct{}{}
-			out = append(out, id)
-		}
-		for _, id := range sh.NonVoters {
-			if id == "" || id == self {
-				continue
-			}
-			if _, dup := seen[id]; dup {
-				continue
-			}
-			seen[id] = struct{}{}
-			out = append(out, id)
 		}
 	}
 	return out

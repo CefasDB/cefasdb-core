@@ -10,16 +10,16 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
 
-	"github.com/CefasDb/cefasdb/internal/server"
 	"github.com/CefasDb/cefasdb/internal/cluster"
 	"github.com/CefasDb/cefasdb/internal/placement"
+	"github.com/CefasDb/cefasdb/internal/server"
 	"github.com/CefasDb/cefasdb/internal/storage"
 	pebble "github.com/CefasDb/cefasdb/internal/storage/adapter/pebble"
 	cefaspb "github.com/CefasDb/cefasdb/pkg/protocol"
 	"github.com/CefasDb/cefasdb/pkg/types"
 )
 
-func TestGRPCSplitDualWriteCatchupAndFinalize(t *testing.T) {
+func TestGRPCSplitWritesAndFinalize(t *testing.T) {
 	stub, mgr, plan, cleanup := startSplitGRPCFixture(t)
 	defer cleanup()
 
@@ -109,10 +109,7 @@ func TestGRPCSplitDualWriteCatchupAndFinalize(t *testing.T) {
 		t.Fatalf("transaction during split: %v", err)
 	}
 
-	_, child := splitShards(t, mgr)
-	assertStoredValue(t, child.Storage, table, ks, updateKey, "updated")
-	assertMissing(t, child.Storage, table, ks, deleteKey)
-
+	parent, child := splitShards(t, mgr)
 	result, err := mgr.FinalizeSplit(ctx, cluster.SplitFinalizeRequest{
 		ParentShardID: 0,
 		ChildShardID:  1,
@@ -129,20 +126,14 @@ func TestGRPCSplitDualWriteCatchupAndFinalize(t *testing.T) {
 	assertRoutedGRPCValue(t, ctx, stub, table, updateKey, "updated")
 	assertRoutedGRPCValue(t, ctx, stub, table, batchPutKey, "batch")
 	assertRoutedGRPCValue(t, ctx, stub, table, txPutKey, "tx")
+	assertStoredValue(t, child.Storage, table, ks, updateKey, "updated")
 	assertMissing(t, child.Storage, table, ks, deleteKey)
 	assertMissing(t, child.Storage, table, ks, batchDeleteKey)
 	assertMissing(t, child.Storage, table, ks, txDeleteKey)
-
-	pkBytes, err := storage.AttrCanonicalBytes(types.AttributeValue{T: types.AttrS, S: putKey})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := mgr.RouteForPK(pkBytes, plan.AfterEpoch); !errors.Is(err, cluster.ErrStaleRoute) {
-		t.Fatalf("stale route error = %v, want ErrStaleRoute", err)
-	}
+	assertNotOwner(t, parent.Storage, table, ks, putKey)
 }
 
-func TestGRPCRangeMoveDualWriteCatchupAndFinalize(t *testing.T) {
+func TestGRPCRangeMoveWritesAndFinalize(t *testing.T) {
 	stub, mgr, plan, cleanup := startRangeMoveGRPCFixture(t)
 	defer cleanup()
 
@@ -165,9 +156,6 @@ func TestGRPCRangeMoveDualWriteCatchupAndFinalize(t *testing.T) {
 	}
 
 	source, target := splitShards(t, mgr)
-	assertStoredValue(t, target.Storage, table, ks, putKey, "put")
-	assertMissing(t, target.Storage, table, ks, deleteKey)
-
 	resp, err := stub.FinalizeRangeMove(ctx, &cefaspb.FinalizeRangeMoveRequest{
 		SourceShardId: 0,
 		TargetShardId: 1,
@@ -181,7 +169,8 @@ func TestGRPCRangeMoveDualWriteCatchupAndFinalize(t *testing.T) {
 	}
 
 	assertRoutedGRPCValue(t, ctx, stub, table, putKey, "put")
-	assertMissing(t, source.Storage, table, ks, putKey)
+	assertNotOwner(t, source.Storage, table, ks, putKey)
+	assertStoredValue(t, target.Storage, table, ks, putKey, "put")
 	assertMissing(t, target.Storage, table, ks, deleteKey)
 }
 
@@ -360,6 +349,15 @@ func assertMissing(t *testing.T, db *pebble.DB, table string, ks types.KeySchema
 	_, err := db.GetItem(table, ks, types.Item{"id": {T: types.AttrS, S: id}})
 	if !errors.Is(err, types.ErrItemNotFound) {
 		t.Fatalf("get %s error = %v, want ErrItemNotFound", id, err)
+	}
+}
+
+// assertNotOwner checks that a shard refuses to answer for an item it gave away.
+func assertNotOwner(t *testing.T, db *pebble.DB, table string, ks types.KeySchema, id string) {
+	t.Helper()
+	_, err := db.GetItem(table, ks, types.Item{"id": {T: types.AttrS, S: id}})
+	if !errors.Is(err, pebble.ErrNotOwner) {
+		t.Fatalf("get %s error = %v, want ErrNotOwner", id, err)
 	}
 }
 

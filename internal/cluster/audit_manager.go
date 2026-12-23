@@ -49,7 +49,7 @@ func (m *Manager) auditCatalogDescriptors(ctx context.Context) (map[uint32]map[s
 		if err := ctx.Err(); err != nil {
 			return nil, nil, scanned, err
 		}
-		if shard == nil || shard.Storage == nil {
+		if shard.Storage == nil {
 			continue
 		}
 		tables := map[string]struct{}{}
@@ -91,7 +91,7 @@ func (m *Manager) auditPrimaryKeys(ctx context.Context, cat placement.PlacementC
 		if err := ctx.Err(); err != nil {
 			return scanned, "", collector.Truncated(), err
 		}
-		if shard == nil || shard.Storage == nil || shard.State == placement.ShardStateDecommissioned {
+		if shard.Storage == nil || shard.State == placement.ShardStateDecommissioned {
 			continue
 		}
 		lower, upper := storage.PrefixTables()

@@ -6,8 +6,7 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
-
-	"golang.org/x/sync/errgroup"
+	"sync"
 
 	cquery "github.com/CefasDb/cefasdb/internal/core/query"
 	"github.com/CefasDb/cefasdb/internal/core/query/mmr"
@@ -53,9 +52,10 @@ type MutationHook func(ItemMutation) error
 type Reader interface {
 	GetItem(table string, ks types.KeySchema, key types.Item) (types.Item, error)
 	VisitPartition(table string, ks types.KeySchema, pkVal types.AttributeValue, r pebble.KeyRange, visit pebble.RowVisitor) error
-	// GSIShards returns a reader for each shard that has GSI entries. An index
-	// query reads them all at the same time and merges their rows.
-	GSIShards() ([]pebble.GSIReader, error)
+	// EachGSIPart runs read, maybe at the same time, for readers that together
+	// have every entry of the GSIs once. It can run read again after an error,
+	// for the same entries.
+	EachGSIPart(ctx context.Context, read func(context.Context, pebble.GSIReader) error) error
 	VisitTable(table string, visit pebble.RowVisitor) error
 	SpatialQueryItems(td types.TableDescriptor, idxName string, q pebble.SpatialQuery) ([]types.Item, error)
 	ScanTable(table string, limit int) ([]types.Item, error)
@@ -610,25 +610,22 @@ func (e *Executor) execQuery(ctx context.Context, p *PlanQuery) (*Result, error)
 	if p.IndexName == "" {
 		return sink.result(e.Storage.VisitPartition(p.Table, p.Descriptor.KeySchema, p.PKValue, r, sink.visit))
 	}
-	shards, err := e.Storage.GSIShards()
-	if err != nil {
-		return nil, err
-	}
-	if len(shards) == 1 {
-		return sink.result(shards[0].VisitGSI(p.Descriptor, p.IndexName, p.PKValue, r, sink.visit))
-	}
-	// Any shard can have the first rows, so each one reads up to LIMIT.
-	g, ctx := errgroup.WithContext(ctx)
-	sink.ctx, sink.keepKeys = ctx, true
-	sinks := make([]*rowSink, len(shards))
-	for i, shard := range shards {
+	// Any part can have the first rows, so each one is read up to LIMIT.
+	sink.keepKeys = true
+	var mu sync.Mutex
+	var sinks []*rowSink
+	err := e.Storage.EachGSIPart(ctx, func(ctx context.Context, part pebble.GSIReader) error {
 		s := sink
-		sinks[i] = &s
-		g.Go(func() error {
-			return shard.VisitGSI(p.Descriptor, p.IndexName, p.PKValue, r, s.visit)
-		})
-	}
-	if err := g.Wait(); err != nil {
+		s.ctx = ctx
+		if err := part.VisitGSI(p.Descriptor, p.IndexName, p.PKValue, r, s.visit); err != nil {
+			return err
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		sinks = append(sinks, &s)
+		return nil
+	})
+	if err != nil {
 		return nil, err
 	}
 	return mergeSinks(sinks, p.OrderDesc).result(nil)

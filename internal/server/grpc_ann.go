@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"fmt"
 	"sort"
 	"strings"
@@ -11,9 +12,9 @@ import (
 	"github.com/CefasDb/cefasdb/internal/core/index"
 	"github.com/CefasDb/cefasdb/internal/core/model"
 	cquery "github.com/CefasDb/cefasdb/internal/core/query"
-	pebble "github.com/CefasDb/cefasdb/internal/storage/adapter/pebble"
 	"github.com/CefasDb/cefasdb/pkg/plugin"
 	cefaspb "github.com/CefasDb/cefasdb/pkg/protocol"
+	"github.com/CefasDb/cefasdb/pkg/types"
 )
 
 const annVectorBind = ":vector"
@@ -145,72 +146,26 @@ func (s *GRPCServer) indexedANNTopK(table, field string, target model.AttributeV
 	}, true, nil
 }
 
-func (s *GRPCServer) exactScanTopK(table, field string, target model.AttributeValue, limit int, dist cquery.DistanceOp, explicit string) ([]cquery.TopKResult, int, error) {
+func (s *GRPCServer) exactScanTopK(ctx context.Context, table, field string, target model.AttributeValue, limit int, dist cquery.DistanceOp, explicit string) ([]cquery.TopKResult, int, error) {
 	if exactTopKScanFallbackHook != nil {
 		exactTopKScanFallbackHook(table, field, explicit)
 	}
-	if s.manager == nil {
-		return localExactScanTopK(s.db, table, field, target, limit, dist)
-	}
-	td, err := s.cat.Describe(table)
-	if err != nil {
-		return nil, 0, mapStorageErr(err)
-	}
 	eng, err := cquery.NewTopK(dist, field, target, limit)
 	if err != nil {
 		return nil, 0, status.Error(codes.InvalidArgument, err.Error())
 	}
-	seen := make(map[string]struct{})
 	scanned := 0
-	stores, err := s.scatterReadStores()
+	err = s.scanTable(ctx, table, func(item types.Item) (bool, error) {
+		scanned++
+		if err := eng.Observe(item); err != nil {
+			return false, status.Errorf(codes.InvalidArgument, "observe: %v", err)
+		}
+		return true, nil
+	})
 	if err != nil {
-		return nil, 0, mapStorageErr(err)
-	}
-	if len(stores) == 0 {
-		return nil, 0, status.Error(codes.Unavailable, "no readable shards available")
-	}
-	for _, db := range stores {
-		rows, localScanned, err := localExactScanTopK(db, table, field, target, limit, dist)
-		if err != nil {
-			return nil, 0, err
-		}
-		scanned += localScanned
-		for _, row := range rows {
-			id, err := primaryIdentity(row.Item, td.KeySchema)
-			if err != nil {
-				return nil, 0, status.Errorf(codes.Internal, "topk identity: %v", err)
-			}
-			if _, ok := seen[id]; ok {
-				continue
-			}
-			seen[id] = struct{}{}
-			if err := eng.Observe(row.Item); err != nil {
-				return nil, 0, status.Errorf(codes.InvalidArgument, "observe: %v", err)
-			}
-		}
+		return nil, 0, mapWriteMutationErr(err)
 	}
 	return eng.Result(), scanned, nil
-}
-
-func localExactScanTopK(db *pebble.DB, table, field string, target model.AttributeValue, limit int, dist cquery.DistanceOp) ([]cquery.TopKResult, int, error) {
-	eng, err := cquery.NewTopK(dist, field, target, limit)
-	if err != nil {
-		return nil, 0, status.Error(codes.InvalidArgument, err.Error())
-	}
-	items, err := db.ScanTable(table, 0)
-	if err != nil {
-		return nil, 0, mapStorageErr(err)
-	}
-	for _, it := range items {
-		if err := eng.Observe(it); err != nil {
-			return nil, 0, status.Errorf(codes.InvalidArgument, "observe: %v", err)
-		}
-	}
-	return eng.Result(), len(items), nil
-}
-
-func (s *GRPCServer) scatterReadStores() ([]*pebble.DB, error) {
-	return s.readShardStores()
 }
 
 func topKRowsToPB(rows []cquery.TopKResult) []*cefaspb.TopKRow {

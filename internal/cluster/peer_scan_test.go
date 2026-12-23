@@ -2,30 +2,40 @@ package cluster
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
+	"reflect"
+	"slices"
 	"testing"
 	"time"
 
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 	"google.golang.org/grpc/test/bufconn"
 
+	"github.com/CefasDb/cefasdb/internal/placement"
+	pebble "github.com/CefasDb/cefasdb/internal/storage/adapter/pebble"
 	cefaspb "github.com/CefasDb/cefasdb/pkg/protocol"
 )
 
-// fakeReplica is a hand-written ReplicaServer used to drive PeerScanShard
+// fakeReplica is a hand-written ReplicaServer used to drive ScanPeer
 // without standing up a real cluster. Each fake serves one bufconn
 // listener; callers wire several into a peerDialer to simulate peers.
 type fakeReplica struct {
 	cefaspb.UnimplementedReplicaServer
 	items   []*cefaspb.Item
 	respond func(req *cefaspb.ScanShardRequest, send func(*cefaspb.Item) error) error
+	stream  func(ctx context.Context)
 }
 
 func (f *fakeReplica) ScanShard(req *cefaspb.ScanShardRequest, stream cefaspb.Replica_ScanShardServer) error {
+	if f.stream != nil {
+		f.stream(stream.Context())
+	}
 	if f.respond != nil {
 		return f.respond(req, stream.Send)
 	}
@@ -69,16 +79,9 @@ func bufconnDialer(peers map[string]*fakePeer) peerDialer {
 	}
 }
 
-func newPeerScanManager(t *testing.T, self string, sh *Shard, peerAddrs map[string]string, dialer peerDialer) *Manager {
-	t.Helper()
-	m := &Manager{
-		cfg: Config{
-			SelfID:        self,
-			PeerGRPCAddrs: peerAddrs,
-		},
-		shards:     []*Shard{sh},
-		peerDialer: dialer,
-	}
+func newPeerScanManager(self string, sh *Shard, peerAddrs map[string]string, dialer peerDialer) *Manager {
+	m := testManager(Config{SelfID: self, PeerGRPCAddrs: peerAddrs}, sh)
+	m.peerDialer = dialer
 	return m
 }
 
@@ -88,200 +91,208 @@ func mkItem(pk string) *cefaspb.Item {
 	}}
 }
 
-func collectPeerScan(t *testing.T, items <-chan *cefaspb.Item, errs <-chan error) ([]*cefaspb.Item, error) {
-	t.Helper()
-	var collected []*cefaspb.Item
-	for it := range items {
-		collected = append(collected, it)
-	}
-	var firstErr error
-	for e := range errs {
-		if firstErr == nil {
-			firstErr = e
+// TestScanPeer scans a shard through peers that answer in different ways.
+func TestScanPeer(t *testing.T) {
+	rows := func(pks ...string) *fakeReplica {
+		f := &fakeReplica{}
+		for _, pk := range pks {
+			f.items = append(f.items, mkItem(pk))
 		}
+		return f
 	}
-	return collected, firstErr
-}
-
-func TestPeerScanShard_StreamsFromLeaderHintFirst(t *testing.T) {
-	leader := startFakePeer(t, "n2:9090", &fakeReplica{items: []*cefaspb.Item{mkItem("a"), mkItem("b")}})
-	voter := startFakePeer(t, "n3:9090", &fakeReplica{items: []*cefaspb.Item{mkItem("WRONG")}})
-
-	sh := &Shard{
-		ID:         0,
-		Voters:     []string{"n2", "n3"},
-		LeaderHint: "n2",
+	fails := func(code codes.Code, after ...string) *fakeReplica {
+		return &fakeReplica{respond: func(_ *cefaspb.ScanShardRequest, send func(*cefaspb.Item) error) error {
+			for _, pk := range after {
+				if err := send(mkItem(pk)); err != nil {
+					return err
+				}
+			}
+			return status.Error(code, "the peer says no")
+		}}
 	}
-	m := newPeerScanManager(t, "n1", sh,
-		map[string]string{"n2": "n2:9090", "n3": "n3:9090"},
-		bufconnDialer(map[string]*fakePeer{"n2:9090": leader, "n3:9090": voter}),
-	)
-
-	items, errs := m.PeerScanShard(context.Background(), 0, "T")
-	got, err := collectPeerScan(t, items, errs)
-	if err != nil {
-		t.Fatalf("scan: %v", err)
+	cases := []struct {
+		name       string
+		shard      Shard
+		peers      map[string]*fakeReplica // nil: nothing listens there
+		want       []string
+		wantErr    codes.Code // OK: no error
+		wantMoving bool
+	}{
+		{name: "the leader first", shard: Shard{Voters: []string{"n3", "n2"}, LeaderHint: "n2"},
+			peers: map[string]*fakeReplica{"n2": rows("a", "b"), "n3": rows("WRONG")}, want: []string{"a", "b"}},
+		{name: "not itself", shard: Shard{Voters: []string{"n1", "n2"}, LeaderHint: "n1"},
+			peers: map[string]*fakeReplica{"n2": rows("a")}, want: []string{"a"}},
+		{name: "a replica without a vote", shard: Shard{Voters: []string{"n2"}, NonVoters: []string{"n3"}},
+			peers: map[string]*fakeReplica{"n2": nil, "n3": rows("a")}, want: []string{"a"}},
+		{name: "an empty shard", shard: Shard{Voters: []string{"n2"}},
+			peers: map[string]*fakeReplica{"n2": rows()}},
+		{name: "past a peer that is down", shard: Shard{Voters: []string{"n2", "n3"}},
+			peers: map[string]*fakeReplica{"n2": nil, "n3": rows("a")}, want: []string{"a"}},
+		{name: "past a peer that is unavailable", shard: Shard{Voters: []string{"n2", "n3"}},
+			peers: map[string]*fakeReplica{"n2": fails(codes.Unavailable), "n3": rows("a")}, want: []string{"a"}},
+		{name: "past a peer that is behind", shard: Shard{Voters: []string{"n2", "n3"}},
+			peers: map[string]*fakeReplica{"n2": fails(codes.Aborted), "n3": rows("a")}, want: []string{"a"}},
+		{name: "all unavailable", shard: Shard{Voters: []string{"n2", "n3"}},
+			peers: map[string]*fakeReplica{"n2": fails(codes.Unavailable), "n3": nil}, wantErr: codes.Unavailable},
+		{name: "one behind, one unavailable", shard: Shard{Voters: []string{"n2", "n3"}},
+			peers: map[string]*fakeReplica{"n2": fails(codes.Aborted), "n3": nil}, wantErr: codes.Unknown, wantMoving: true},
+		{name: "a peer that does not know the shard yet", shard: Shard{Voters: []string{"n2"}},
+			peers: map[string]*fakeReplica{"n2": fails(codes.NotFound)}, wantErr: codes.Unknown, wantMoving: true},
+		{name: "another error", shard: Shard{Voters: []string{"n2", "n3"}},
+			peers: map[string]*fakeReplica{"n2": fails(codes.Internal), "n3": rows("WRONG")}, wantErr: codes.Internal},
+		// The next peer would send the first rows again.
+		{name: "unavailable after some rows", shard: Shard{Voters: []string{"n2", "n3"}},
+			peers: map[string]*fakeReplica{"n2": fails(codes.Unavailable, "a", "b"), "n3": rows("a", "b", "c")}, want: []string{"a", "b"}, wantErr: codes.Unavailable},
+		{name: "aborted after some rows", shard: Shard{Voters: []string{"n2", "n3"}},
+			peers: map[string]*fakeReplica{"n2": fails(codes.Aborted, "a"), "n3": rows("a", "b")}, want: []string{"a"}, wantErr: codes.Aborted},
+		{name: "no address", shard: Shard{Voters: []string{"n9"}}, wantErr: codes.Unknown},
 	}
-	if len(got) != 2 {
-		t.Fatalf("want 2 items from leader, got %d (%+v)", len(got), got)
-	}
-}
-
-func TestPeerScanShard_SkipsSelf(t *testing.T) {
-	peer := startFakePeer(t, "n2:9090", &fakeReplica{items: []*cefaspb.Item{mkItem("x")}})
-
-	sh := &Shard{
-		ID:         0,
-		Voters:     []string{"n1", "n2"}, // n1 is self — must be skipped
-		LeaderHint: "n1",
-	}
-	m := newPeerScanManager(t, "n1", sh,
-		map[string]string{"n1": "n1:9090", "n2": "n2:9090"},
-		bufconnDialer(map[string]*fakePeer{"n2:9090": peer}),
-	)
-
-	items, errs := m.PeerScanShard(context.Background(), 0, "T")
-	got, err := collectPeerScan(t, items, errs)
-	if err != nil {
-		t.Fatalf("scan: %v", err)
-	}
-	if len(got) != 1 {
-		t.Fatalf("want 1 item from n2, got %d", len(got))
-	}
-}
-
-func TestPeerScanShard_FallsThroughOnUnavailable(t *testing.T) {
-	noShard := startFakePeer(t, "n2:9090", &fakeReplica{
-		respond: func(_ *cefaspb.ScanShardRequest, _ func(*cefaspb.Item) error) error {
-			return status.Error(codes.Unavailable, "no local replica")
-		},
-	})
-	holder := startFakePeer(t, "n3:9090", &fakeReplica{items: []*cefaspb.Item{mkItem("ok")}})
-
-	sh := &Shard{
-		ID:         0,
-		Voters:     []string{"n2", "n3"},
-		LeaderHint: "n2",
-	}
-	m := newPeerScanManager(t, "n1", sh,
-		map[string]string{"n2": "n2:9090", "n3": "n3:9090"},
-		bufconnDialer(map[string]*fakePeer{"n2:9090": noShard, "n3:9090": holder}),
-	)
-
-	items, errs := m.PeerScanShard(context.Background(), 0, "T")
-	got, err := collectPeerScan(t, items, errs)
-	if err != nil {
-		t.Fatalf("scan: %v", err)
-	}
-	if len(got) != 1 || got[0].GetAttributes()["pk"].GetS() != "ok" {
-		t.Fatalf("expected item from n3, got %+v", got)
-	}
-}
-
-func TestPeerScanShard_AllPeersUnavailableReturnsError(t *testing.T) {
-	deny := func(_ *cefaspb.ScanShardRequest, _ func(*cefaspb.Item) error) error {
-		return status.Error(codes.Unavailable, "no local replica")
-	}
-	p2 := startFakePeer(t, "n2:9090", &fakeReplica{respond: deny})
-	p3 := startFakePeer(t, "n3:9090", &fakeReplica{respond: deny})
-
-	sh := &Shard{ID: 0, Voters: []string{"n2", "n3"}}
-	m := newPeerScanManager(t, "n1", sh,
-		map[string]string{"n2": "n2:9090", "n3": "n3:9090"},
-		bufconnDialer(map[string]*fakePeer{"n2:9090": p2, "n3:9090": p3}),
-	)
-
-	items, errs := m.PeerScanShard(context.Background(), 0, "T")
-	_, err := collectPeerScan(t, items, errs)
-	if err == nil {
-		t.Fatalf("want error, got nil")
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			addrs, up := map[string]string{"n1": "n1:9090"}, map[string]*fakePeer{}
+			for id, rep := range tc.peers {
+				addrs[id] = id + ":9090"
+				if rep != nil {
+					up[addrs[id]] = startFakePeer(t, addrs[id], rep)
+				}
+			}
+			m := newPeerScanManager("n1", &tc.shard, addrs, bufconnDialer(up))
+			defer m.closePeerWriters()
+			var got []string
+			err := m.ScanPeer(context.Background(), &tc.shard, pebble.Part{Ranges: []placement.TokenRange{{}}}, "T", func(it *cefaspb.Item) (bool, error) {
+				got = append(got, it.GetAttributes()["pk"].GetS())
+				return true, nil
+			})
+			if !slices.Equal(got, tc.want) {
+				t.Errorf("rows %q, want %q", got, tc.want)
+			}
+			code := codes.OK
+			if err != nil {
+				code = codes.Unknown
+				var st interface{ GRPCStatus() *status.Status }
+				if errors.As(err, &st) {
+					code = st.GRPCStatus().Code()
+				}
+			}
+			if code != tc.wantErr || Moving(err) != tc.wantMoving {
+				t.Errorf("error %v (code %v, moving %v), want code %v, moving %v", err, code, Moving(err), tc.wantErr, tc.wantMoving)
+			}
+		})
 	}
 }
 
-func TestPeerScanShard_NonUnavailableErrorPropagatesImmediately(t *testing.T) {
-	first := startFakePeer(t, "n2:9090", &fakeReplica{
-		respond: func(_ *cefaspb.ScanShardRequest, _ func(*cefaspb.Item) error) error {
-			return status.Error(codes.Internal, "boom")
-		},
-	})
-	never := startFakePeer(t, "n3:9090", &fakeReplica{items: []*cefaspb.Item{mkItem("WRONG")}})
-
-	sh := &Shard{ID: 0, Voters: []string{"n2", "n3"}, LeaderHint: "n2"}
-	m := newPeerScanManager(t, "n1", sh,
-		map[string]string{"n2": "n2:9090", "n3": "n3:9090"},
-		bufconnDialer(map[string]*fakePeer{"n2:9090": first, "n3:9090": never}),
-	)
-
-	items, errs := m.PeerScanShard(context.Background(), 0, "T")
-	got, err := collectPeerScan(t, items, errs)
-	if err == nil {
-		t.Fatalf("want error, got nil (items=%+v)", got)
-	}
-	if len(got) != 0 {
-		t.Fatalf("want 0 items (immediate fail), got %d", len(got))
-	}
-}
-
-func TestPeerScanShard_NoGRPCAddrFails(t *testing.T) {
-	sh := &Shard{ID: 0, Voters: []string{"n2"}}
-	m := newPeerScanManager(t, "n1", sh,
-		map[string]string{}, // peer addresses unconfigured
-		bufconnDialer(map[string]*fakePeer{}),
-	)
-
-	items, errs := m.PeerScanShard(context.Background(), 0, "T")
-	_, err := collectPeerScan(t, items, errs)
-	if err == nil {
-		t.Fatalf("want error, got nil")
-	}
-}
-
-func TestPeerScanShard_ContextCancelStopsStream(t *testing.T) {
-	slow := startFakePeer(t, "n2:9090", &fakeReplica{
-		respond: func(_ *cefaspb.ScanShardRequest, send func(*cefaspb.Item) error) error {
-			if err := send(mkItem("first")); err != nil {
+// TestScanPeerStops checks that a scan ends at once when its visitor or its client
+// has enough, though the peer has more rows.
+func TestScanPeerStops(t *testing.T) {
+	gone := make(chan struct{}, 3)
+	peer := startFakePeer(t, "n2:9090", &fakeReplica{respond: func(_ *cefaspb.ScanShardRequest, send func(*cefaspb.Item) error) error {
+		defer func() { gone <- struct{}{} }()
+		for {
+			if err := send(mkItem("row")); err != nil {
 				return err
 			}
-			time.Sleep(2 * time.Second)
-			return send(mkItem("late"))
-		},
-	})
-
-	sh := &Shard{ID: 0, Voters: []string{"n2"}, LeaderHint: "n2"}
-	m := newPeerScanManager(t, "n1", sh,
-		map[string]string{"n2": "n2:9090"},
-		bufconnDialer(map[string]*fakePeer{"n2:9090": slow}),
-	)
-
+		}
+	}})
+	sh := &Shard{Voters: []string{"n2"}}
+	m := newPeerScanManager("n1", sh, map[string]string{"n2": "n2:9090"}, bufconnDialer(map[string]*fakePeer{"n2:9090": peer}))
+	defer m.closePeerWriters()
+	boom := errors.New("boom")
 	ctx, cancel := context.WithCancel(context.Background())
-	items, errs := m.PeerScanShard(ctx, 0, "T")
-
-	first := <-items
-	if first == nil || first.GetAttributes()["pk"].GetS() != "first" {
-		t.Fatalf("missing first item: %+v", first)
+	defer cancel()
+	for _, stop := range []struct {
+		at   func() (bool, error)
+		want error
+	}{
+		{func() (bool, error) { return false, nil }, nil},
+		{func() (bool, error) { return true, boom }, boom},
+		{func() (bool, error) { cancel(); return true, nil }, context.Canceled},
+	} {
+		rows := 0
+		err := m.ScanPeer(ctx, sh, pebble.Part{}, "T", func(*cefaspb.Item) (bool, error) {
+			if rows++; rows == 3 {
+				return stop.at()
+			}
+			return true, nil
+		})
+		if stop.want == context.Canceled {
+			if status.Code(errors.Unwrap(err)) != codes.Canceled {
+				t.Errorf("the client is gone: error %v", err)
+			}
+		} else if err != stop.want || rows != 3 {
+			t.Errorf("%d rows, error %v, want 3 and %v", rows, err, stop.want)
+		}
+		select {
+		case <-gone:
+		case <-time.After(5 * time.Second):
+			t.Fatal("the peer still sends rows")
+		}
 	}
-	cancel()
-
-	for range items {
-		// drain remaining items so the goroutine exits.
-	}
-	// errs should close (with or without an error); the goroutine must
-	// not leak. drainWithDeadline guards against a stuck goroutine.
-	drainWithDeadline(t, errs, time.Second)
 }
 
-func drainWithDeadline(t *testing.T, ch <-chan error, d time.Duration) {
-	t.Helper()
-	timer := time.NewTimer(d)
-	defer timer.Stop()
-	for {
-		select {
-		case _, ok := <-ch:
-			if !ok {
-				return
+// TestWantedPart sends the request for a part to a peer that is in step, behind or
+// ahead, or that has no such header.
+func TestWantedPart(t *testing.T) {
+	lower := placement.TokenRange{End: 1 << 63}
+	cat := placement.DefaultPlacement(2, "n1", nil, nil, placement.NodeCapacity{}, placement.PlacementStrategyTokenRange)
+	cat.Epoch = 7
+	record, err := pebble.NewOwnership(0, cat)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name                string
+		record              *pebble.Ownership
+		askFence, peerFence uint64
+		modulo              bool
+		want                *pebble.Part
+		behind              bool
+	}{
+		{name: "nothing ever moved", want: &pebble.Part{Ranges: []placement.TokenRange{lower}}},
+		{name: "in step", record: record, askFence: 7, peerFence: 7, want: &pebble.Part{Ranges: []placement.TokenRange{lower}}},
+		{name: "the peer has the rows, and an old placement", record: record, askFence: 7, want: &pebble.Part{Ranges: []placement.TokenRange{lower}}},
+		{name: "the peer lacks the rows, and has an old placement", askFence: 7, behind: true},
+		{name: "the peer lacks the rows, and the asker has an old placement", peerFence: 7, behind: true},
+		{name: "an older record", record: record, askFence: 9, behind: true},
+		{name: "modulo", modulo: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			db, err := pebble.Open(pebble.Options{Path: t.TempDir()})
+			if err != nil {
+				t.Fatal(err)
 			}
-		case <-timer.C:
-			t.Fatalf("error channel did not close within %s", d)
-		}
+			defer db.Close()
+			if tc.record != nil {
+				if err := db.SetOwnership(tc.record, 0); err != nil {
+					t.Fatal(err)
+				}
+			}
+			peerManager := testManager(Config{SelfID: "n2"}, &Shard{Fence: tc.peerFence, Storage: db})
+			var got *pebble.Part
+			var gotErr error
+			peer := startFakePeer(t, "n2:9090", &fakeReplica{stream: func(ctx context.Context) {
+				sh, _ := peerManager.Shard(0)
+				got, gotErr = peerManager.WantedPart(ctx, sh)
+			}})
+			sh := &Shard{Voters: []string{"n2"}, Fence: tc.askFence}
+			m := newPeerScanManager("n1", sh, map[string]string{"n2": "n2:9090"}, bufconnDialer(map[string]*fakePeer{"n2:9090": peer}))
+			defer m.closePeerWriters()
+			part := pebble.Part{Ranges: []placement.TokenRange{lower}}
+			if tc.modulo {
+				part = pebble.Part{Owns: func(uint64) bool { return true }}
+			}
+			if err := m.ScanPeer(context.Background(), sh, part, "T", nil); err != nil {
+				t.Fatal(err)
+			}
+			if errors.Is(gotErr, ErrReplicaBehind) != tc.behind || (gotErr != nil) != tc.behind {
+				t.Fatalf("error %v, want ErrReplicaBehind = %v", gotErr, tc.behind)
+			}
+			if !reflect.DeepEqual(got, tc.want) {
+				t.Fatalf("part %+v, want %+v", got, tc.want)
+			}
+		})
+	}
+	ctx := metadata.NewIncomingContext(context.Background(), metadata.Pairs(partHeader, "{"))
+	if _, err := testManager(Config{}).WantedPart(ctx, &Shard{}); err == nil {
+		t.Error("a header that is no JSON: want an error")
 	}
 }

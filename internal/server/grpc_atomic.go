@@ -79,17 +79,15 @@ func (s *AtomicServer) AtomicUpdate(ctx context.Context, req *cefaspb.AtomicUpda
 	if err != nil {
 		return nil, status.Error(codes.InvalidArgument, err.Error())
 	}
-	targets, err := s.core.writeTargetsForPK(pkBytes)
-	if err != nil {
-		return nil, mapStorageErr(err)
-	}
-	defer targets.Release()
-
-	res, err := targets.primary.AtomicUpdate(td, key, pebble.AtomicOptions{
-		Condition: req.GetCondition(),
-		Binds:     binds,
-		RequestID: req.GetRequestId(),
-		Actions:   actions,
+	var res pebble.AtomicResult
+	err = s.core.on(ctx, pkBytes, func(db *pebble.DB) (err error) {
+		res, err = db.AtomicUpdate(td, key, pebble.AtomicOptions{
+			Condition: req.GetCondition(),
+			Binds:     binds,
+			RequestID: req.GetRequestId(),
+			Actions:   actions,
+		})
+		return err
 	})
 	if err != nil {
 		if errors.Is(err, storage.ErrConditionFailed) {
@@ -98,11 +96,6 @@ func (s *AtomicServer) AtomicUpdate(ctx context.Context, req *cefaspb.AtomicUpda
 		if errors.Is(err, pebble.ErrAtomicUnsupported) {
 			return nil, status.Error(codes.InvalidArgument, err.Error())
 		}
-		return nil, mapStorageErr(err)
-	}
-	// Mirror the resulting item to dual-write targets so split-shard
-	// readers see the post-image consistently with non-atomic writes.
-	if err := targets.MirrorPutItem(td, res.Item); err != nil {
 		return nil, mapStorageErr(err)
 	}
 	pluginPlan := pluginIndexWritePlan{

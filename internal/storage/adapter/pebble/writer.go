@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -107,16 +108,24 @@ func (d *DB) putItemWithNoLane(td types.TableDescriptor, item types.Item, opts P
 	}
 	primaryKey := storage.KeyPrimary(td.Name, pk, sk)
 	d.memoryKeep(td)
-	if strings.TrimSpace(opts.Condition) != "" && d.repl != nil {
-		if err := d.ReadBarrier(5 * time.Second); err != nil {
-			return err
-		}
+	if err := d.writeBarrier(opts.Condition); err != nil {
+		return err
 	}
 	started := d.writeStats.Start()
 	guard := d.lockPrimaryKey(primaryKey)
 	defer guard.unlock()
 	d.writeStats.Since(writestats.Lock, started)
 	return d.putItemLocked(td, item, opts, primaryKey, pk)
+}
+
+// writeBarrier makes the store current for the read of the row that a write
+// replaces. A condition can fail, and then no commit proves that this node still
+// leads.
+func (d *DB) writeBarrier(condition string) error {
+	if strings.TrimSpace(condition) != "" {
+		return d.rmwReadBarrier()
+	}
+	return d.leaderRead()
 }
 
 // putItemLocked is the body of a put. The caller holds
@@ -144,11 +153,9 @@ func (d *DB) putItemLocked(td types.TableDescriptor, item types.Item, opts PutOp
 		return fmt.Errorf("condition: %w", err)
 	}
 
-	// Read prior under a snapshot so GSI maintenance and the condition
-	// see a consistent view of the row at the moment we plan the
-	// write. The snapshot is cheap (it's just a sequence number in
-	// Pebble) and we drop it immediately after planning.
-	prior, err := d.snapshotGet(primaryKey)
+	// GSI maintenance and the condition see the row at the moment we plan
+	// the write: the key lock keeps other writers out.
+	prior, err := d.readPrimary(primaryKey)
 	if err != nil && !errors.Is(err, ErrNotFound) {
 		return fmt.Errorf("read prior: %w", err)
 	}
@@ -279,10 +286,8 @@ func (d *DB) deleteItemWithNoLane(td types.TableDescriptor, keyAttrs types.Item,
 		return err
 	}
 	primaryKey := storage.KeyPrimary(td.Name, pk, sk)
-	if strings.TrimSpace(opts.Condition) != "" && d.repl != nil {
-		if err := d.ReadBarrier(5 * time.Second); err != nil {
-			return err
-		}
+	if err := d.writeBarrier(opts.Condition); err != nil {
+		return err
 	}
 	guard := d.lockPrimaryKey(primaryKey)
 	defer guard.unlock()
@@ -301,7 +306,7 @@ func (d *DB) deleteItemLocked(td types.TableDescriptor, keyAttrs types.Item, opt
 		return fmt.Errorf("condition: %w", err)
 	}
 
-	prior, err := d.snapshotGet(primaryKey)
+	prior, err := d.readPrimary(primaryKey)
 	if err != nil && !errors.Is(err, ErrNotFound) {
 		return fmt.Errorf("read prior: %w", err)
 	}
@@ -380,22 +385,15 @@ func (d *DB) deleteItemLocked(td types.TableDescriptor, keyAttrs types.Item, opt
 	return d.CommitBatch(b)
 }
 
-// snapshotGet performs a single-key read under a Pebble snapshot. The
-// snapshot is closed before return so we do not hold a pin on the LSM.
-func (d *DB) snapshotGet(key []byte) ([]byte, error) {
-	snap := d.db.NewSnapshot()
-	defer snap.Close()
-	v, closer, err := snap.Get(key)
-	if err == pebbledb.ErrNotFound {
-		return nil, ErrNotFound
+// readPrimary reads the stored row of a primary key, if the store owns its
+// partition.
+func (d *DB) readPrimary(key []byte) ([]byte, error) {
+	before := d.own()
+	row, err := d.getNoLane(key)
+	if moved := d.checkOwner(before, key); moved != nil {
+		return nil, moved
 	}
-	if err != nil {
-		return nil, err
-	}
-	out := make([]byte, len(v))
-	copy(out, v)
-	closer.Close()
-	return out, nil
+	return row, err
 }
 
 func applyIndexOps(b *pebbledb.Batch, ops []storage.IndexOp) error {
@@ -508,7 +506,11 @@ func (d *DB) getEncodedItemByKeyBytesNoLane(table string, pk, sk []byte) ([]byte
 // partition key attribute; empty resolves it from the table descriptor.
 func (d *DB) getEncodedItemVerifiedNoLane(table, pkName string, pkType types.AttrType, pk, sk []byte) ([]byte, error) {
 	primaryKey := storage.KeyPrimary(table, pk, sk)
+	before := d.own()
 	if v, ok := d.memoryGet(table, primaryKey); ok {
+		if err := d.checkOwner(before, primaryKey); err != nil {
+			return nil, err
+		}
 		if pkName == "" {
 			td, err := d.visibilityDescriptor(table)
 			if err != nil {
@@ -521,7 +523,7 @@ func (d *DB) getEncodedItemVerifiedNoLane(table, pkName string, pkType types.Att
 		}
 		return v, nil
 	}
-	v, err := d.getNoLane(primaryKey)
+	v, err := d.readPrimary(primaryKey)
 	if errors.Is(err, ErrNotFound) {
 		return nil, types.ErrItemNotFound
 	}
@@ -625,15 +627,17 @@ func (d *DB) QueryByLSICtx(ctx context.Context, td types.TableDescriptor, idxNam
 		lower, upper = storage.RangeLSIBySK(td.Name, idxName, pkBytes, lo, hi)
 	}
 	// The LSI bucket is pk_hash8: keep only pointers to this partition.
-	match := func(ptrPK, _, row []byte) (bool, error) {
+	match := func(_ pebbledb.Reader, ptrPK, _, row []byte) (bool, error) {
 		if !bytes.Equal(ptrPK, pkBytes) {
 			return false, nil
 		}
 		t, _, ok, err := storage.EncodedKeyAttr(row, td.KeySchema.PK)
 		return !ok || t == primaryPKVal.T, err
 	}
+	partition, _ := storage.PrefixPrimaryByPK(td.Name, pkBytes)
+	owner := func(before owned) error { return d.checkOwner(before, partition) }
 	return collectRows(opts.Limit, func(visit RowVisitor) error {
-		return d.visitIndexCtx(ctx, td, lower, upper, false, nil, match, visit)
+		return d.visitIndexCtx(ctx, td, scan{lower: lower, upper: upper, owner: owner}, nil, match, visit)
 	})
 }
 
@@ -647,7 +651,7 @@ func (d *DB) QueryByGSI(td types.TableDescriptor, idxName string, gsiPKVal types
 // level read lane.
 func (d *DB) QueryByGSICtx(ctx context.Context, td types.TableDescriptor, idxName string, gsiPKVal types.AttributeValue, opts QueryOptions) ([]types.Item, error) {
 	return collectRows(opts.Limit, func(visit RowVisitor) error {
-		return d.visitGSICtx(ctx, td, idxName, gsiPKVal, KeyRange{Low: opts.SKLow, High: opts.SKHigh}, nil, visit)
+		return d.Owned().VisitGSICtx(ctx, td, idxName, gsiPKVal, KeyRange{Low: opts.SKLow, High: opts.SKHigh}, visit)
 	})
 }
 
@@ -676,9 +680,8 @@ func (d *DB) ScanTable(table string, limit int) ([]types.Item, error) {
 // ScanTableCtx streams every primary item through the request's
 // service level read lane.
 func (d *DB) ScanTableCtx(ctx context.Context, table string, limit int) ([]types.Item, error) {
-	lower, upper := storage.PrefixPrimaryAll(table)
 	return collectRows(limit, func(visit RowVisitor) error {
-		return d.visitRowsCtx(ctx, table, lower, upper, false, visit)
+		return d.VisitTableCtx(ctx, table, visit)
 	})
 }
 
@@ -698,8 +701,7 @@ func (d *DB) ScanTableWith(table string, visit func(types.Item) bool) error {
 // ScanTableWithCtx iterates every primary item through the request's
 // service level read lane.
 func (d *DB) ScanTableWithCtx(ctx context.Context, table string, visit func(types.Item) bool) error {
-	lower, upper := storage.PrefixPrimaryAll(table)
-	return d.visitRowsCtx(ctx, table, lower, upper, false, decodeRows(visit))
+	return d.VisitTableCtx(ctx, table, decodeRows(visit))
 }
 
 // BatchWriteItem applies N Put / Delete operations atomically: every op
@@ -777,6 +779,10 @@ func (d *DB) batchWriteItemImpl(td types.TableDescriptor, ops []BatchOp, checks 
 		if err := d.rmwReadBarrier(); err != nil {
 			return err
 		}
+	} else if !bypassRepl {
+		if err := d.leaderRead(); err != nil {
+			return err
+		}
 	}
 	started := d.writeStats.Start()
 	unlock := d.lockPrimaryKeys(append(keys, checkKeys...))
@@ -791,8 +797,14 @@ func (d *DB) batchWriteItemImpl(td types.TableDescriptor, ops []BatchOp, checks 
 	if len(checks) == 0 && d.batchPutItemsCanSkipPrior(td, ops) {
 		return d.batchPutItemsWithoutPriorImpl(td, ops, bypassRepl, prepared)
 	}
+	before := d.own()
 	snap := d.db.NewSnapshot()
 	defer snap.Close()
+	for _, key := range slices.Concat(keys, checkKeys) {
+		if err := d.checkOwner(before, key); err != nil {
+			return err
+		}
+	}
 	if err := evaluateBatchChecks(snap, td, checks, checkKeys); err != nil {
 		return err
 	}

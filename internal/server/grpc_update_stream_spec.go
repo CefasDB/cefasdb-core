@@ -7,7 +7,6 @@ import (
 	"google.golang.org/grpc/status"
 
 	"github.com/CefasDb/cefasdb/internal/auth"
-	"github.com/CefasDb/cefasdb/internal/catalog"
 	"github.com/CefasDb/cefasdb/internal/tracing"
 	cefaspb "github.com/CefasDb/cefasdb/pkg/protocol"
 	"github.com/CefasDb/cefasdb/pkg/types"
@@ -37,6 +36,7 @@ func (s *GRPCServer) UpdateStreamSpecification(ctx context.Context, req *cefaspb
 	if req.GetTableName() == "" {
 		return nil, status.Error(codes.InvalidArgument, "table_name required")
 	}
+	defer s.lockTables()()
 	td, err := s.cat.Describe(req.GetTableName())
 	if err != nil {
 		return nil, mapStorageErr(err)
@@ -75,19 +75,7 @@ func (s *GRPCServer) UpdateStreamSpecification(ctx context.Context, req *cefaspb
 	if err := s.cat.UpdateTable(td); err != nil {
 		return nil, mapStorageErr(err)
 	}
-	if s.manager != nil {
-		for i, sh := range s.manager.Shards() {
-			if i == 0 {
-				continue
-			}
-			if sh == nil || sh.Storage == nil {
-				continue
-			}
-			if cat, cerr := catalog.New(sh.Storage); cerr == nil {
-				_ = cat.UpdateTable(td)
-			}
-		}
-	}
+	s.updateTableOnShards(td)
 	resp := &cefaspb.UpdateStreamSpecificationResponse{
 		LatestStreamArn:   td.LatestStreamArn,
 		LatestStreamLabel: td.LatestStreamLabel,

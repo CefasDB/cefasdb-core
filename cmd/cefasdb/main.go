@@ -429,11 +429,7 @@ func main() {
 	}
 	db.AttachStreamRetentionResolver(streamRetentionResolver)
 	if mgr != nil {
-		for _, sh := range mgr.Shards() {
-			if sh != nil && sh.Storage != nil {
-				sh.Storage.AttachStreamRetentionResolver(streamRetentionResolver)
-			}
-		}
+		mgr.OnOpen(func(sh *cluster.Shard) { sh.Storage.AttachStreamRetentionResolver(streamRetentionResolver) })
 	}
 
 	var raftStore *pebble.DB
@@ -738,7 +734,7 @@ func rejectWrites(db *pebble.DB, mgr *cluster.Manager, reason string) {
 		return
 	}
 	for _, sh := range mgr.Shards() {
-		if sh != nil && sh.Storage != nil {
+		if sh.HasReplica() {
 			sh.Storage.RejectWrites(reason)
 		}
 	}
@@ -763,7 +759,7 @@ func transferLeadershipOnShutdown(ctx context.Context, raftDB *craft.DB, mgr *cl
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if sh == nil || sh.Raft == nil || !sh.Raft.IsLeader() {
+		if sh.Raft == nil || !sh.Raft.IsLeader() {
 			continue
 		}
 		targetID, targetAddr := firstPeerTarget(selfID, peers, sh.Voters)

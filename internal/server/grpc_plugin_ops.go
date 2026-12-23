@@ -271,27 +271,15 @@ func (s *GRPCServer) localIndexItemSourceFor(table string) (func(yield func(mode
 		items = append(items, it)
 	}
 
-	// Single-shard / no-manager fallback: the local pebble.DB holds
-	// every row already.
-	if s.manager == nil {
-		scanned, err := s.db.ScanTable(table, 0)
-		if err != nil {
-			return nil, 0, mapStorageErr(err)
+	if s.manager != nil {
+		for _, sh := range s.manager.Shards() {
+			if onThisNode(sh) && !sh.HasReplica() {
+				return nil, 0, status.Errorf(codes.Unavailable, "cluster: local shard %d has no storage", sh.ID)
+			}
 		}
-		for _, it := range scanned {
-			appendItem(it)
-		}
-		return materialiseSource(items), len(items), nil
 	}
-
-	for _, sh := range s.manager.Shards() {
-		if sh == nil || !(sh.IsLocalVoter || sh.IsLocalNonVoter) {
-			continue
-		}
-		if sh.Storage == nil {
-			return nil, 0, status.Errorf(codes.Unavailable, "cluster: local shard %d has no storage", sh.ID)
-		}
-		scanned, err := sh.Storage.ScanTable(table, 0)
+	for _, db := range s.allStores() {
+		scanned, err := db.ScanTable(table, 0)
 		if err != nil {
 			return nil, 0, mapStorageErr(err)
 		}
@@ -380,7 +368,7 @@ func (s *GRPCServer) TopK(ctx context.Context, req *cefaspb.TopKRequest) (*cefas
 	if strings.TrimSpace(req.GetDistanceOperator()) == "" {
 		return nil, status.Errorf(codes.FailedPrecondition, "no ann index for %s.%s", req.GetTable(), req.GetField())
 	}
-	rows, _, err := s.exactScanTopK(req.GetTable(), req.GetField(), target, int(req.GetK()), dist, req.GetDistanceOperator())
+	rows, _, err := s.exactScanTopK(ctx, req.GetTable(), req.GetField(), target, int(req.GetK()), dist, req.GetDistanceOperator())
 	if err != nil {
 		return nil, err
 	}
@@ -450,7 +438,7 @@ func (s *GRPCServer) CohortCreate(ctx context.Context, req *cefaspb.CohortCreate
 		PluginConfig: []byte(fmt.Sprintf(`{"field":%q}`, req.GetField())),
 		KeySchema:    model.KeySchema{PK: req.GetField()},
 	}
-	items, err := s.db.ScanTable(req.GetTable(), 0)
+	items, err := s.allItems(ctx, req.GetTable())
 	if err != nil {
 		return nil, mapStorageErr(err)
 	}
@@ -486,7 +474,7 @@ func (s *GRPCServer) CohortEstimate(ctx context.Context, req *cefaspb.CohortEsti
 		return nil, status.Error(codes.FailedPrecondition, "hll plugin not registered")
 	}
 	ep := plug.(plugin.EstimatorPlugin)
-	items, err := s.db.ScanTable(req.GetTable(), 0)
+	items, err := s.allItems(ctx, req.GetTable())
 	if err != nil {
 		return nil, mapStorageErr(err)
 	}
@@ -742,7 +730,7 @@ func (s *GRPCServer) Aggregate(ctx context.Context, req *cefaspb.AggregateReques
 		auth.WildcardScope(auth.ScopeItemRead)); err != nil {
 		return nil, err
 	}
-	items, err := s.db.ScanTable(req.GetTable(), 0)
+	items, err := s.allItems(ctx, req.GetTable())
 	if err != nil {
 		return nil, mapStorageErr(err)
 	}

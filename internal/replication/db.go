@@ -135,6 +135,10 @@ func (c Config) applyTimeout() time.Duration {
 // current raft leader.
 var ErrNotLeader = errors.New("cefas/raft: not leader")
 
+// ErrTermChanged is returned by ReplicateInTerm when the leader may have changed
+// since the term. The batch had no effect.
+var ErrTermChanged = errors.New("cefas/raft: leader term changed")
+
 // ErrNotFound mirrors pebble.ErrNotFound so callers don't need to
 // import pebble.
 var ErrNotFound = pebbledb.ErrNotFound
@@ -547,13 +551,13 @@ func (d *DB) TransferLeadership(id, addr string, timeout time.Duration) error {
 
 // Barrier waits for all currently-committed log entries to be applied
 // on this node. Used by tests that need a quiescent state, and by the
-// strong-consistency read path in the storage layer.
+// strong-consistency read path in the storage layer. Returns ErrNotLeader
+// if this node does not lead, or no longer.
 func (d *DB) Barrier(timeout time.Duration) error {
 	if d.raft == nil {
 		return fmt.Errorf("raft: not initialised")
 	}
-	f := d.raft.Barrier(timeout)
-	return f.Error()
+	return mapApplyError(d.raft.Barrier(timeout).Error())
 }
 
 // Replicate ships a serialized pebble.Batch through raft and waits for
@@ -599,6 +603,28 @@ func (d *DB) Replicate(repr []byte) error {
 			return errors.New("raft: db closed before submission")
 		}
 	}
+}
+
+// Term returns the current Raft term.
+func (d *DB) Term() uint64 {
+	if d == nil || d.raft == nil {
+		return 0
+	}
+	return d.raft.CurrentTerm()
+}
+
+// ReplicateInTerm is Replicate for a batch that is right only while this node
+// has led without interruption since term. The batch gets its own log entry, and
+// no replica applies it if the entry has another term.
+func (d *DB) ReplicateInTerm(repr []byte, term uint64) error {
+	if !d.IsLeader() {
+		return ErrNotLeader
+	}
+	data, err := d.payloadEncoder.Encode(repr)
+	if err != nil {
+		return fmt.Errorf("raft apply: encode payload: %w", err)
+	}
+	return applyResult(d.raft.ApplyLog(hraft.Log{Data: data, Extensions: inTerm(term)}, d.cfg.applyTimeout()))
 }
 
 // Reject queued requests before closing applyStopped. A racing sender that

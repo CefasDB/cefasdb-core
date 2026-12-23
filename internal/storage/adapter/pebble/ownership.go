@@ -1,0 +1,490 @@
+package pebble
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"maps"
+	"slices"
+	"sync"
+
+	pebbledb "github.com/cockroachdb/pebble"
+
+	"github.com/CefasDb/cefasdb/internal/placement"
+	"github.com/CefasDb/cefasdb/internal/storage"
+)
+
+// A split or a range move gives some partitions of a shard to another one. The
+// placement that says so is on shard 0, and a node can be behind on that shard
+// while it serves this one. So a store says itself which partitions it has, in a
+// record that it gets through the log of its own shard:
+//
+//   - a store without a record never took part in a move, and leaves the
+//     question to the router;
+//   - the shard that gets the rows has its record once it has all of them;
+//   - the shard that gives them away deletes them only after its record.
+//
+// So a read checks the record after it has read: if the store still owned the
+// partition, nothing had been deleted. A write checks it before it enters the
+// log, and again when the log is applied, because a new leader can accept a write
+// before it has applied the record.
+//
+// A record never gives a partition back: the shard that gets some is a new one.
+
+// Ownership is the record of the partitions that a shard's store has.
+type Ownership struct {
+	Shard uint32 `json:"shard"`
+	// Placement is the one that gave the store its partitions. It is complete,
+	// so whoever meets the record can use it, even if shard 0 is behind.
+	Placement placement.PlacementCatalog `json:"placement"`
+
+	ranges []placement.TokenRange
+}
+
+// NewOwnership returns the record of the partitions that a placement gives to a
+// shard: none, if the shard does not serve requests under it.
+func NewOwnership(shard uint32, cat placement.PlacementCatalog) (*Ownership, error) {
+	_, sh, err := placement.FindShard(cat, shard)
+	if err != nil {
+		return nil, err
+	}
+	o := &Ownership{Shard: shard, Placement: cat}
+	if sh.State.Routable() {
+		o.ranges = sh.Ranges
+	}
+	return o, nil
+}
+
+func encodeOwnership(o *Ownership) ([]byte, error) {
+	raw, err := json.Marshal(o)
+	if err != nil {
+		return nil, fmt.Errorf("encode ownership: %w", err)
+	}
+	return raw, nil
+}
+
+func decodeOwnership(raw []byte) (*Ownership, error) {
+	var o Ownership
+	if err := json.Unmarshal(raw, &o); err != nil {
+		return nil, fmt.Errorf("decode ownership: %w", err)
+	}
+	return NewOwnership(o.Shard, o.Placement)
+}
+
+// Epoch is the epoch of the record's placement, 0 without a record.
+func (o *Ownership) Epoch() uint64 {
+	if o == nil {
+		return 0
+	}
+	return o.Placement.Epoch
+}
+
+// Owns reports whether the store has the rows of a partition.
+func (o *Ownership) Owns(token uint64) bool {
+	return o == nil || contains(o.ranges, token)
+}
+
+// Covers reports whether the store has all the partitions in ranges.
+func (o *Ownership) Covers(ranges []placement.TokenRange) bool {
+	if o == nil || slices.Equal(o.ranges, ranges) {
+		return true
+	}
+	return !slices.ContainsFunc(ranges, func(r placement.TokenRange) bool {
+		_, err := placement.SubtractTokenRanges(o.ranges, r)
+		return err != nil
+	})
+}
+
+// Overlaps reports whether the store has some of the partitions in a range.
+func (o *Ownership) Overlaps(rng placement.TokenRange) bool {
+	return o == nil || len(placement.IntersectTokenRanges(o.ranges, []placement.TokenRange{rng})) > 0
+}
+
+func contains(ranges []placement.TokenRange, token uint64) bool {
+	return slices.ContainsFunc(ranges, func(r placement.TokenRange) bool { return r.Contains(token) })
+}
+
+var (
+	// ErrNotOwner means that the partition is on another shard. The operation
+	// had no effect here, so the caller can run it there.
+	ErrNotOwner = errors.New("cefas/storage: the partition is on another shard")
+	// ErrRangeBusy means that the partition is about to move to another shard.
+	// The write had no effect, and can run once the move ends or gets further.
+	ErrRangeBusy = errors.New("cefas/storage: the partition is moving to another shard")
+	// ErrLoading means that a Raft snapshot is replacing the rows of this
+	// replica, or did so during the read.
+	ErrLoading = errors.New("cefas/storage: the replica is loading its rows")
+)
+
+// NotOwnerError is ErrNotOwner with the record that says so.
+type NotOwnerError struct{ Ownership *Ownership }
+
+func (e *NotOwnerError) Error() string {
+	return fmt.Sprintf("%v (shard %d, placement epoch %d)", ErrNotOwner, e.Ownership.Shard, e.Ownership.Epoch())
+}
+
+func (e *NotOwnerError) Is(target error) bool { return target == ErrNotOwner }
+
+// RangeBusyError is ErrRangeBusy; Done is closed when the write can run.
+type RangeBusyError struct{ Done <-chan struct{} }
+
+func (e *RangeBusyError) Error() string        { return ErrRangeBusy.Error() }
+func (e *RangeBusyError) Is(target error) bool { return target == ErrRangeBusy }
+
+// owned is what a store knows of its rows at one moment.
+type owned struct {
+	record  *Ownership
+	loading bool   // a Raft snapshot is replacing them
+	loads   uint64 // how many times that began
+}
+
+func (d *DB) own() owned {
+	if o := d.owned.Load(); o != nil {
+		return *o
+	}
+	return owned{}
+}
+
+func (d *DB) setRecord(record *Ownership) {
+	o := d.own()
+	o.record, o.loading = record, false
+	d.owned.Store(&o)
+}
+
+func (d *DB) loadRecord() error {
+	raw, err := d.getNoLane(storage.OwnershipKey)
+	if errors.Is(err, ErrNotFound) {
+		d.setRecord(nil)
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	record, err := decodeOwnership(raw)
+	if err != nil {
+		return err
+	}
+	d.setRecord(record)
+	return nil
+}
+
+// StoreReplacing refuses reads until StoreReplaced. A Raft snapshot is about to
+// replace the store, a part at a time.
+func (d *DB) StoreReplacing() {
+	o := d.own()
+	o.loading = true
+	o.loads++
+	d.owned.Store(&o)
+}
+
+// StoreReplaced makes what the DB keeps in memory match a store that a Raft
+// snapshot has replaced.
+func (d *DB) StoreReplaced() error {
+	d.ReloadMemoryTables()
+	if err := d.ReseedChangeIndex(); err != nil {
+		return err
+	}
+	if err := d.loadRecord(); err != nil {
+		return err
+	}
+	if w := d.watched.Load(); w != nil {
+		w.changed()
+	}
+	return nil
+}
+
+// Ownership returns the store's record, or nil.
+func (d *DB) Ownership() *Ownership { return d.own().record }
+
+// SetOwnership replaces the store's record. With a replicator, the record takes
+// effect only if its log entry has this term: the caller led the shard in that
+// term, so it knows every write that comes before the record.
+func (d *DB) SetOwnership(o *Ownership, term uint64) error {
+	raw, err := encodeOwnership(o)
+	if err != nil {
+		return err
+	}
+	if d.repl != nil {
+		return d.SetInTerm(storage.OwnershipKey, raw, term)
+	}
+	d.gate.Lock()
+	defer d.gate.Unlock()
+	if err := d.SetInTerm(storage.OwnershipKey, raw, term); err != nil {
+		return err
+	}
+	d.setRecord(o)
+	return nil
+}
+
+// SetInTerm sets a key, if this node has led the shard without interruption since
+// the term. So the value can depend on what the caller read in that term, after a
+// barrier. Without a replicator, the term does not matter.
+func (d *DB) SetInTerm(key, value []byte, term uint64) error {
+	if d.repl == nil {
+		return d.Set(key, value)
+	}
+	repl, ok := d.repl.(interface {
+		ReplicateInTerm(repr []byte, term uint64) error
+	})
+	if !ok {
+		return errors.New("cefas/storage: the replicator does not know its term")
+	}
+	b := d.Batch()
+	defer b.Close()
+	if err := b.Set(key, value, nil); err != nil {
+		return err
+	}
+	return repl.ReplicateInTerm(b.Repr(), term)
+}
+
+// checkOwner says whether the store had the partition of a primary key during a
+// read. The caller took before at the start of the read, and has finished it.
+func (d *DB) checkOwner(before owned, primaryKey []byte) error {
+	now := d.own()
+	if now.loading || now.loads != before.loads {
+		return ErrLoading
+	}
+	if now.record == nil {
+		return nil
+	}
+	if token, ok := storage.PrimaryTokenFromKey(primaryKey); ok && !now.record.Owns(token) {
+		return &NotOwnerError{now.record}
+	}
+	return nil
+}
+
+// A Part is what a read of many partitions takes from one store.
+type Part struct {
+	Ranges []placement.TokenRange
+	// Owns replaces Ranges under a placement that gives tokens one by one.
+	Owns func(token uint64) bool
+}
+
+// Has reports whether a partition is in the part.
+func (p Part) Has(token uint64) bool {
+	if p.Owns != nil {
+		return p.Owns(token)
+	}
+	return contains(p.Ranges, token)
+}
+
+// checkPart is checkOwner for a part. It returns the filter of its rows. A nil
+// part takes all that the store owns.
+func (d *DB) checkPart(before owned, part *Part) (has func(token uint64) bool, err error) {
+	now := d.own()
+	switch {
+	case now.loading || now.loads != before.loads:
+		return nil, ErrLoading
+	case part == nil && now.record == nil:
+		return nil, nil
+	case part == nil:
+		return now.record.Owns, nil
+	case !now.record.Covers(part.Ranges):
+		return nil, &NotOwnerError{now.record}
+	}
+	return part.Has, nil
+}
+
+// writeGate lets a move wait for the writes in progress, learn of the next ones,
+// and keep them out.
+type writeGate struct {
+	sync.RWMutex // a write holds it shared, from its ownership check to its result
+	holds        []*rangeHold
+	watches      []*RangeWatch
+}
+
+type rangeHold struct {
+	rng  placement.TokenRange
+	done chan struct{}
+}
+
+func (g *writeGate) hold(token uint64) *rangeHold {
+	for _, h := range g.holds {
+		if h.rng.Contains(token) {
+			return h
+		}
+	}
+	return nil
+}
+
+// HoldRange refuses the writes to a token range, with a RangeBusyError, until
+// release runs. When it returns, no earlier write is in progress. Only this
+// process knows of the hold: another node that becomes the leader does not.
+func (d *DB) HoldRange(rng placement.TokenRange) (release func()) {
+	h := &rangeHold{rng: rng, done: make(chan struct{})}
+	d.gate.Lock()
+	d.gate.holds = append(d.gate.holds, h)
+	d.gate.Unlock()
+	return sync.OnceFunc(func() {
+		d.gate.Lock()
+		d.gate.holds = slices.DeleteFunc(d.gate.holds, func(other *rangeHold) bool { return other == h })
+		d.gate.Unlock()
+		close(h.done)
+	})
+}
+
+// A RangeWatch lists what changes in a token range. Like a hold, it knows only of
+// the writes that go through this process.
+type RangeWatch struct {
+	db  *DB
+	rng placement.TokenRange
+
+	mu     sync.Mutex
+	keys   map[string]struct{}
+	tables map[string]struct{}
+	limit  int           // see Limit
+	room   chan struct{} // closed when the limit allows more keys, nil if nobody waits
+}
+
+// WatchRange starts a watch. When it returns, no earlier write is in progress.
+func (d *DB) WatchRange(rng placement.TokenRange) *RangeWatch {
+	w := &RangeWatch{db: d, rng: rng, keys: make(map[string]struct{}), tables: make(map[string]struct{})}
+	d.gate.Lock()
+	defer d.gate.Unlock()
+	d.gate.watches = append(d.gate.watches, w)
+	return w
+}
+
+// Take returns what may have changed since the last call: the primary keys of the
+// rows, sorted, and the tables that lost all their rows at once. None of those
+// writes is in progress.
+func (w *RangeWatch) Take() (keys []string, emptied []string) {
+	w.db.gate.Lock()
+	w.mu.Lock()
+	rows, tables := w.keys, w.tables
+	w.keys, w.tables = make(map[string]struct{}), make(map[string]struct{})
+	w.wake()
+	w.mu.Unlock()
+	w.db.gate.Unlock()
+	return slices.Sorted(maps.Keys(rows)), slices.Sorted(maps.Keys(tables))
+}
+
+// Limit refuses the writes to more than n rows, with a RangeBusyError, until the
+// next Take. 0 is no limit.
+func (w *RangeWatch) Limit(n int) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.limit = n
+	w.wake()
+}
+
+// Copied raises the limit by one for every two rows that the caller has copied. So
+// the writes change at most half as many rows as it copies in the same time.
+func (w *RangeWatch) Copied(rows int) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.limit > 0 {
+		w.limit += rows / 2
+		w.wake()
+	}
+}
+
+// Stop ends the watch.
+func (w *RangeWatch) Stop() {
+	w.Limit(0)
+	w.db.gate.Lock()
+	defer w.db.gate.Unlock()
+	w.db.gate.watches = slices.DeleteFunc(w.db.gate.watches, func(other *RangeWatch) bool { return other == w })
+}
+
+func (w *RangeWatch) full() bool { return w.limit > 0 && len(w.keys) >= w.limit }
+
+func (w *RangeWatch) wake() {
+	if w.room != nil && !w.full() {
+		close(w.room)
+		w.room = nil
+	}
+}
+
+// add lists what a batch changes. It refuses the batch if there is no room, but
+// takes one with more rows than there is room for: it would never fit otherwise.
+func (w *RangeWatch) add(repr []byte) error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	full := w.full()
+	for kind, key := range batchKeys(repr) {
+		if kind == pebbledb.InternalKeyKindRangeDelete {
+			if table, ok := storage.TableFromKey(key); ok {
+				w.tables[table] = struct{}{}
+			}
+			continue
+		}
+		token, ok := storage.PrimaryTokenFromKey(key)
+		if !ok || !w.rng.Contains(token) {
+			continue
+		}
+		if _, listed := w.keys[string(key)]; full && !listed {
+			if w.room == nil {
+				w.room = make(chan struct{})
+			}
+			return &RangeBusyError{w.room}
+		}
+		w.keys[string(key)] = struct{}{}
+	}
+	return nil
+}
+
+// checkWrite refuses a batch with a row of a partition that the store does not
+// have, or that is moving. The caller holds the gate.
+func (d *DB) checkWrite(repr []byte) error {
+	record := d.Ownership()
+	if record != nil || len(d.gate.holds) > 0 {
+		for _, key := range batchKeys(repr) {
+			token, ok := storage.PrimaryTokenFromKey(key)
+			if !ok {
+				continue
+			}
+			if err := d.checkToken(record, token); err != nil {
+				return err
+			}
+		}
+	}
+	for _, w := range d.gate.watches {
+		if err := w.add(repr); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (d *DB) checkToken(record *Ownership, token uint64) error {
+	if !record.Owns(token) {
+		return &NotOwnerError{record}
+	}
+	if h := d.gate.hold(token); h != nil {
+		return &RangeBusyError{h.done}
+	}
+	return nil
+}
+
+// writable reports whether a write to a partition would pass checkWrite now.
+func (d *DB) writable(token uint64) bool {
+	d.gate.RLock()
+	defer d.gate.RUnlock()
+	return d.checkToken(d.Ownership(), token) == nil
+}
+
+// batchKeys iterates over what a batch sets and deletes. The key of a range
+// deletion is where the range starts, which is not in a table's primary rows: the
+// store deletes whole tables only.
+func batchKeys(repr []byte) func(yield func(pebbledb.InternalKeyKind, []byte) bool) {
+	return func(yield func(pebbledb.InternalKeyKind, []byte) bool) {
+		batch, _ := pebbledb.ReadBatch(repr)
+		for {
+			kind, key, _, ok, err := batch.Next()
+			if !ok || err != nil || !yield(kind, key) {
+				return
+			}
+		}
+	}
+}
+
+// ownsBatch reports whether the store has the partition of every row in a batch.
+func (o *Ownership) ownsBatch(repr []byte) bool {
+	for _, key := range batchKeys(repr) {
+		if token, ok := storage.PrimaryTokenFromKey(key); ok && !o.Owns(token) {
+			return false
+		}
+	}
+	return true
+}

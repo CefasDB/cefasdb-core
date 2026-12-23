@@ -143,13 +143,16 @@ func (d *DB) AtomicUpdate(td types.TableDescriptor, keyAttrs types.Item, opts At
 	}
 
 	d.memoryKeep(td)
+	if err := d.leaderRead(); err != nil {
+		return AtomicResult{}, err
+	}
 	guard := d.lockPrimaryKey(primaryKey)
 	defer guard.unlock()
 	// Reserved immediately before the sequence allocation below and
 	// released after the commit returned.
 	var stream nativeStreamReservation
 	defer stream.done()
-	prior, err := d.snapshotGet(primaryKey)
+	prior, err := d.readPrimary(primaryKey)
 	if err != nil && !errors.Is(err, ErrNotFound) {
 		return AtomicResult{}, fmt.Errorf("read prior: %w", err)
 	}

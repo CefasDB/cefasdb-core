@@ -35,10 +35,9 @@ type ChangeStream interface {
 	ListSnapshots() ([]SnapshotMetadata, error)
 }
 
-// ShardsFunc returns every pebble.DB this server manages. Shard 0
-// already has the descriptor by virtue of Catalog.Create; the restore
-// path uses this to mirror it onto every other shard.
-type ShardsFunc func() []*pebble.DB
+// AddTableFunc gives the other shards the descriptor of a table that the
+// catalog, on shard 0, just created.
+type AddTableFunc func(types.TableDescriptor)
 
 // CompactFunc runs a compaction across every shard, scoped either to
 // a table or a base64-encoded key range. The Server retains this
@@ -51,15 +50,15 @@ type Handlers struct {
 	db      *pebble.DB
 	cat     *catalog.Catalog
 	stream  ChangeStream
-	shards  ShardsFunc
+	add     AddTableFunc
 	compact CompactFunc
 }
 
 // New constructs the handler set. stream may be nil (no CDC source
-// attached); shards may be nil (single-shard mode); compact must be
+// attached); add may be nil (single-shard mode); compact must be
 // non-nil — handleCompact has no useful behaviour without it.
-func New(db *pebble.DB, cat *catalog.Catalog, stream ChangeStream, shards ShardsFunc, compact CompactFunc) *Handlers {
-	return &Handlers{db: db, cat: cat, stream: stream, shards: shards, compact: compact}
+func New(db *pebble.DB, cat *catalog.Catalog, stream ChangeStream, add AddTableFunc, compact CompactFunc) *Handlers {
+	return &Handlers{db: db, cat: cat, stream: stream, add: add, compact: compact}
 }
 
 type restoreTableFromBackupRequest struct {
@@ -119,16 +118,8 @@ func (h *Handlers) HandleRestoreTableFromBackup(w http.ResponseWriter, r *http.R
 		if err := h.cat.Create(td); err != nil {
 			return err
 		}
-		if h.shards != nil {
-			shards := h.shards()
-			for i, sh := range shards {
-				if i == 0 {
-					continue
-				}
-				if cat, cerr := catalog.New(sh); cerr == nil {
-					_ = cat.Create(td)
-				}
-			}
+		if h.add != nil {
+			h.add(td)
 		}
 		return nil
 	}

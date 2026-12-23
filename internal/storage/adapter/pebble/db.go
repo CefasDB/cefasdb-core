@@ -142,6 +142,13 @@ type DB struct {
 	backupMu             sync.Mutex
 	activeBackupRestores map[string]int
 
+	gate    writeGate
+	owned   atomic.Pointer[owned]
+	watched atomic.Pointer[keyWatch]
+	// readTerm is the last term in which this leader has applied every entry of
+	// the terms before it.
+	readTerm atomic.Uint64
+
 	memMu     sync.RWMutex
 	memTables map[string]map[string][]byte
 	memLoads  map[string]*memLoad
@@ -205,6 +212,11 @@ type commitReq struct {
 	done  chan error
 }
 
+type keyWatch struct {
+	key     []byte
+	changed func()
+}
+
 const (
 	// Static defaults / bounds for the commit-loop merge cap. With
 	// AdaptiveMode off, commitLoop uses defaultMergeBatch as a constant.
@@ -264,6 +276,10 @@ func Open(opts Options) (*DB, error) {
 	if err := wrapper.seedChangeIndex(); err != nil {
 		_ = wrapper.Close()
 		return nil, fmt.Errorf("seed change index: %w", err)
+	}
+	if err := wrapper.loadRecord(); err != nil {
+		_ = wrapper.Close()
+		return nil, err
 	}
 	return wrapper, nil
 }
@@ -372,11 +388,14 @@ func (d *DB) Get(key []byte) ([]byte, error) {
 	return d.getNoLane(key)
 }
 
-func (d *DB) getNoLane(key []byte) ([]byte, error) {
+func (d *DB) getNoLane(key []byte) ([]byte, error) { return d.getFrom(d.db, key) }
+
+// getFrom is Get on the store or on a snapshot of it.
+func (d *DB) getFrom(r pebbledb.Reader, key []byte) ([]byte, error) {
 	if d.workload != nil {
 		d.workload.recordRead()
 	}
-	v, closer, err := d.db.Get(key)
+	v, closer, err := r.Get(key)
 	if err == pebbledb.ErrNotFound {
 		return nil, ErrNotFound
 	}
@@ -428,15 +447,12 @@ func (d *DB) Set(key, value []byte) error {
 		return err
 	}
 	if d.repl != nil {
-		if !d.repl.IsLeader() {
-			return &NotLeaderError{LeaderURL: d.repl.LeaderHTTPAddr()}
-		}
 		b := d.db.NewBatch()
 		defer b.Close()
 		if err := b.Set(key, value, nil); err != nil {
 			return err
 		}
-		return d.repl.Replicate(b.Repr())
+		return d.replicate(d.repl, b.Repr(), true)
 	}
 	return d.runWrite(func() error {
 		return d.db.Set(key, value, d.syncOpt)
@@ -449,15 +465,12 @@ func (d *DB) Delete(key []byte) error {
 		return err
 	}
 	if d.repl != nil {
-		if !d.repl.IsLeader() {
-			return &NotLeaderError{LeaderURL: d.repl.LeaderHTTPAddr()}
-		}
 		b := d.db.NewBatch()
 		defer b.Close()
 		if err := b.Delete(key, nil); err != nil {
 			return err
 		}
-		return d.repl.Replicate(b.Repr())
+		return d.replicate(d.repl, b.Repr(), true)
 	}
 	return d.runWrite(func() error {
 		return d.db.Delete(key, d.syncOpt)
@@ -478,35 +491,53 @@ func (d *DB) Batch() *pebbledb.Batch { return d.db.NewBatch() }
 // through it caps in-flight requests at lane.write.workers and starves
 // commitLoop's maxMergeBatch coalescer. Callers pay only the cheap
 // goroutine park on <-req.done, which scales freely.
-func (d *DB) CommitBatch(b *pebbledb.Batch) error {
-	if err := d.rejectWriteErr(); err != nil {
-		return err
-	}
-	if d.workload != nil {
-		d.workload.recordWrite()
-	}
-	if d.repl != nil {
-		if !d.repl.IsLeader() {
-			return &NotLeaderError{LeaderURL: d.repl.LeaderHTTPAddr()}
-		}
-		return d.repl.Replicate(b.Repr())
-	}
-	return d.commitLocal(b)
-}
+//
+// It refuses the rows of a partition that is on another shard, or on its way
+// there: see ErrNotOwner and ErrRangeBusy.
+func (d *DB) CommitBatch(b *pebbledb.Batch) error { return d.commit(b, d.repl, true) }
 
 // CommitBatchLocal commits the batch to this node's pebble store
 // without consulting the replicator. Use for writes that are
 // intentionally RF=1 (materialized-view cascade). The caller is
 // responsible for ensuring the receiving node is the right owner —
 // followers will not see the resulting state.
-func (d *DB) CommitBatchLocal(b *pebbledb.Batch) error {
+func (d *DB) CommitBatchLocal(b *pebbledb.Batch) error { return d.commit(b, nil, true) }
+
+// commitMoved is CommitBatch for the rows that a split or a range move writes
+// before the store owns them, and deletes after it did.
+func (d *DB) commitMoved(b *pebbledb.Batch) error { return d.commit(b, d.repl, false) }
+
+func (d *DB) commit(b *pebbledb.Batch, repl Replicator, owned bool) error {
 	if err := d.rejectWriteErr(); err != nil {
 		return err
 	}
 	if d.workload != nil {
 		d.workload.recordWrite()
 	}
-	return d.commitLocal(b)
+	d.gate.RLock()
+	defer d.gate.RUnlock()
+	repr := b.Repr()
+	if owned {
+		if err := d.checkWrite(repr); err != nil {
+			return err
+		}
+	}
+	if repl == nil {
+		return d.commitLocal(b)
+	}
+	return d.replicate(repl, repr, owned)
+}
+
+func (d *DB) replicate(repl Replicator, repr []byte, owned bool) error {
+	if !repl.IsLeader() {
+		return &NotLeaderError{LeaderURL: repl.LeaderHTTPAddr()}
+	}
+	err := repl.Replicate(repr)
+	var moved *NotOwnerError
+	if errors.As(err, &moved) && (!owned || moved.Ownership.ownsBatch(repr)) {
+		return nil // the partition that moved is of another write in the same log entry
+	}
+	return err
 }
 
 func (d *DB) commitLocal(b *pebbledb.Batch) error {
@@ -519,9 +550,18 @@ func (d *DB) commitLocal(b *pebbledb.Batch) error {
 	return <-req.done
 }
 
+// OnApply runs changed after each log entry that sets key, and after a snapshot
+// replaces the store. It runs in the replication's apply path, so it must not
+// block. There is one watch per DB.
+func (d *DB) OnApply(key []byte, changed func()) { d.watched.Store(&keyWatch{key, changed}) }
+
 // ApplyCommittedBatch applies a batch that has already been committed through
 // the replication layer. It intentionally bypasses CommitBatch so followers and
 // the leader FSM do not feed an already-committed Raft entry back into Raft.
+//
+// Every replica applies every entry, whatever it owns, so that they stay the
+// same. A NotOwnerError says that the batch had rows of a partition that was
+// already on another shard: nobody reads them here.
 func (d *DB) ApplyCommittedBatch(repr []byte) error {
 	if len(repr) == 0 {
 		return nil
@@ -533,6 +573,8 @@ func (d *DB) ApplyCommittedBatch(repr []byte) error {
 			return fmt.Errorf("fsm apply: SetRepr: %w", err)
 		}
 		var appliedIndex uint64
+		var next *Ownership
+		own, moved, watch, changed := d.Ownership(), false, d.watched.Load(), false
 		reader := batch.Reader()
 		logPrefix, _ := storage.PrefixChangeLog()
 		for {
@@ -543,8 +585,20 @@ func (d *DB) ApplyCommittedBatch(repr []byte) error {
 			if !ok {
 				break
 			}
+			if own != nil && !moved && (kind == pebbledb.InternalKeyKindSet || kind == pebbledb.InternalKeyKindDelete) {
+				token, ok := storage.PrimaryTokenFromKey(key)
+				moved = ok && !own.Owns(token)
+			}
 			if kind != pebbledb.InternalKeyKindSet {
 				continue
+			}
+			if watch != nil && bytes.Equal(key, watch.key) {
+				changed = true
+			}
+			if bytes.Equal(key, storage.OwnershipKey) {
+				if next, err = decodeOwnership(value); err != nil {
+					return fmt.Errorf("fsm apply: %w", err)
+				}
 			}
 			var index uint64
 			if bytes.Equal(key, storage.ChangeCounterKey) {
@@ -567,12 +621,21 @@ func (d *DB) ApplyCommittedBatch(repr []byte) error {
 			return fmt.Errorf("fsm apply: commit: %w", err)
 		}
 		d.memoryCommitted(repr)
+		if next != nil {
+			d.setRecord(next)
+		}
+		if changed {
+			watch.changed()
+		}
 		// A promoted follower must allocate after every sequence it applied,
 		// even when it has not restarted since receiving those records.
 		for prior := d.changeIndex.Load(); appliedIndex > prior; prior = d.changeIndex.Load() {
 			if d.changeIndex.CompareAndSwap(prior, appliedIndex) {
 				break
 			}
+		}
+		if moved {
+			return &NotOwnerError{own}
 		}
 		return nil
 	})

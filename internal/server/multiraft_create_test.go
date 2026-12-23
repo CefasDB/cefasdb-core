@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/http"
 	"testing"
 	"time"
 
@@ -22,6 +23,7 @@ type multiRaftServerNode struct {
 	grpcAddr string
 	manager  *cluster.Manager
 	server   *server.GRPCServer
+	http     *http.ServeMux
 }
 
 // serveGRPC lets the other nodes call this one, until the returned func runs.
@@ -148,7 +150,12 @@ func startMultiRaftServerNodes(t *testing.T, nodeCount, shards, replicationFacto
 		}
 		srv := server.NewGRPCServer(shard0.Storage, cat, shard0.Raft)
 		srv.AttachManager(mgr)
-		nodes = append(nodes, &multiRaftServerNode{id: id, grpcAddr: grpcAddrs[id], manager: mgr, server: srv})
+		httpServer := server.New(shard0.Storage, cat)
+		httpServer.AttachCluster(shard0.Raft)
+		httpServer.AttachManager(mgr)
+		mux := http.NewServeMux()
+		httpServer.Routes(mux)
+		nodes = append(nodes, &multiRaftServerNode{id: id, grpcAddr: grpcAddrs[id], manager: mgr, server: srv, http: mux})
 	}
 	return nodes
 }
