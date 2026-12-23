@@ -1721,7 +1721,7 @@ func mapStorageErr(err error) error {
 		return status.Error(codes.InvalidArgument, err.Error())
 	case errors.Is(err, placement.ErrInvalidPlacementPlan):
 		return status.Error(codes.InvalidArgument, err.Error())
-	case errors.Is(err, cluster.ErrStaleRoute):
+	case errors.Is(err, cluster.ErrStaleRoute), errors.Is(err, cluster.ErrOneLeader):
 		return status.Error(codes.FailedPrecondition, err.Error())
 	case errors.Is(err, cluster.ErrNoLocalReplica), cluster.Moving(err), errors.Is(err, cluster.ErrLeadsApart), errors.Is(err, pebble.ErrCatalogBehind), errors.Is(err, types.ErrNotBuilt), errors.Is(err, types.ErrRowsLeft):
 		return status.Error(codes.Unavailable, err.Error())

@@ -452,7 +452,7 @@ func mapWriteErr(err error) int {
 	if errors.Is(err, placement.ErrInvalidPlacementPlan) {
 		return http.StatusBadRequest
 	}
-	if errors.Is(err, cluster.ErrStaleRoute) {
+	if errors.Is(err, cluster.ErrStaleRoute) || errors.Is(err, cluster.ErrOneLeader) {
 		return http.StatusConflict
 	}
 	if errors.Is(err, storage.ErrConditionFailed) {

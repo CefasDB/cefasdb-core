@@ -10,7 +10,9 @@ package cluster
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -43,14 +45,8 @@ func (m *Manager) ApplyPlacement(ctx context.Context, req placement.PlacementApp
 		if err := c.finished(nil); err != nil {
 			return err
 		}
-		for _, step := range plan.Steps {
-			if err := ctx.Err(); err != nil {
-				return err
-			}
-			if moves || plan.Operation == placement.PlacementOperationDecommission {
-				break // these only change the placement
-			}
-			if err := m.executePlacementStep(step, timeout); err != nil {
+		if !moves && plan.Operation != placement.PlacementOperationDecommission { // those only change the placement
+			if err := m.executeSteps(ctx, plan.Steps, timeout); err != nil {
 				return err
 			}
 		}
@@ -350,6 +346,71 @@ func applyTimeout(timeoutMS int) time.Duration {
 	}
 	return time.Duration(timeoutMS) * time.Millisecond
 }
+
+// executeSteps carries out the steps of a move or a drain, or none of them if it can see that
+// it would not get to the end.
+func (m *Manager) executeSteps(ctx context.Context, steps []placement.PlacementPlanStep, timeout time.Duration) error {
+	err := m.canExecute(steps)
+	until := time.Now().Add(min(timeout, 2*time.Second)) // a new leader has not heard of all the voters yet
+	for ; err != nil && time.Now().Before(until) && ctx.Err() == nil; err = m.canExecute(steps) {
+		time.Sleep(20 * time.Millisecond)
+	}
+	if err != nil {
+		return err
+	}
+	for _, step := range steps {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if err := m.executePlacementStep(step, timeout); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// canExecute returns an error if some steps would end half-way. The groups would not be
+// what the placement says then, and a shard could have no leader for ever.
+//
+//   - Only the leader of a shard can change its voters, so this node must lead them all.
+//   - After each step, more than half of the voters must answer. A new voter does not. It
+//     opens its replica when the placement says so, which is after the last step.
+func (m *Manager) canExecute(steps []placement.PlacementPlanStep) error {
+	groups := make(map[uint32][]string)
+	for _, step := range steps {
+		if step.ShardID == nil {
+			return placement.InvalidPlan("step %q requires shardId", step.Action)
+		}
+		shard, ok := m.Shard(*step.ShardID)
+		if !ok || shard.Raft == nil {
+			return fmt.Errorf("cluster: shard %d has no raft group", *step.ShardID)
+		}
+		if !shard.Raft.IsLeader() {
+			return fmt.Errorf("%w: it changes the voters of shard %d, which node %q leads, not %q",
+				ErrOneLeader, shard.ID, leaderOf(shard), m.cfg.SelfID)
+		}
+		all, answer := shard.Raft.Voters()
+		voters, begun := groups[shard.ID]
+		if !begun {
+			voters = all
+		}
+		voters = slices.DeleteFunc(slices.Clone(voters), func(id string) bool { return id == step.NodeID && step.Action != "wait_catchup" })
+		if step.Action == "add_voter" {
+			voters = append(voters, step.NodeID)
+		}
+		groups[shard.ID] = voters
+		silent := slices.DeleteFunc(slices.Clone(voters), func(id string) bool { return slices.Contains(answer, id) })
+		if 2*len(silent) >= len(voters) {
+			return placement.InvalidPlan("shard %d would have no leader any more after %s %s: its voters would be %q, and %q do not answer, as a new one has no replica yet",
+				shard.ID, step.Action, step.NodeID, voters, silent)
+		}
+	}
+	return nil
+}
+
+// ErrOneLeader means that a node cannot apply a plan because it does not lead all the shards
+// that the plan changes.
+var ErrOneLeader = errors.New("cluster: one node must lead all the shards whose voters a plan changes")
 
 func (m *Manager) executePlacementStep(step placement.PlacementPlanStep, timeout time.Duration) error {
 	switch step.Action {

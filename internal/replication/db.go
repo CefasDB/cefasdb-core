@@ -571,6 +571,21 @@ func (d *DB) CanLead(id string) error {
 	return fmt.Errorf("%w: %s confirmed entry %d of %d in term %d", ErrFollowerBehind, id, f.has, last, f.term)
 }
 
+// Voters returns the voters of the group, and those of them that have confirmed most of
+// the log to this leader, itself included. The others may not answer.
+func (d *DB) Voters() (all, answer []string) {
+	for _, s := range d.raft.GetConfiguration().Configuration().Servers {
+		if s.Suffrage != hraft.Voter {
+			continue
+		}
+		all = append(all, string(s.ID))
+		if id := string(s.ID); id == d.cfg.SelfID || d.CanLead(id) == nil {
+			answer = append(answer, id)
+		}
+	}
+	return all, answer
+}
+
 // GaveLead reports whether a node may be the one that handed the lead to this one, as a
 // node does before it stops, and has not come back since. It must not get the lead again:
 // it would refuse all writes until it stops, and then leave the others without a leader.
