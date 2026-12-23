@@ -150,6 +150,7 @@ func (c *Catalog) Create(td types.TableDescriptor) error {
 	if err := domain.NormalizeDescriptor(&td); err != nil {
 		return err
 	}
+	td.MaterializedViews, td.GlobalIndexes = nil, nil // those of the table that a backup had are not its own
 	if len(td.TextIndexes) > 0 {
 		if err := c.db.ReadBarrier(5 * time.Second); err != nil {
 			return err

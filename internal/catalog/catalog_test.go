@@ -192,6 +192,39 @@ func TestUpdateTablePersistsAcrossReload(t *testing.T) {
 	}
 }
 
+// TestCreateLikeAnotherTable creates a table from the descriptor of another one, as the
+// restore of a backup does. What derives from that table does not derive from the new one.
+func TestCreateLikeAnotherTable(t *testing.T) {
+	c := openCat(t)
+	if err := c.Create(types.TableDescriptor{Name: "source", KeySchema: types.KeySchema{PK: "pk"}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.CreateGlobalIndex(types.GlobalIndexDescriptor{Name: "index", BaseTable: "source", IndexedColumn: "v"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.CreateView(types.MaterializedViewDescriptor{Name: "view", BaseTable: "source", KeySchema: types.KeySchema{PK: "v"}}); err != nil {
+		t.Fatal(err)
+	}
+	source, err := c.Describe("source")
+	if err != nil || len(source.GlobalIndexes) != 1 || len(source.MaterializedViews) != 1 {
+		t.Fatalf("the source is %+v, %v", source, err)
+	}
+	like := source
+	like.Name = "copy"
+	if err := c.Create(like); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := c.Describe("copy"); err != nil || len(got.GlobalIndexes)+len(got.MaterializedViews) > 0 {
+		t.Errorf("the new table is %+v, %v", got, err)
+	}
+	if err := c.Drop("copy"); err != nil {
+		t.Fatal(err)
+	}
+	if from, err := c.DerivedFrom("source"); err != nil || len(from) != 2 {
+		t.Errorf("after the drop of the new table, %v derive from the source, %v", from, err)
+	}
+}
+
 func TestCreateTableNormalizesStreamSpecification(t *testing.T) {
 	c := openCat(t)
 	td := types.TableDescriptor{
