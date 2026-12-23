@@ -130,6 +130,7 @@ func (s *Server) AttachMetrics(m *metrics.Metrics) { s.metrics = m }
 
 func New(db *pebble.DB, cat *catalog.Catalog) *Server {
 	if db != nil && cat != nil {
+		cat.Follow()
 		db.AttachTTLResolver(cat.Describe)
 	}
 	return &Server{core: core{db: db, cat: cat}, lifecycle: NewLifecycle()}

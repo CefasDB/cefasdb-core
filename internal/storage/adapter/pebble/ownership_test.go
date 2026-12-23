@@ -13,6 +13,8 @@ import (
 	"testing"
 	"time"
 
+	pebbledb "github.com/cockroachdb/pebble"
+
 	"github.com/CefasDb/cefasdb/internal/placement"
 	"github.com/CefasDb/cefasdb/internal/spatial"
 	"github.com/CefasDb/cefasdb/internal/storage"
@@ -946,23 +948,31 @@ func (r *mergingReplicator) Replicate(repr []byte) error {
 
 func TestOnApply(t *testing.T) {
 	db := openChangeLogTestDB(t)
-	var calls int
-	db.OnApply([]byte("cefas/watched"), func() { calls++ })
-	apply := func(key string) {
+	var one, several []string
+	watch := func(calls *[]string) func([][]byte) {
+		return func(keys [][]byte) { *calls = append(*calls, string(bytes.Join(keys, []byte(" ")))) }
+	}
+	db.OnApply(watch(&one), []byte("cefas/watched"))
+	db.OnApply(watch(&several), []byte("cefas/watched"), []byte("cefas/dir/"))
+	apply := func(change func(b *pebbledb.Batch) error) {
+		t.Helper()
 		b := db.Batch()
 		defer b.Close()
-		requireLockTestSuccess(t, b.Set([]byte(key), []byte("v"), nil))
+		requireLockTestSuccess(t, change(b))
 		requireLockTestSuccess(t, db.ApplyCommittedBatch(b.Repr()))
 	}
-	apply("cefas/other")
-	apply("cefas/watched")
-	if calls != 1 {
-		t.Fatalf("%d calls after one change", calls)
-	}
+	apply(func(b *pebbledb.Batch) error { return b.Set([]byte("cefas/other"), nil, nil) })
+	apply(func(b *pebbledb.Batch) error { return b.Set([]byte("cefas/watched"), nil, nil) })
+	apply(func(b *pebbledb.Batch) error {
+		return errors.Join(b.Set([]byte("cefas/dir/a"), nil, nil), b.Set([]byte("cefas/dirt"), nil, nil), b.Delete([]byte("cefas/dir/b"), nil))
+	})
 	db.StoreReplacing()
 	requireLockTestSuccess(t, db.StoreReplaced())
-	if calls != 2 {
-		t.Fatalf("%d calls after a snapshot", calls)
+	if want := []string{"cefas/watched", ""}; !slices.Equal(one, want) {
+		t.Errorf("one key: calls %q, want %q", one, want)
+	}
+	if want := []string{"cefas/watched", "cefas/dir/a cefas/dir/b", ""}; !slices.Equal(several, want) {
+		t.Errorf("several prefixes: calls %q, want %q", several, want)
 	}
 }
 

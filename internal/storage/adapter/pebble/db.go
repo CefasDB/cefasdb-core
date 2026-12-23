@@ -7,6 +7,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"slices"
 	"sync"
 	"sync/atomic"
 
@@ -148,7 +149,7 @@ type DB struct {
 
 	gate    writeGate
 	owned   atomic.Pointer[owned]
-	watched atomic.Pointer[keyWatch]
+	watched atomic.Pointer[[]keyWatch]
 	// readTerm is the last term in which this leader has applied every entry of
 	// the terms before it.
 	readTerm atomic.Uint64
@@ -217,8 +218,12 @@ type commitReq struct {
 }
 
 type keyWatch struct {
-	key     []byte
-	changed func()
+	prefixes [][]byte
+	changed  func(keys [][]byte)
+}
+
+func (w keyWatch) has(key []byte) bool {
+	return slices.ContainsFunc(w.prefixes, func(prefix []byte) bool { return bytes.HasPrefix(key, prefix) })
 }
 
 const (
@@ -590,10 +595,29 @@ func (d *DB) commitLocal(b *pebbledb.Batch) error {
 	return <-req.done
 }
 
-// OnApply runs changed after each log entry that sets key, and after a snapshot
-// replaces the store. It runs in the replication's apply path, so it must not
-// block. There is one watch per DB.
-func (d *DB) OnApply(key []byte, changed func()) { d.watched.Store(&keyWatch{key, changed}) }
+// OnApply runs changed after each log entry that sets or deletes keys with one of
+// the prefixes, with those keys, and without keys after a snapshot replaces the
+// store. It runs in the replication's apply path, so it must not block. The keys
+// are valid only during the call. Nobody can watch the keys of table rows.
+func (d *DB) OnApply(changed func(keys [][]byte), prefixes ...[]byte) {
+	for {
+		old := d.watched.Load()
+		all := []keyWatch{{prefixes, changed}}
+		if old != nil {
+			all = slices.Concat(*old, all)
+		}
+		if d.watched.CompareAndSwap(old, &all) {
+			return
+		}
+	}
+}
+
+func (d *DB) watches() []keyWatch {
+	if all := d.watched.Load(); all != nil {
+		return *all
+	}
+	return nil
+}
 
 // ApplyCommittedBatch applies a batch that has already been committed through
 // the replication layer. It intentionally bypasses CommitBatch so followers and
@@ -614,9 +638,12 @@ func (d *DB) ApplyCommittedBatch(repr []byte) error {
 		}
 		var appliedIndex uint64
 		var next *Ownership
-		own, moved, watch, changed := d.Ownership(), false, d.watched.Load(), false
+		own, moved := d.Ownership(), false
+		watches := d.watches()
+		var changed [][][]byte // for each watch
 		reader := batch.Reader()
 		logPrefix, _ := storage.PrefixChangeLog()
+		rows, _ := storage.PrefixTables()
 		for {
 			kind, key, value, ok, err := reader.Next()
 			if err != nil {
@@ -625,15 +652,21 @@ func (d *DB) ApplyCommittedBatch(repr []byte) error {
 			if !ok {
 				break
 			}
+			isRow := bytes.HasPrefix(key, rows)
 			if own != nil && !moved && (kind == pebbledb.InternalKeyKindSet || kind == pebbledb.InternalKeyKindDelete) {
 				token, ok := storage.PrimaryTokenFromKey(key)
 				moved = ok && !own.Owns(token)
 			}
+			for i, w := range watches {
+				if !isRow && w.has(key) {
+					if changed == nil {
+						changed = make([][][]byte, len(watches))
+					}
+					changed[i] = append(changed[i], key)
+				}
+			}
 			if kind != pebbledb.InternalKeyKindSet {
 				continue
-			}
-			if watch != nil && bytes.Equal(key, watch.key) {
-				changed = true
 			}
 			if bytes.Equal(key, storage.OwnershipKey) {
 				if next, err = decodeOwnership(value); err != nil {
@@ -664,8 +697,10 @@ func (d *DB) ApplyCommittedBatch(repr []byte) error {
 		if next != nil {
 			d.setRecord(next)
 		}
-		if changed {
-			watch.changed()
+		for i, keys := range changed {
+			if len(keys) > 0 {
+				watches[i].changed(keys)
+			}
 		}
 		// A promoted follower must allocate after every sequence it applied,
 		// even when it has not restarted since receiving those records.

@@ -173,8 +173,7 @@ func (h *Handlers) HandleUpdateTimeToLive(w http.ResponseWriter, r *http.Request
 		return
 	}
 	defer h.lock()()
-	td, err := h.cat.Describe(req.Table)
-	if err != nil {
+	if _, err := h.cat.Describe(req.Table); err != nil {
 		httpx.WriteErr(w, http.StatusNotFound, err)
 		return
 	}
@@ -186,19 +185,27 @@ func (h *Handlers) HandleUpdateTimeToLive(w http.ResponseWriter, r *http.Request
 	if req.Enabled {
 		attribute = req.AttributeName
 	}
-	if td.TTLAttribute != attribute {
-		if td.TTLAttribute != "" || len(td.TextIndexes) > 0 {
-			httpx.WriteErr(w, http.StatusConflict, fmt.Errorf("existing TTL attribute is immutable through this operation"))
-			return
+	immutable := errors.New("existing TTL attribute is immutable through this operation")
+	changed := false
+	td, err := h.cat.ChangeTable(req.Table, func(td *types.TableDescriptor) error {
+		switch {
+		case td.TTLAttribute == attribute:
+			return catalog.NoChange
+		case td.TTLAttribute != "" || len(td.TextIndexes) > 0:
+			return immutable
 		}
-		td.TTLAttribute = attribute
-		if err := h.cat.UpdateTable(td); err != nil {
-			httpx.WriteErr(w, http.StatusBadRequest, err)
-			return
-		}
-		if h.shards.Update != nil {
-			h.shards.Update(td)
-		}
+		td.TTLAttribute, changed = attribute, true
+		return nil
+	})
+	switch {
+	case errors.Is(err, immutable):
+		httpx.WriteErr(w, http.StatusConflict, err)
+		return
+	case err != nil:
+		httpx.WriteErr(w, http.StatusBadRequest, err)
+		return
+	case changed && h.shards.Update != nil:
+		h.shards.Update(td)
 	}
 	httpx.WriteJSON(w, http.StatusOK, map[string]string{"ttlAttribute": td.TTLAttribute})
 }

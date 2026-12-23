@@ -143,7 +143,7 @@ func (d *DB) AtomicUpdate(td types.TableDescriptor, keyAttrs types.Item, opts At
 	}
 
 	d.memoryKeep(td)
-	if err := d.leaderRead(); err != nil {
+	if err := d.LeaderRead(); err != nil {
 		return AtomicResult{}, err
 	}
 	guard := d.lockPrimaryKey(primaryKey)

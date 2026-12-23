@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/binary"
 	"fmt"
-	"time"
 
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -107,7 +106,7 @@ func (s *GRPCServer) refreshFast(ctx context.Context, viewName string) (int64, e
 		return 0, status.Errorf(codes.Internal, "read changelog: %v", err)
 	}
 	if len(records) == 0 {
-		return 0, s.touchMVLastRefresh(mv)
+		return 0, s.setViewStatus(viewName, types.MVStatusActive)
 	}
 	if len(records) > fastRefreshBatchLimit {
 		records = records[:fastRefreshBatchLimit]
@@ -127,10 +126,7 @@ func (s *GRPCServer) refreshFast(ctx context.Context, viewName string) (int64, e
 	if err := s.writeMVCursor(viewName, lastIndex); err != nil {
 		return int64(len(records)), status.Errorf(codes.Internal, "persist cursor: %v", err)
 	}
-	if err := s.touchMVLastRefresh(mv); err != nil {
-		return int64(len(records)), err
-	}
-	return int64(len(records)), nil
+	return int64(len(records)), s.setViewStatus(viewName, types.MVStatusActive)
 }
 
 // buildFastMVOps translates change records to base-table BatchOps
@@ -249,11 +245,3 @@ func (s *GRPCServer) catalogDB() *pebble.DB {
 	return s.db
 }
 
-func (s *GRPCServer) touchMVLastRefresh(mv types.MaterializedViewDescriptor) error {
-	mv.Status = types.MVStatusActive
-	mv.LastRefreshAtUnix = time.Now().Unix()
-	if err := s.cat.UpdateView(mv); err != nil {
-		return mapStorageErr(err)
-	}
-	return nil
-}

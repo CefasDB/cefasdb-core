@@ -8,6 +8,7 @@ import (
 	"google.golang.org/grpc/status"
 
 	"github.com/CefasDb/cefasdb/internal/auth"
+	"github.com/CefasDb/cefasdb/internal/catalog"
 	pebble "github.com/CefasDb/cefasdb/internal/storage/adapter/pebble"
 	"github.com/CefasDb/cefasdb/internal/tracing"
 	cefaspb "github.com/CefasDb/cefasdb/pkg/protocol"
@@ -77,20 +78,25 @@ func (s *GRPCServer) rebuildGlobalIndex(ctx context.Context, name string) (int64
 		close(done)
 	}()
 
-	// Mark building → active on success / failed on error.
-	building := gi
-	building.Status = types.GlobalIndexStatusBuilding
-	_, _ = s.cat.UpdateGlobalIndex(building)
-
+	// Mark building → active on success / failed on error. An index that somebody
+	// pauses meanwhile stays paused.
+	setStatus := func(status string) error {
+		_, err := s.cat.ChangeGlobalIndex(name, func(gi *types.GlobalIndexDescriptor) error {
+			if gi.Paused {
+				return catalog.NoChange
+			}
+			gi.Status = status
+			return nil
+		})
+		return err
+	}
+	_ = setStatus(types.GlobalIndexStatusBuilding)
 	rows, err := s.driveGIBackfill(ctx, gi, base)
 	if err != nil {
-		failed := gi
-		failed.Status = types.GlobalIndexStatusFailed
-		_, _ = s.cat.UpdateGlobalIndex(failed)
+		_ = setStatus(types.GlobalIndexStatusFailed)
 		return rows, err
 	}
-	gi.Status = types.GlobalIndexStatusActive
-	if _, err := s.cat.UpdateGlobalIndex(gi); err != nil {
+	if err := setStatus(types.GlobalIndexStatusActive); err != nil {
 		return rows, mapStorageErr(err)
 	}
 	return rows, nil

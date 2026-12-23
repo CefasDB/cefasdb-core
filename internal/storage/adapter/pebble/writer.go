@@ -125,7 +125,7 @@ func (d *DB) writeBarrier(condition string) error {
 	if strings.TrimSpace(condition) != "" {
 		return d.rmwReadBarrier()
 	}
-	return d.leaderRead()
+	return d.LeaderRead()
 }
 
 // putItemLocked is the body of a put. The caller holds
@@ -780,7 +780,7 @@ func (d *DB) batchWriteItemImpl(td types.TableDescriptor, ops []BatchOp, checks 
 			return err
 		}
 	} else if !bypassRepl {
-		if err := d.leaderRead(); err != nil {
+		if err := d.LeaderRead(); err != nil {
 			return err
 		}
 	}

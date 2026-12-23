@@ -92,26 +92,33 @@ func (s *GRPCServer) runCompleteRefresh(ctx context.Context, mv types.Materializ
 	// Update status → building so observability sees the rebuild in
 	// progress. A node that cannot do this, such as one that does not lead,
 	// could not record the refresh either.
-	building := mv
-	building.Status = types.MVStatusBuilding
-	if err := s.cat.UpdateView(building); err != nil {
-		return 0, mapStorageErr(err)
+	if err := s.setViewStatus(mv.Name, types.MVStatusBuilding); err != nil {
+		return 0, err
 	}
-
 	rows, err := s.driveRefresh(ctx, mv)
 	if err != nil {
-		failed := mv
-		failed.Status = types.MVStatusFailed
-		_ = s.cat.UpdateView(failed)
+		_ = s.setViewStatus(mv.Name, types.MVStatusFailed)
 		return rows, err
 	}
+	return rows, s.setViewStatus(mv.Name, types.MVStatusActive)
+}
 
-	mv.Status = types.MVStatusActive
-	mv.LastRefreshAtUnix = time.Now().Unix()
-	if err := s.cat.UpdateView(mv); err != nil {
-		return rows, mapStorageErr(err)
+// setViewStatus records how a refresh goes: active means that it is complete. A view
+// that somebody pauses, even during the refresh, stays paused.
+func (s *GRPCServer) setViewStatus(view, status string) error {
+	_, err := s.cat.ChangeView(view, func(mv *types.MaterializedViewDescriptor) error {
+		if status == types.MVStatusActive {
+			mv.LastRefreshAtUnix = time.Now().Unix()
+		}
+		if mv.Status != types.MVStatusPaused {
+			mv.Status = status
+		}
+		return nil
+	})
+	if err != nil {
+		return mapStorageErr(err)
 	}
-	return rows, nil
+	return nil
 }
 
 // driveRefresh writes the view row of every row of the base table.

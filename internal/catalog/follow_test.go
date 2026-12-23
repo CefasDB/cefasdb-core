@@ -1,0 +1,433 @@
+package catalog_test
+
+import (
+	"encoding/json"
+	"fmt"
+	"maps"
+	"math/rand/v2"
+	"slices"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/CefasDb/cefasdb/internal/catalog"
+	pebble "github.com/CefasDb/cefasdb/internal/storage/adapter/pebble"
+	"github.com/CefasDb/cefasdb/pkg/types"
+)
+
+// replicas are the nodes of a shard. The leader applies an entry of the log at once,
+// the others when they catch up.
+type replicas struct {
+	mu     sync.Mutex
+	leader int
+	term   uint64
+	log    [][]byte
+	nodes  []*replica
+}
+
+type replica struct {
+	of      *replicas
+	id      int
+	applied int
+	db      *pebble.DB
+	cat     *catalog.Catalog
+}
+
+func openReplicas(t *testing.T, n int) *replicas {
+	t.Helper()
+	all := &replicas{term: 1}
+	for id := range n {
+		cat, db := openCatWithDB(t)
+		node := &replica{of: all, id: id, db: db, cat: cat}
+		db.AttachReplicator(node)
+		cat.Follow()
+		all.nodes = append(all.nodes, node)
+	}
+	return all
+}
+
+func (r *replicas) lead(id int) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.leader != id {
+		r.leader = id
+		r.term++
+	}
+}
+
+func (n *replica) IsLeader() bool {
+	n.of.mu.Lock()
+	defer n.of.mu.Unlock()
+	return n.of.leader == n.id
+}
+
+func (n *replica) Term() uint64 {
+	n.of.mu.Lock()
+	defer n.of.mu.Unlock()
+	return n.of.term
+}
+
+func (n *replica) LeaderHTTPAddr() string { return "" }
+
+func (n *replica) Replicate(repr []byte) error {
+	n.of.mu.Lock()
+	n.of.log = append(n.of.log, slices.Clone(repr))
+	n.of.mu.Unlock()
+	return n.catchUp()
+}
+
+func (n *replica) Barrier(time.Duration) error { return n.catchUp() }
+
+func (n *replica) catchUp() error {
+	n.of.mu.Lock()
+	defer n.of.mu.Unlock()
+	for ; n.applied < len(n.of.log); n.applied++ {
+		if err := n.db.ApplyCommittedBatch(n.of.log[n.applied]); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// install replaces the store with that of another node, as a snapshot does.
+func (n *replica) install(t *testing.T, from *replica) {
+	t.Helper()
+	n.of.mu.Lock()
+	defer n.of.mu.Unlock()
+	n.db.StoreReplacing()
+	raw := n.db.Raw()
+	b := raw.NewBatch()
+	defer b.Close()
+	all := []byte("cefas/")
+	if err := b.DeleteRange(all, []byte("cefas0"), nil); err != nil {
+		t.Fatal(err)
+	}
+	it, err := from.db.Iter(all, []byte("cefas0"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer it.Close()
+	for ok := it.First(); ok; ok = it.Next() {
+		if err := b.Set(it.Key(), it.Value(), nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := b.Commit(nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := n.db.StoreReplaced(); err != nil {
+		t.Fatal(err)
+	}
+	n.applied = from.applied
+}
+
+// Views and indexes have the first names too, which sometimes clash with a table's.
+var ddlNames = []string{"a", "b", "c", "v", "w"}
+
+// ddl is every operation that changes a descriptor. n makes its details vary.
+var ddl = map[string]func(c *catalog.Catalog, name, base string, n int) error{
+	"create table": func(c *catalog.Catalog, name, _ string, n int) error {
+		return c.Create(types.TableDescriptor{Name: name, KeySchema: types.KeySchema{PK: fmt.Sprintf("pk%d", n)}})
+	},
+	"change table": func(c *catalog.Catalog, name, _ string, n int) error {
+		_, err := c.ChangeTable(name, func(td *types.TableDescriptor) error {
+			td.TTLAttribute = fmt.Sprintf("ttl%d", n)
+			return nil
+		})
+		return err
+	},
+	"switch stream": func(c *catalog.Catalog, name, _ string, n int) error {
+		_, err := c.ChangeTable(name, func(td *types.TableDescriptor) error {
+			td.StreamSpecification = &types.StreamSpecification{StreamEnabled: n%2 == 0, StreamViewType: types.StreamViewTypeKeysOnly}
+			return nil
+		})
+		return err
+	},
+	"drop table": func(c *catalog.Catalog, name, _ string, _ int) error { return c.Drop(name) },
+	"create view": func(c *catalog.Catalog, name, base string, n int) error {
+		_, err := c.CreateView(types.MaterializedViewDescriptor{Name: name, BaseTable: base, KeySchema: types.KeySchema{PK: fmt.Sprintf("vk%d", n)}})
+		return err
+	},
+	"change view": func(c *catalog.Catalog, name, _ string, n int) error {
+		_, err := c.ChangeView(name, func(mv *types.MaterializedViewDescriptor) error {
+			if n%5 == 0 {
+				return catalog.NoChange
+			}
+			mv.Status, mv.LastRefreshAtUnix = types.MVStatusPaused, int64(n)
+			return nil
+		})
+		return err
+	},
+	"drop view": func(c *catalog.Catalog, name, _ string, _ int) error { return c.DropView(name) },
+	"create global index": func(c *catalog.Catalog, name, base string, n int) error {
+		_, err := c.CreateGlobalIndex(types.GlobalIndexDescriptor{Name: name, BaseTable: base, IndexedColumn: fmt.Sprintf("col%d", n)})
+		return err
+	},
+	"change global index": func(c *catalog.Catalog, name, _ string, n int) error {
+		_, err := c.ChangeGlobalIndex(name, func(gi *types.GlobalIndexDescriptor) error {
+			gi.IndexedColumn = fmt.Sprintf("col%d", n)
+			return nil
+		})
+		return err
+	},
+	"pause global index": func(c *catalog.Catalog, name, _ string, _ int) error {
+		_, err := c.PauseGlobalIndex(name)
+		return err
+	},
+	"resume global index": func(c *catalog.Catalog, name, _ string, _ int) error {
+		_, err := c.ResumeGlobalIndex(name)
+		return err
+	},
+	"drop global index": func(c *catalog.Catalog, name, _ string, _ int) error { return c.DropGlobalIndex(name) },
+	"create service level": func(c *catalog.Catalog, name, _ string, n int) error {
+		_, err := c.CreateServiceLevel(types.ServiceLevelDescriptor{Name: name, Shares: n})
+		return err
+	},
+	"update service level": func(c *catalog.Catalog, name, _ string, n int) error {
+		_, err := c.UpdateServiceLevel(types.ServiceLevelDescriptor{Name: name, Shares: n})
+		return err
+	},
+	"pause service level": func(c *catalog.Catalog, name, _ string, _ int) error {
+		_, err := c.PauseServiceLevel(name)
+		return err
+	},
+	"resume service level": func(c *catalog.Catalog, name, _ string, _ int) error {
+		_, err := c.ResumeServiceLevel(name)
+		return err
+	},
+	"drop service level": func(c *catalog.Catalog, name, _ string, _ int) error { return c.DropServiceLevel(name) },
+}
+
+// everything is all that a catalog answers. A stream gets its name from the clock, so
+// that is left out.
+func everything(t *testing.T, c *catalog.Catalog) string {
+	t.Helper()
+	var out strings.Builder
+	show := func(what string, v any, err error) {
+		raw, jerr := json.Marshal(v)
+		if jerr != nil {
+			t.Fatal(jerr)
+		}
+		fmt.Fprintf(&out, "%s: %s %v\n", what, raw, err)
+	}
+	table := func(td types.TableDescriptor) types.TableDescriptor {
+		td.LatestStreamArn, td.LatestStreamLabel = "", ""
+		return td
+	}
+	for _, name := range ddlNames {
+		td, err := c.Describe(name)
+		show("table "+name, table(td), err)
+		ks, err := c.KeySchema(name)
+		show("key of "+name, ks, err)
+		td, err = c.Describe(name + types.CDCTableSuffix)
+		show("changes of "+name, table(td), err)
+		mv, err := c.DescribeView(name)
+		show("view "+name, mv, err)
+		show("views of "+name, c.ListViews(name), nil)
+		gi, err := c.DescribeGlobalIndex(name)
+		show("global index "+name, gi, err)
+		indexes := c.ListGlobalIndexes(name)
+		slices.SortFunc(indexes, func(a, b types.GlobalIndexDescriptor) int { return strings.Compare(a.Name, b.Name) })
+		show("global indexes of "+name, indexes, nil)
+		sl, err := c.GetServiceLevel(name)
+		show("service level "+name, sl, err)
+	}
+	levels := c.ListServiceLevels()
+	slices.SortFunc(levels, func(a, b types.ServiceLevelDescriptor) int { return strings.Compare(a.Name, b.Name) })
+	show("service levels", levels, nil)
+	tables := c.List()
+	for i := range tables {
+		tables[i] = table(tables[i])
+	}
+	show("tables", tables, nil)
+	return out.String()
+}
+
+// TestEveryNodeSeesEveryChange makes random changes on whichever node leads. All nodes
+// must answer what a catalog answers that has just read the same store, and the leader
+// must accept or refuse a change like a lone node.
+func TestEveryNodeSeesEveryChange(t *testing.T) {
+	const steps = 400
+	kinds := slices.Sorted(maps.Keys(ddl))
+	var mu sync.Mutex
+	done, refused := map[string]int{}, map[string]int{}
+	t.Run("seeds", func(t *testing.T) {
+		for _, seed := range []uint64{1, 2, 3, 4} {
+			t.Run(fmt.Sprint(seed), func(t *testing.T) {
+				t.Parallel()
+				random := rand.New(rand.NewPCG(seed, 0))
+				_, alone := openCatWithDB(t)
+				r := openReplicas(t, 3)
+				for step := range steps {
+					if random.IntN(4) == 0 {
+						r.lead(random.IntN(len(r.nodes)))
+					}
+					leader := r.nodes[r.leader]
+					kind := kinds[random.IntN(len(kinds))]
+					name, base := ddlNames[random.IntN(3)], ddlNames[random.IntN(3)]
+					if (strings.HasSuffix(kind, "view") || strings.HasSuffix(kind, "index")) && random.IntN(4) > 0 {
+						name = ddlNames[3+random.IntN(2)]
+					}
+					want := ddl[kind](reread(t, alone), name, base, step+1)
+					got := ddl[kind](leader.cat, name, base, step+1)
+					what := fmt.Sprintf("step %d, %s %s (base %s) on node %d", step, kind, name, base, leader.id)
+					if fmt.Sprint(got) != fmt.Sprint(want) {
+						t.Fatalf("%s: %v, a lone node says %v", what, got, want)
+					}
+					mu.Lock()
+					if got == nil {
+						done[kind]++
+					} else {
+						refused[kind]++
+					}
+					mu.Unlock()
+					for _, node := range r.nodes {
+						if node != leader {
+							switch random.IntN(6) {
+							case 0:
+								node.install(t, leader)
+							case 1:
+								if err := node.catchUp(); err != nil {
+									t.Fatal(err)
+								}
+							default: // it falls behind
+								continue
+							}
+						}
+						if got, want := everything(t, node.cat), everything(t, reread(t, node.db)); got != want {
+							t.Fatalf("after %s, node %d says\n%s\nand its store has\n%s", what, node.id, got, want)
+						}
+					}
+					if got, want := everything(t, leader.cat), everything(t, reread(t, alone)); got != want {
+						t.Fatalf("after %s, the leader says\n%s\nand a lone node\n%s", what, got, want)
+					}
+				}
+			})
+		}
+	})
+	for _, kind := range kinds {
+		if done[kind] < 5 || refused[kind] < 5 {
+			t.Errorf("%s: %d done and %d refused, want more of both", kind, done[kind], refused[kind])
+		}
+	}
+}
+
+// reread opens a catalog that has seen nothing but the store.
+func reread(t *testing.T, db *pebble.DB) *catalog.Catalog {
+	t.Helper()
+	c, err := catalog.New(db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return c
+}
+
+// TestReadersDuringChanges reads descriptors on every node while the leader changes
+// them. No reader may go back to an older one.
+func TestReadersDuringChanges(t *testing.T) {
+	r := openReplicas(t, 3)
+	leader := r.nodes[0]
+	tables := ddlNames[:3]
+	for _, name := range tables {
+		if err := ddl["create table"](leader.cat, name, "", 0); err != nil {
+			t.Fatal(err)
+		}
+	}
+	version := func(td types.TableDescriptor) (v int) {
+		_, _ = fmt.Sscanf(td.TTLAttribute, "ttl%d", &v)
+		return v
+	}
+	var stop atomic.Bool
+	var wg sync.WaitGroup
+	for _, node := range r.nodes {
+		wg.Go(func() {
+			for !stop.Load() {
+				if err := node.catchUp(); err != nil {
+					t.Error(err)
+				}
+			}
+		})
+		for _, name := range tables {
+			wg.Go(func() {
+				last := 0
+				for !stop.Load() {
+					td, err := node.cat.Describe(name)
+					if err != nil {
+						continue // this node does not have the table yet
+					}
+					if v := version(td); v < last {
+						t.Errorf("node %d: %s goes back from version %d to %d", node.id, name, last, v)
+						return
+					} else {
+						last = v
+					}
+					for _, gi := range td.GlobalIndexes {
+						_, _ = node.cat.DescribeGlobalIndex(gi)
+					}
+				}
+			})
+		}
+	}
+	const last = 300
+	for v := 1; v <= last; v++ {
+		for _, name := range tables {
+			if err := ddl["change table"](leader.cat, name, "", v); err != nil {
+				t.Fatal(err)
+			}
+		}
+		index := fmt.Sprintf("i%d", v%4)
+		if v/4%2 == 0 {
+			_ = ddl["create global index"](leader.cat, index, "a", v)
+		} else {
+			_ = ddl["drop global index"](leader.cat, index, "", v)
+		}
+	}
+	stop.Store(true)
+	wg.Wait()
+	for _, node := range r.nodes {
+		if err := node.catchUp(); err != nil {
+			t.Fatal(err)
+		}
+		for _, name := range tables {
+			if td, err := node.cat.Describe(name); err != nil || version(td) != last {
+				t.Errorf("node %d: %s has version %d (%v), want %d", node.id, name, version(td), err, last)
+			}
+		}
+	}
+}
+
+// TestServiceLevelListeners checks that a node hears of the changes that others make.
+func TestServiceLevelListeners(t *testing.T) {
+	r := openReplicas(t, 2)
+	other := r.nodes[1]
+	var heard []string
+	other.cat.OnServiceLevelChanged(func(name string) { heard = append(heard, name) })
+	expect := func(when string, want ...string) {
+		t.Helper()
+		_, _ = other.cat.Describe("none") // any use of the catalog
+		slices.Sort(heard)
+		if !slices.Equal(heard, want) {
+			t.Errorf("%s: heard of %q, want %q", when, heard, want)
+		}
+		heard = nil
+	}
+	expect("at the start")
+	for i, kind := range []string{"create service level", "update service level", "pause service level", "resume service level", "drop service level"} {
+		if err := ddl[kind](r.nodes[0].cat, "a", "", i+1); err != nil {
+			t.Fatal(err)
+		}
+		if err := other.catchUp(); err != nil {
+			t.Fatal(err)
+		}
+		expect(kind, "a")
+	}
+	for _, name := range []string{"b", "c"} {
+		if err := ddl["create service level"](r.nodes[0].cat, name, "", 1); err != nil {
+			t.Fatal(err)
+		}
+	}
+	other.install(t, r.nodes[0])
+	expect("a snapshot", "b", "c")
+}

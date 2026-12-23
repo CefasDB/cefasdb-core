@@ -294,12 +294,12 @@ func Open(ctx context.Context, cfg Config) (*Manager, error) {
 		return nil, err
 	}
 	if shard0, _ := mgr.Shard(0); shard0.Storage != nil {
-		shard0.Storage.OnApply(placementSystemKey, func() {
+		shard0.Storage.OnApply(func([][]byte) {
 			select {
 			case mgr.wake <- struct{}{}:
 			default:
 			}
-		})
+		}, placementSystemKey)
 	}
 	if err := mgr.RefreshPlacement(); err != nil {
 		fmt.Fprintf(cfg.LogOutput, "cluster: placement refresh skipped: %v\n", err)

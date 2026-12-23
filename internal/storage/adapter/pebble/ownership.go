@@ -187,8 +187,8 @@ func (d *DB) StoreReplaced() error {
 	if err := d.loadRecord(); err != nil {
 		return err
 	}
-	if w := d.watched.Load(); w != nil {
-		w.changed()
+	for _, w := range d.watches() {
+		w.changed(nil)
 	}
 	return nil
 }

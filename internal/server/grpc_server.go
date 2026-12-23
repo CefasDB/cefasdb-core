@@ -53,6 +53,7 @@ func NewGRPCServer(db *pebble.DB, cat *catalog.Catalog, cluster Cluster) *GRPCSe
 	s := &GRPCServer{core: core{db: db, cat: cat, cluster: cluster}}
 	if db != nil {
 		if cat != nil {
+			cat.Follow()
 			db.AttachTTLResolver(cat.Describe)
 		}
 		s.attachServiceLevelLaneResolver(db)
@@ -230,19 +231,17 @@ func (s *GRPCServer) UpdateTimeToLive(ctx context.Context, req *cefaspb.UpdateTi
 		return nil, status.Error(codes.InvalidArgument, "TimeToLiveSpecification required")
 	}
 	defer s.lockTables()()
-	td, err := s.cat.Describe(req.GetTableName())
-	if err != nil {
-		return nil, mapStorageErr(err)
+	if spec.GetEnabled() && spec.GetAttributeName() == "" {
+		return nil, status.Error(codes.InvalidArgument, "attribute_name required when enabling TTL")
 	}
-	if spec.GetEnabled() {
-		if spec.GetAttributeName() == "" {
-			return nil, status.Error(codes.InvalidArgument, "attribute_name required when enabling TTL")
-		}
-		td.TTLAttribute = spec.GetAttributeName()
-	} else {
+	td, err := s.cat.ChangeTable(req.GetTableName(), func(td *types.TableDescriptor) error {
 		td.TTLAttribute = ""
-	}
-	if err := s.cat.UpdateTable(td); err != nil {
+		if spec.GetEnabled() {
+			td.TTLAttribute = spec.GetAttributeName()
+		}
+		return nil
+	})
+	if err != nil {
 		return nil, mapStorageErr(err)
 	}
 	s.updateTableOnShards(td)

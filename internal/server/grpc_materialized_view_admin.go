@@ -7,6 +7,7 @@ import (
 	"google.golang.org/grpc/status"
 
 	"github.com/CefasDb/cefasdb/internal/auth"
+	"github.com/CefasDb/cefasdb/internal/catalog"
 	"github.com/CefasDb/cefasdb/internal/tracing"
 	cefaspb "github.com/CefasDb/cefasdb/pkg/protocol"
 	"github.com/CefasDb/cefasdb/pkg/types"
@@ -25,12 +26,11 @@ func (s *GRPCServer) PauseMaterializedView(ctx context.Context, req *cefaspb.Pau
 	if req.GetName() == "" {
 		return nil, status.Error(codes.InvalidArgument, "name required")
 	}
-	mv, err := s.cat.DescribeView(req.GetName())
+	_, err := s.cat.ChangeView(req.GetName(), func(mv *types.MaterializedViewDescriptor) error {
+		mv.Status = types.MVStatusPaused
+		return nil
+	})
 	if err != nil {
-		return nil, mapStorageErr(err)
-	}
-	mv.Status = types.MVStatusPaused
-	if err := s.cat.UpdateView(mv); err != nil {
 		return nil, mapStorageErr(err)
 	}
 	return &cefaspb.PauseMaterializedViewResponse{}, nil
@@ -48,15 +48,14 @@ func (s *GRPCServer) ResumeMaterializedView(ctx context.Context, req *cefaspb.Re
 	if req.GetName() == "" {
 		return nil, status.Error(codes.InvalidArgument, "name required")
 	}
-	mv, err := s.cat.DescribeView(req.GetName())
+	_, err := s.cat.ChangeView(req.GetName(), func(mv *types.MaterializedViewDescriptor) error {
+		if mv.Status != types.MVStatusPaused {
+			return catalog.NoChange
+		}
+		mv.Status = types.MVStatusActive
+		return nil
+	})
 	if err != nil {
-		return nil, mapStorageErr(err)
-	}
-	if mv.Status != types.MVStatusPaused {
-		return &cefaspb.ResumeMaterializedViewResponse{}, nil
-	}
-	mv.Status = types.MVStatusActive
-	if err := s.cat.UpdateView(mv); err != nil {
 		return nil, mapStorageErr(err)
 	}
 	return &cefaspb.ResumeMaterializedViewResponse{}, nil

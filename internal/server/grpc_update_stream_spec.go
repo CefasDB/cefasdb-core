@@ -7,6 +7,7 @@ import (
 	"google.golang.org/grpc/status"
 
 	"github.com/CefasDb/cefasdb/internal/auth"
+	"github.com/CefasDb/cefasdb/internal/catalog"
 	"github.com/CefasDb/cefasdb/internal/tracing"
 	cefaspb "github.com/CefasDb/cefasdb/pkg/protocol"
 	"github.com/CefasDb/cefasdb/pkg/types"
@@ -37,42 +38,38 @@ func (s *GRPCServer) UpdateStreamSpecification(ctx context.Context, req *cefaspb
 		return nil, status.Error(codes.InvalidArgument, "table_name required")
 	}
 	defer s.lockTables()()
-	td, err := s.cat.Describe(req.GetTableName())
-	if err != nil {
-		return nil, mapStorageErr(err)
-	}
 	spec := pbToStreamSpecification(req.GetStreamSpecification())
+	withoutStream := func(td *types.TableDescriptor) {
+		td.StreamSpecification = nil
+		td.LatestStreamArn = ""
+		td.LatestStreamLabel = ""
+		td.StreamStatus = ""
+	}
 	// View-type changes are disallowed by the in-place UpdateTable
 	// contract; the runtime-toggle RPC relaxes that by going through
 	// an explicit disable → re-enable transition when the view
 	// actually changes. ARN / label continuity is sacrificed here
 	// in exchange for the lifecycle flexibility.
-	priorEnabled := td.StreamSpecification != nil && td.StreamSpecification.StreamEnabled
-	if priorEnabled && spec != nil && td.StreamSpecification.StreamViewType != spec.StreamViewType {
-		disabled := td
-		disabled.StreamSpecification = nil
-		disabled.LatestStreamArn = ""
-		disabled.LatestStreamLabel = ""
-		disabled.StreamStatus = ""
-		if err := s.cat.UpdateTable(disabled); err != nil {
-			return nil, mapStorageErr(err)
+	_, err := s.cat.ChangeTable(req.GetTableName(), func(td *types.TableDescriptor) error {
+		enabled := td.StreamSpecification != nil && td.StreamSpecification.StreamEnabled
+		if !enabled || spec == nil || td.StreamSpecification.StreamViewType == spec.StreamViewType {
+			return catalog.NoChange
 		}
-		// Reload the post-disable descriptor; the normaliser may have
-		// cleared additional fields we should respect.
-		td, err = s.cat.Describe(req.GetTableName())
-		if err != nil {
-			return nil, mapStorageErr(err)
+		withoutStream(td)
+		return nil
+	})
+	if err != nil {
+		return nil, mapStorageErr(err)
+	}
+	td, err := s.cat.ChangeTable(req.GetTableName(), func(td *types.TableDescriptor) error {
+		if spec == nil {
+			withoutStream(td)
+		} else {
+			td.StreamSpecification = spec
 		}
-	}
-	if spec == nil {
-		td.StreamSpecification = nil
-		td.LatestStreamArn = ""
-		td.LatestStreamLabel = ""
-		td.StreamStatus = ""
-	} else {
-		td.StreamSpecification = spec
-	}
-	if err := s.cat.UpdateTable(td); err != nil {
+		return nil
+	})
+	if err != nil {
 		return nil, mapStorageErr(err)
 	}
 	s.updateTableOnShards(td)

@@ -12,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -33,6 +34,8 @@ type Catalog struct {
 	views         map[string]types.MaterializedViewDescriptor
 	serviceLevels map[string]types.ServiceLevelDescriptor
 	globalIndexes map[string]types.GlobalIndexDescriptor
+
+	stale stale
 
 	slUpdateMu        sync.RWMutex
 	slUpdateListeners []func(name string)
@@ -60,59 +63,55 @@ func (c *Catalog) notifyServiceLevelChanged(name string) {
 }
 
 func New(db *pebble.DB) (*Catalog, error) {
-	c := &Catalog{
-		db:            db,
-		tables:        make(map[string]types.TableDescriptor),
-		views:         make(map[string]types.MaterializedViewDescriptor),
-		serviceLevels: make(map[string]types.ServiceLevelDescriptor),
-		globalIndexes: make(map[string]types.GlobalIndexDescriptor),
-	}
-	if err := c.loadAll(); err != nil {
-		return nil, fmt.Errorf("catalog load: %w", err)
-	}
-	if err := c.loadAllViews(); err != nil {
-		return nil, fmt.Errorf("catalog view load: %w", err)
-	}
-	if err := c.loadAllServiceLevels(); err != nil {
-		return nil, fmt.Errorf("catalog service-level load: %w", err)
-	}
-	if err := c.loadAllGlobalIndexes(); err != nil {
-		return nil, fmt.Errorf("catalog global-index load: %w", err)
+	c := &Catalog{db: db}
+	if err := c.loadEverything(); err != nil {
+		return nil, err
 	}
 	return c, nil
 }
 
-func (c *Catalog) loadAll() error {
+// loadEverything reads all the descriptors. If it fails, those that the catalog has
+// stay.
+func (c *Catalog) loadEverything() error {
 	tables, err := c.readTablesFromStorage()
 	if err != nil {
-		return err
+		return fmt.Errorf("catalog load: %w", err)
 	}
-	c.tables = tables
+	views, err := loadAll(c.db, storage.PrefixMaterializedViews, decodeView)
+	if err != nil {
+		return fmt.Errorf("catalog view load: %w", err)
+	}
+	levels, err := loadAll(c.db, storage.PrefixServiceLevels, decodeServiceLevel)
+	if err != nil {
+		return fmt.Errorf("catalog service-level load: %w", err)
+	}
+	indexes, err := loadAll(c.db, storage.PrefixGlobalIndexes, decodeGlobalIndex)
+	if err != nil {
+		return fmt.Errorf("catalog global-index load: %w", err)
+	}
+	c.tables, c.views, c.serviceLevels, c.globalIndexes = tables, views, levels, indexes
 	return nil
 }
 
-func (c *Catalog) readTablesFromStorage() (map[string]types.TableDescriptor, error) {
-	lower, upper := storage.PrefixCatalog()
-	it, err := c.db.Iter(lower, upper)
+func loadAll[D any](db *pebble.DB, within func() (lower, upper []byte), decode func(raw []byte) (string, D, error)) (map[string]D, error) {
+	it, err := db.Iter(within())
 	if err != nil {
 		return nil, err
 	}
 	defer it.Close()
-	tables := make(map[string]types.TableDescriptor)
+	all := map[string]D{}
 	for valid := it.First(); valid; valid = it.Next() {
-		var td types.TableDescriptor
-		v := it.Value()
-		// Pebble reuses value buffers between Next; decode immediately.
-		if err := json.Unmarshal(v, &td); err != nil {
+		name, d, err := decode(it.Value())
+		if err != nil {
 			return nil, fmt.Errorf("decode descriptor at %s: %w", it.Key(), err)
 		}
-		_ = domain.NormalizeDescriptor(&td)
-		tables[td.Name] = domain.CloneTableDescriptor(td)
+		all[name] = d
 	}
-	if err := it.Error(); err != nil {
-		return nil, err
-	}
-	return tables, nil
+	return all, it.Error()
+}
+
+func (c *Catalog) readTablesFromStorage() (map[string]types.TableDescriptor, error) {
+	return loadAll(c.db, storage.PrefixCatalog, decodeTable)
 }
 
 // Reload drops the in-memory cache and re-reads every descriptor from
@@ -121,8 +120,7 @@ func (c *Catalog) readTablesFromStorage() (map[string]types.TableDescriptor, err
 func (c *Catalog) Reload() error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.tables = make(map[string]types.TableDescriptor)
-	return c.loadAll()
+	return c.loadEverything()
 }
 
 // Create persists a new table. Returns ErrTableAlreadyExists if the name
@@ -145,7 +143,9 @@ func (c *Catalog) Create(td types.TableDescriptor) error {
 			return err
 		}
 	}
-	c.mu.Lock()
+	if err := c.lockToChange(); err != nil {
+		return err
+	}
 	defer c.mu.Unlock()
 	if _, ok := c.tables[td.Name]; ok {
 		return types.ErrTableAlreadyExists
@@ -197,7 +197,7 @@ func (c *Catalog) Create(td types.TableDescriptor) error {
 // the Raft log without needing to be told to reload — the FSM applies
 // the descriptor key, and the next Describe pulls it through.
 func (c *Catalog) Describe(name string) (types.TableDescriptor, error) {
-	c.mu.RLock()
+	c.rlock()
 	td, ok := c.tables[name]
 	if !ok {
 		if mv, mvOk := c.views[name]; mvOk {
@@ -227,14 +227,11 @@ func (c *Catalog) Describe(name string) (types.TableDescriptor, error) {
 		// declaring the table absent.
 		mvRaw, mvErr := c.db.Get(storage.KeyMaterializedView(name))
 		if mvErr == nil {
-			var mv types.MaterializedViewDescriptor
-			if jerr := json.Unmarshal(mvRaw, &mv); jerr != nil {
+			_, mv, jerr := decodeView(mvRaw)
+			if jerr != nil {
 				return types.TableDescriptor{}, fmt.Errorf("decode view: %w", jerr)
 			}
-			_ = domain.NormalizeMVDescriptor(&mv)
-			c.mu.Lock()
-			c.views[mv.Name] = mv
-			c.mu.Unlock()
+			c.remember(storage.KeyMaterializedView(name))
 			return mvToTableDescriptor(mv), nil
 		}
 		return types.TableDescriptor{}, types.ErrTableNotFound
@@ -249,17 +246,15 @@ func (c *Catalog) Describe(name string) (types.TableDescriptor, error) {
 	if err := domain.NormalizeDescriptor(&fresh); err != nil {
 		return types.TableDescriptor{}, err
 	}
-	c.mu.Lock()
-	c.tables[fresh.Name] = domain.CloneTableDescriptor(fresh)
-	c.mu.Unlock()
-	return domain.CloneTableDescriptor(fresh), nil
+	c.remember(storage.KeyCatalog(name))
+	return fresh, nil
 }
 
 // KeySchema returns the immutable primary key schema for a table
 // without cloning the full descriptor on cache hits. Hot read paths
 // only need PK/SK names, not the whole index/stream descriptor surface.
 func (c *Catalog) KeySchema(name string) (types.KeySchema, error) {
-	c.mu.RLock()
+	c.rlock()
 	td, ok := c.tables[name]
 	c.mu.RUnlock()
 	if ok {
@@ -338,26 +333,54 @@ func (c *Catalog) ListStreams(table string) ([]types.StreamDescriptor, error) {
 	return out, nil
 }
 
+// NoChange is what a change function returns to leave the descriptor as it is.
+var NoChange = errors.New("catalog: no change")
+
 // UpdateTable persists an in-place mutation of an existing
 // descriptor (TTL, future tags, etc.). Returns ErrTableNotFound when
 // the name is unknown. The replacement keeps td.Name, KeySchema, and
 // indexes — callers are responsible for not mutating fields the
-// storage layer treats as immutable. Mirrors Create's pebble write so
-// followers pick the change up through Reload on their next read.
+// storage layer treats as immutable. It overwrites what others changed since the
+// caller read td: use ChangeTable to change some of the fields.
 func (c *Catalog) UpdateTable(td types.TableDescriptor) error {
-	if td.Name == "" {
-		return fmt.Errorf("table name required")
+	_, err := c.ChangeTable(td.Name, func(current *types.TableDescriptor) error {
+		*current = td
+		return nil
+	})
+	return err
+}
+
+// ChangeTable changes a table's descriptor and returns what it is now. change gets a
+// copy; nobody else changes the descriptor meanwhile.
+func (c *Catalog) ChangeTable(name string, change func(td *types.TableDescriptor) error) (types.TableDescriptor, error) {
+	if name == "" {
+		return types.TableDescriptor{}, fmt.Errorf("table name required")
 	}
-	c.mu.Lock()
+	if err := c.lockToChange(); err != nil {
+		return types.TableDescriptor{}, err
+	}
 	defer c.mu.Unlock()
-	existing, ok := c.tables[td.Name]
+	existing, ok := c.tables[name]
 	if !ok {
-		return types.ErrTableNotFound
+		return types.TableDescriptor{}, types.ErrTableNotFound
 	}
-	if err := domain.NormalizeDescriptor(&td); err != nil {
+	td := domain.CloneTableDescriptor(existing)
+	if err := change(&td); errors.Is(err, NoChange) {
+		return domain.CloneTableDescriptor(existing), nil
+	} else if err != nil {
+		return types.TableDescriptor{}, err
+	}
+	if err := c.updateTableLocked(existing, &td); err != nil {
+		return types.TableDescriptor{}, err
+	}
+	return domain.CloneTableDescriptor(td), nil
+}
+
+func (c *Catalog) updateTableLocked(existing types.TableDescriptor, td *types.TableDescriptor) error {
+	if err := domain.NormalizeDescriptor(td); err != nil {
 		return err
 	}
-	if err := domain.ApplyStreamUpdateSemantics(existing, &td); err != nil {
+	if err := domain.ApplyStreamUpdateSemantics(existing, td); err != nil {
 		return err
 	}
 	if !reflect.DeepEqual(existing.TextIndexes, td.TextIndexes) {
@@ -367,7 +390,7 @@ func (c *Catalog) UpdateTable(td types.TableDescriptor) error {
 		return fmt.Errorf("native text-table expiration is immutable; create it with its TTL attribute")
 	}
 	oldStreamEnabled := domain.StreamEnabled(existing)
-	newStreamEnabled := domain.StreamEnabled(td)
+	newStreamEnabled := domain.StreamEnabled(*td)
 	var closedStream *types.StreamDescriptor
 	if oldStreamEnabled && !newStreamEnabled {
 		desc, err := c.closeStreamDescriptor(existing)
@@ -378,7 +401,7 @@ func (c *Catalog) UpdateTable(td types.TableDescriptor) error {
 	}
 	var newStream *types.StreamDescriptor
 	if !oldStreamEnabled && newStreamEnabled {
-		desc, err := c.newStreamDescriptor(td)
+		desc, err := c.newStreamDescriptor(*td)
 		if err != nil {
 			return err
 		}
@@ -408,7 +431,7 @@ func (c *Catalog) UpdateTable(td types.TableDescriptor) error {
 	if err := c.db.CommitBatch(batch); err != nil {
 		return fmt.Errorf("persist descriptor: %w", err)
 	}
-	c.tables[td.Name] = domain.CloneTableDescriptor(td)
+	c.tables[td.Name] = domain.CloneTableDescriptor(*td)
 	return nil
 }
 
@@ -496,7 +519,9 @@ func marshalStreamDescriptor(desc types.StreamDescriptor) ([]byte, error) {
 // Drop removes a table descriptor. Items under the table are NOT erased
 // here — call storage.DropTableItems separately if needed (Phase 2).
 func (c *Catalog) Drop(name string) error {
-	c.mu.Lock()
+	if err := c.lockToChange(); err != nil {
+		return err
+	}
 	defer c.mu.Unlock()
 	if _, ok := c.tables[name]; !ok {
 		return types.ErrTableNotFound
@@ -522,7 +547,7 @@ func (c *Catalog) Drop(name string) error {
 // extends name with '/', or the table whose CDC custody keys
 // (cefas/t/<table>cdc-custody/) form name's range.
 func (c *Catalog) TableRangeShared(name string) bool {
-	c.mu.RLock()
+	c.rlock()
 	defer c.mu.RUnlock()
 	return c.tableRangeSharedLocked(name)
 }
@@ -542,25 +567,6 @@ func (c *Catalog) tableRangeSharedLocked(name string) bool {
 	return false
 }
 
-func (c *Catalog) loadAllViews() error {
-	lower, upper := storage.PrefixMaterializedViews()
-	it, err := c.db.Iter(lower, upper)
-	if err != nil {
-		return err
-	}
-	defer it.Close()
-	for valid := it.First(); valid; valid = it.Next() {
-		var mv types.MaterializedViewDescriptor
-		v := it.Value()
-		if err := json.Unmarshal(v, &mv); err != nil {
-			return fmt.Errorf("decode mv at %s: %w", it.Key(), err)
-		}
-		_ = domain.NormalizeMVDescriptor(&mv)
-		c.views[mv.Name] = mv
-	}
-	return it.Error()
-}
-
 func (c *Catalog) CreateView(mv types.MaterializedViewDescriptor) (types.MaterializedViewDescriptor, error) {
 	if mv.Name == "" {
 		return types.MaterializedViewDescriptor{}, fmt.Errorf("view name required")
@@ -568,7 +574,9 @@ func (c *Catalog) CreateView(mv types.MaterializedViewDescriptor) (types.Materia
 	if err := domain.NormalizeMVDescriptor(&mv); err != nil {
 		return types.MaterializedViewDescriptor{}, err
 	}
-	c.mu.Lock()
+	if err := c.lockToChange(); err != nil {
+		return types.MaterializedViewDescriptor{}, err
+	}
 	defer c.mu.Unlock()
 	if _, exists := c.views[mv.Name]; exists {
 		return types.MaterializedViewDescriptor{}, types.ErrMVAlreadyExists
@@ -593,8 +601,8 @@ func (c *Catalog) CreateView(mv types.MaterializedViewDescriptor) (types.Materia
 		return types.MaterializedViewDescriptor{}, fmt.Errorf("batch view: %w", err)
 	}
 	updatedBase := domain.CloneTableDescriptor(base)
-	if !containsViewName(updatedBase.MaterializedViews, mv.Name) {
-		updatedBase.MaterializedViews = append(updatedBase.MaterializedViews, mv.Name)
+	if !slices.Contains(updatedBase.MaterializedViews, mv.Name) {
+		updatedBase.MaterializedViews = appendUnique(updatedBase.MaterializedViews, mv.Name)
 		baseRaw, err := json.Marshal(updatedBase)
 		if err != nil {
 			return types.MaterializedViewDescriptor{}, fmt.Errorf("marshal base: %w", err)
@@ -612,7 +620,7 @@ func (c *Catalog) CreateView(mv types.MaterializedViewDescriptor) (types.Materia
 }
 
 func (c *Catalog) DescribeView(name string) (types.MaterializedViewDescriptor, error) {
-	c.mu.RLock()
+	c.rlock()
 	mv, ok := c.views[name]
 	c.mu.RUnlock()
 	if ok {
@@ -622,19 +630,16 @@ func (c *Catalog) DescribeView(name string) (types.MaterializedViewDescriptor, e
 	if err != nil {
 		return types.MaterializedViewDescriptor{}, types.ErrMVNotFound
 	}
-	var out types.MaterializedViewDescriptor
-	if err := json.Unmarshal(raw, &out); err != nil {
+	_, out, err := decodeView(raw)
+	if err != nil {
 		return types.MaterializedViewDescriptor{}, fmt.Errorf("decode view %s: %w", name, err)
 	}
-	_ = domain.NormalizeMVDescriptor(&out)
-	c.mu.Lock()
-	c.views[out.Name] = out
-	c.mu.Unlock()
+	c.remember(storage.KeyMaterializedView(name))
 	return out, nil
 }
 
 func (c *Catalog) ListViews(baseTable string) []types.MaterializedViewDescriptor {
-	c.mu.RLock()
+	c.rlock()
 	defer c.mu.RUnlock()
 	out := make([]types.MaterializedViewDescriptor, 0, len(c.views))
 	for _, mv := range c.views {
@@ -647,31 +652,53 @@ func (c *Catalog) ListViews(baseTable string) []types.MaterializedViewDescriptor
 	return out
 }
 
+// UpdateView replaces a view's descriptor. It overwrites what others changed since the
+// caller read mv: use ChangeView to change some of the fields.
 func (c *Catalog) UpdateView(mv types.MaterializedViewDescriptor) error {
-	if mv.Name == "" {
-		return fmt.Errorf("view name required")
+	_, err := c.ChangeView(mv.Name, func(current *types.MaterializedViewDescriptor) error {
+		*current = mv
+		return nil
+	})
+	return err
+}
+
+// ChangeView changes a view's descriptor and returns what it is now. Nobody else
+// changes the descriptor meanwhile.
+func (c *Catalog) ChangeView(name string, change func(mv *types.MaterializedViewDescriptor) error) (types.MaterializedViewDescriptor, error) {
+	if name == "" {
+		return types.MaterializedViewDescriptor{}, fmt.Errorf("view name required")
+	}
+	if err := c.lockToChange(); err != nil {
+		return types.MaterializedViewDescriptor{}, err
+	}
+	defer c.mu.Unlock()
+	mv, ok := c.views[name]
+	if !ok {
+		return types.MaterializedViewDescriptor{}, types.ErrMVNotFound
+	}
+	if err := change(&mv); errors.Is(err, NoChange) {
+		return c.views[name], nil
+	} else if err != nil {
+		return types.MaterializedViewDescriptor{}, err
 	}
 	if err := domain.NormalizeMVDescriptor(&mv); err != nil {
-		return err
-	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if _, ok := c.views[mv.Name]; !ok {
-		return types.ErrMVNotFound
+		return types.MaterializedViewDescriptor{}, err
 	}
 	raw, err := json.Marshal(mv)
 	if err != nil {
-		return fmt.Errorf("marshal view: %w", err)
+		return types.MaterializedViewDescriptor{}, fmt.Errorf("marshal view: %w", err)
 	}
-	if err := c.db.Set(storage.KeyMaterializedView(mv.Name), raw); err != nil {
-		return fmt.Errorf("persist view: %w", err)
+	if err := c.db.Set(storage.KeyMaterializedView(name), raw); err != nil {
+		return types.MaterializedViewDescriptor{}, fmt.Errorf("persist view: %w", err)
 	}
-	c.views[mv.Name] = mv
-	return nil
+	c.views[name] = mv
+	return mv, nil
 }
 
 func (c *Catalog) DropView(name string) error {
-	c.mu.Lock()
+	if err := c.lockToChange(); err != nil {
+		return err
+	}
 	defer c.mu.Unlock()
 	mv, ok := c.views[name]
 	if !ok {
@@ -684,7 +711,7 @@ func (c *Catalog) DropView(name string) error {
 	}
 	if base, baseOK := c.tables[mv.BaseTable]; baseOK {
 		updated := domain.CloneTableDescriptor(base)
-		updated.MaterializedViews = removeViewName(updated.MaterializedViews, name)
+		updated.MaterializedViews = removeString(updated.MaterializedViews, name)
 		baseRaw, err := json.Marshal(updated)
 		if err != nil {
 			return fmt.Errorf("marshal base after detach: %w", err)
@@ -705,26 +732,6 @@ func (c *Catalog) DropView(name string) error {
 	return nil
 }
 
-func containsViewName(xs []string, x string) bool {
-	for _, v := range xs {
-		if v == x {
-			return true
-		}
-	}
-	return false
-}
-
-func removeViewName(xs []string, x string) []string {
-	out := xs[:0]
-	for _, v := range xs {
-		if v == x {
-			continue
-		}
-		out = append(out, v)
-	}
-	return out
-}
-
 func mvToTableDescriptor(mv types.MaterializedViewDescriptor) types.TableDescriptor {
 	td := types.TableDescriptor{
 		Name:      mv.Name,
@@ -740,24 +747,6 @@ func mvToTableDescriptor(mv types.MaterializedViewDescriptor) types.TableDescrip
 		}
 	}
 	return td
-}
-
-// loadAllServiceLevels hydrates the in-memory map from pebble on open.
-func (c *Catalog) loadAllServiceLevels() error {
-	lower, upper := storage.PrefixServiceLevels()
-	it, err := c.db.Iter(lower, upper)
-	if err != nil {
-		return err
-	}
-	defer it.Close()
-	for valid := it.First(); valid; valid = it.Next() {
-		var sl types.ServiceLevelDescriptor
-		if err := json.Unmarshal(it.Value(), &sl); err != nil {
-			return fmt.Errorf("decode service-level at %s: %w", it.Key(), err)
-		}
-		c.serviceLevels[sl.Name] = sl
-	}
-	return it.Error()
 }
 
 // CreateServiceLevel persists a new service level. The name
@@ -776,7 +765,9 @@ func (c *Catalog) CreateServiceLevel(sl types.ServiceLevelDescriptor) (types.Ser
 	if sl.Shares == 0 {
 		sl.Shares = 1
 	}
-	c.mu.Lock()
+	if err := c.lockToChange(); err != nil {
+		return types.ServiceLevelDescriptor{}, err
+	}
 	defer c.mu.Unlock()
 	if _, exists := c.serviceLevels[sl.Name]; exists {
 		return types.ServiceLevelDescriptor{}, types.ErrServiceLevelExists
@@ -808,7 +799,9 @@ func (c *Catalog) UpdateServiceLevel(sl types.ServiceLevelDescriptor) (types.Ser
 	if sl.Shares == 0 {
 		sl.Shares = 1
 	}
-	c.mu.Lock()
+	if err := c.lockToChange(); err != nil {
+		return types.ServiceLevelDescriptor{}, err
+	}
 	defer c.mu.Unlock()
 	if _, exists := c.serviceLevels[sl.Name]; !exists {
 		return types.ServiceLevelDescriptor{}, types.ErrServiceLevelNotFound
@@ -834,7 +827,9 @@ func (c *Catalog) DropServiceLevel(name string) error {
 	if name == types.DefaultServiceLevelName {
 		return types.ErrServiceLevelReserved
 	}
-	c.mu.Lock()
+	if err := c.lockToChange(); err != nil {
+		return err
+	}
 	defer c.mu.Unlock()
 	if _, exists := c.serviceLevels[name]; !exists {
 		return types.ErrServiceLevelNotFound
@@ -865,7 +860,9 @@ func (c *Catalog) setServiceLevelPaused(name string, paused bool) (types.Service
 	if name == types.DefaultServiceLevelName {
 		return types.ServiceLevelDescriptor{}, types.ErrServiceLevelReserved
 	}
-	c.mu.Lock()
+	if err := c.lockToChange(); err != nil {
+		return types.ServiceLevelDescriptor{}, err
+	}
 	sl, ok := c.serviceLevels[name]
 	if !ok {
 		c.mu.Unlock()
@@ -894,7 +891,7 @@ func (c *Catalog) GetServiceLevel(name string) (types.ServiceLevelDescriptor, er
 	if name == "" {
 		return types.ServiceLevelDescriptor{}, fmt.Errorf("service level name required")
 	}
-	c.mu.RLock()
+	c.rlock()
 	sl, ok := c.serviceLevels[name]
 	c.mu.RUnlock()
 	if ok {
@@ -909,7 +906,7 @@ func (c *Catalog) GetServiceLevel(name string) (types.ServiceLevelDescriptor, er
 // ListServiceLevels returns every persisted service level plus the
 // synthetic "default" entry. Order is unspecified.
 func (c *Catalog) ListServiceLevels() []types.ServiceLevelDescriptor {
-	c.mu.RLock()
+	c.rlock()
 	defer c.mu.RUnlock()
 	out := make([]types.ServiceLevelDescriptor, 0, len(c.serviceLevels)+1)
 	for _, sl := range c.serviceLevels {
