@@ -245,3 +245,34 @@ the same base) handles most cases.
   per-view refresh policy.
 - Predecessor cross-shard scan epic (#466) — provides
   `PeerScanShard` used by the refresh engine.
+
+## 2026-12-23 amendment (proposed): the rows of a view stay with their base rows
+
+This replaces step 3 of *Write coordination*, the last step of the refresh engine, and
+*Independent placement*. ADR 0005 has the same amendment for global indexes, with the
+reasons, the alternatives and the measured costs.
+
+- **Placement.** What a base row gives to a view is on the shard of that base row. An EAGER
+  view changes in the batch of the base row, whatever API writes it. A reader asks one
+  replica of each shard and merges.
+- **Aggregates.** Each shard keeps the `COUNT` and `SUM` of its own base rows, and what each
+  base row added. A reader adds the parts. So a repeated, a moved or a restored row counts
+  once, and a sum can be rebuilt at any time. Sums are exact decimals; a value that is no
+  number is refused before the write.
+- **Refresh.** Each shard rebuilds its own part from its own rows, page by page, in one Raft
+  term. Writes go on meanwhile and are not lost. A refresh fails if a shard cannot be
+  reached, and the rows of the last complete refresh stay.
+- **FAST.** On one store a refresh follows the change log of the base table. It rebuilds the
+  view if the log does not have it all: the first time, without a stream or with another
+  one than last time, with the log switched off, after retention removed records, or if a
+  record lacks the old image that the key of the view needs. With several shards it always
+  rebuilds.
+- **Catalog.** The leader of a shard writes the clock of its catalog to the log of the shard
+  before it writes rows with it. A new leader waits until its own catalog is as new as that,
+  so it cannot miss a view that an earlier leader already followed.
+- **Names.** A view or an index cannot have the name of a table, and nobody can write to a
+  view. `DROP` of a view, an index or their base table deletes the rows.
+
+A SCHEDULED, ON_DEMAND or paused view shows each shard as of one moment, not all shards as
+of the same one. Rows that move to another shard are derived again there, so they are newer
+than the last refresh.
