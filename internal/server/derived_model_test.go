@@ -50,7 +50,7 @@ func (m *derivedModel) note(format string, args ...any) {
 	m.history = append(m.history, time.Now().Format("05.000 ")+fmt.Sprintf(format, args...))
 }
 
-var shownID = regexp.MustCompile(`id=(\w+);`)
+var shownID = regexp.MustCompile(`id=([\w#/-]+);`)
 
 // fail ends the test, with the history of the row that the error is about.
 func (m *derivedModel) fail(t *testing.T, what string, err error) {
@@ -144,7 +144,18 @@ func show(item types.Item, attributes ...string) string {
 	return out.String()
 }
 
-func (t *modelTable) shownKey(item types.Item) string { return show(item, t.keys.PK, t.keys.SK) }
+// shownKey names the row with a key. Two equal numbers can be two partition keys, and two sort
+// keys of a table that an earlier version made.
+func (t *modelTable) shownKey(item types.Item) string {
+	key := t.keys.PK + "=" + text(item[t.keys.PK]) + ";"
+	if t.old {
+		return key + text(item[t.keys.SK])
+	}
+	return key + show(item, t.keys.SK)
+}
+
+// text returns what the storage compares the partition keys of tables and their indexes by.
+func text(v types.AttributeValue) string { return v.S + v.N }
 
 func (t *modelTable) all() []types.Item { return slices.Collect(maps.Values(t.rows)) }
 
@@ -179,7 +190,16 @@ func sortKey(rng *rand.Rand) types.AttributeValue {
 // oldSortKey returns a sort key for a table of an earlier version, where a number is another
 // one for each way to write it, but the same one as its text.
 func oldSortKey(rng *rand.Rand) types.AttributeValue {
-	return []types.AttributeValue{num("-12"), num("-3"), num("0"), num("2"), num("9"), num("10"), num("23"), str("a"), str("ab"), str("é")}[rng.IntN(10)]
+	return []types.AttributeValue{num("-12"), num("-3"), num("0"), num("2"), num("2.0"), num("9"), num("10"), num("1e1"), num("23"), str("a"), str("ab"), str("é")}[rng.IntN(12)]
+}
+
+// partitionKey returns one of n texts, or now and then a number. Each way to write that is
+// another partition key of a table, but the same key of a view.
+func partitionKey(rng *rand.Rand, prefix string, n int) types.AttributeValue {
+	if rng.IntN(5) == 0 {
+		return respell(rng, num([]string{"-1.5", "7"}[rng.IntN(2)]))
+	}
+	return str(fmt.Sprintf("%s%d", prefix, rng.IntN(n)))
 }
 
 // newDerivedModel creates tables with views and indexes of every kind. The rows of
@@ -219,7 +239,7 @@ func newDerivedModel(t *testing.T, seed uint64, expires bool, class string, node
 		"loc": func(rng *rand.Rand) types.AttributeValue { return place(randomPlace(rng)) },
 	}
 	events := &modelTable{name: "events", keys: types.KeySchema{PK: "id"}, values: values, rows: map[string]types.Item{},
-		key: func(rng *rand.Rand) types.Item { return types.Item{"id": str(fmt.Sprintf("e%d", rng.IntN(40)))} },
+		key: func(rng *rand.Rand) types.Item { return types.Item{"id": partitionKey(rng, "e", 40)} },
 		sorted: []*modelSorted{
 			{name: "events_owner", keys: types.KeySchema{PK: "owner", SK: "v"}},
 			{name: "events_kinds", keys: types.KeySchema{PK: "kind"}, project: []string{"id", "kind", "n"}},
@@ -236,7 +256,7 @@ func newDerivedModel(t *testing.T, seed uint64, expires bool, class string, node
 		if notes.old {
 			at = oldSortKey
 		}
-		return types.Item{"id": str(fmt.Sprintf("n%d", rng.IntN(8))), "at": at(rng)}
+		return types.Item{"id": partitionKey(rng, "n", 8), "at": at(rng)}
 	}
 	m.tables = []*modelTable{events, notes}
 	m.views = []*modelView{
@@ -330,7 +350,7 @@ func (m *derivedModel) client(name string, seed uint64) *derivedModel {
 		own.rows = map[string]types.Item{}
 		own.key = func(rng *rand.Rand) types.Item {
 			key := table.key(rng)
-			key[table.keys.PK] = str(name + "-" + key[table.keys.PK].S)
+			key[table.keys.PK] = str(name + "-" + text(key[table.keys.PK]))
 			return key
 		}
 		c.tables = append(c.tables, &own)
@@ -579,6 +599,17 @@ func (m *derivedModel) rebuildIndex(t *testing.T, x *modelIndex) {
 
 // ---------- what the reads must return ----------
 
+// key names the row of a view, or of a table, with a key.
+func (v *modelView) key(item types.Item) string {
+	if v.table() {
+		return v.base.shownKey(item)
+	}
+	return show(item, v.keys.PK, v.keys.SK)
+}
+
+// table reports whether this is not a view, but a table.
+func (v *modelView) table() bool { return v.base.name == v.name }
+
 // rowsOf returns the rows that a view has with some base rows. If several base rows give
 // one with the same key, a reader sees one of them: they come one after another.
 func (v *modelView) rowsOf(base []types.Item) map[string][]types.Item {
@@ -591,7 +622,7 @@ func (v *modelView) rowsOf(base []types.Item) map[string][]types.Item {
 		if _, ok := item[v.keys.SK]; !ok && v.keys.SK != "" {
 			continue
 		}
-		key := show(item, v.keys.PK, v.keys.SK)
+		key := v.key(item)
 		switch {
 		case v.count != "":
 			if sums[key] == nil {
@@ -649,7 +680,7 @@ func (v *modelView) same(got []types.Item, want map[string][]types.Item, wantLen
 				continue
 			}
 		}
-		key := show(item, v.keys.PK, v.keys.SK)
+		key := v.key(item)
 		if seen[key] {
 			return fmt.Errorf("the row %s is there twice", key)
 		}
@@ -658,7 +689,7 @@ func (v *modelView) same(got []types.Item, want map[string][]types.Item, wantLen
 			return fmt.Errorf("the row is %s, want one of %v", show(item), want[key])
 		}
 		if previous != nil && v.keys.SK != "" && show(previous, v.keys.PK) == show(item, v.keys.PK) {
-			if order, err := storage.CompareOrdered(previous[v.keys.SK], item[v.keys.SK]); err != nil || order >= 0 {
+			if order, err := storage.CompareOrdered(previous[v.keys.SK], item[v.keys.SK]); err != nil || order > 0 {
 				return fmt.Errorf("the row %s comes after %s, error %v", key, show(previous, v.keys.PK, v.keys.SK), err)
 			}
 		}
@@ -688,7 +719,10 @@ func within(rows map[string][]types.Item, q modelQuery) (map[string][]types.Item
 
 // has reports whether a row is one of those that a query is for.
 func (q modelQuery) has(row types.Item) bool {
-	_, partition := row[q.keys.PK]
+	pk, partition := row[q.keys.PK]
+	if !q.derived && (pk.T != q.pk.T || text(pk) != text(q.pk)) {
+		return false
+	}
 	sk, sorted := row[q.keys.SK]
 	return partition && show(row, q.keys.PK) == show(types.Item{q.keys.PK: q.pk}) && (sorted && q.in.Has(sk) || q.keys.SK == "")
 }
@@ -1044,6 +1078,7 @@ var modelKeyReads = map[string]func(n *multiRaftServerNode, table string, keys t
 // modelQuery asks for rows of a partition of a table, a view, or an index of a table.
 type modelQuery struct {
 	table, index string
+	derived      bool            // the table is a view: any equal number is its partition key
 	keys         types.KeySchema // of the partition
 	pk           types.AttributeValue
 	in           storage.KeyRange
@@ -1231,7 +1266,7 @@ func (m *derivedModel) check(t *testing.T, share float64) {
 func (t *modelTable) view() *modelView { return &modelView{name: t.name, base: t, keys: t.keys} }
 
 // old reports whether this is a table of an earlier version, whose rows come in another order.
-func (v *modelView) old() bool { return v.base != nil && v.base.name == v.name && v.base.old }
+func (v *modelView) old() bool { return v.table() && v.base.old }
 
 // checkTable compares the rows of a base table.
 func (m *derivedModel) checkTable(t *testing.T, node *multiRaftServerNode, table *modelTable, api string) {
@@ -1246,7 +1281,7 @@ func (m *derivedModel) checkTable(t *testing.T, node *multiRaftServerNode, table
 		for key, row := range table.rows {
 			want[key] = []types.Item{row}
 		}
-		return wrong((&modelView{keys: table.keys}).sameUnordered(got, want))
+		return wrong(table.view().sameUnordered(got, want))
 	})
 }
 
@@ -1287,22 +1322,25 @@ func (m *derivedModel) checkView(t *testing.T, node *multiRaftServerNode, v *mod
 			keys = keys[start : start+12]
 		}
 		some := map[string][]types.Item{}
-		if v.keys.SK != "" && !v.old() {
-			keys = slices.Clone(keys)
-			for i, key := range keys {
-				keys[i] = types.Item{v.keys.PK: key[v.keys.PK], v.keys.SK: respell(m.rng, key[v.keys.SK])}
+		keys = slices.Clone(keys)
+		for i, key := range keys {
+			key = maps.Clone(key)
+			if !v.table() {
+				key[v.keys.PK] = respell(m.rng, key[v.keys.PK])
 			}
-		}
-		for _, key := range keys {
-			if rows := want[show(key, v.keys.PK, v.keys.SK)]; rows != nil {
-				some[show(key, v.keys.PK, v.keys.SK)] = rows
+			if v.keys.SK != "" && !v.old() {
+				key[v.keys.SK] = respell(m.rng, key[v.keys.SK])
+			}
+			keys[i] = key
+			if rows := want[v.key(key)]; rows != nil {
+				some[v.key(key)] = rows
 			}
 		}
 		m.used[api]++
 		m.compare++
 		m.soon(t, api, fmt.Sprintf("%s on %s", v.name, node.id), func() error {
 			got, err := read(node, v.name, v.keys, keys)
-			if v.base.name == v.name {
+			if v.table() {
 				var pks []types.AttributeValue
 				for _, key := range keys {
 					pks = append(pks, key[v.keys.PK])
@@ -1319,7 +1357,7 @@ func (m *derivedModel) checkView(t *testing.T, node *multiRaftServerNode, v *mod
 	}
 	partitions := map[string]types.AttributeValue{"": str("nobody")}
 	for _, rows := range want {
-		partitions[show(rows[0], v.keys.PK)] = rows[0][v.keys.PK]
+		partitions[text(rows[0][v.keys.PK])] = rows[0][v.keys.PK]
 	}
 	for api := range modelQueries {
 		for _, pk := range partitions {
@@ -1347,7 +1385,10 @@ func (m *derivedModel) checkView(t *testing.T, node *multiRaftServerNode, v *mod
 // checkQuery compares some rows of a partition of a view.
 func (m *derivedModel) checkQuery(t *testing.T, node *multiRaftServerNode, v *modelView, want map[string][]types.Item, api string, pk types.AttributeValue) {
 	t.Helper()
-	q := modelQuery{table: v.name, keys: v.keys, pk: pk}
+	q := modelQuery{table: v.name, keys: v.keys, pk: pk, derived: !v.table()}
+	if q.derived {
+		q.pk = respell(m.rng, pk)
+	}
 	if v.keys.SK != "" && !v.old() {
 		var all []types.Item
 		for _, rows := range want {
@@ -1363,7 +1404,7 @@ func (m *derivedModel) checkQuery(t *testing.T, node *multiRaftServerNode, v *mo
 	m.compare++
 	m.soon(t, api, fmt.Sprintf("%v on %s", q, node.id), func() error {
 		got, err := modelQueries[api](node, q)
-		if v.base.name == v.name && m.refuses(node, err, pk) {
+		if v.table() && m.refuses(node, err, pk) {
 			return nil
 		}
 		if err != nil {
@@ -1427,7 +1468,7 @@ func (m *derivedModel) checkSorted(t *testing.T, node *multiRaftServerNode, tabl
 	values := map[string]types.AttributeValue{"": str("nobody")}
 	for _, row := range table.rows {
 		if v, ok := row[x.keys.PK]; ok {
-			values[show(row, x.keys.PK)] = v
+			values[text(v)] = v
 		}
 	}
 	for api := range modelQueries {
@@ -1525,11 +1566,12 @@ func (m *derivedModel) checkIndex(t *testing.T, node *multiRaftServerNode, x *mo
 // checkEntries compares the entries of an index for a value.
 func (m *derivedModel) checkEntries(t *testing.T, node *multiRaftServerNode, x *modelIndex, base []types.Item, api string, value types.AttributeValue) {
 	t.Helper()
+	value = respell(m.rng, value)
 	want, ids := map[string]string{}, []string{}
 	for _, row := range base {
 		if v, ok := row[x.column]; ok && show(types.Item{x.column: v}) == show(types.Item{x.column: value}) {
 			want[x.base.shownKey(row)] = show(only(row, append([]string{x.column, x.base.keys.PK, x.base.keys.SK}, x.project...)...))
-			ids = append(ids, row[x.base.keys.PK].S)
+			ids = append(ids, text(row[x.base.keys.PK]))
 		}
 	}
 	slices.Sort(ids)
@@ -1551,7 +1593,7 @@ func (m *derivedModel) checkEntries(t *testing.T, node *multiRaftServerNode, x *
 		seen := map[string]bool{}
 		for i, item := range got {
 			key := x.base.shownKey(item)
-			if show(item) != want[key] || seen[key] || i >= n || item[x.base.keys.PK].S != ids[i] {
+			if show(item) != want[key] || seen[key] || i >= n || text(item[x.base.keys.PK]) != ids[i] {
 				return wrong(fmt.Errorf("entry %d is %s, want %q, seen before: %v; the ids are %v", i, show(item), want[key], seen[key], ids))
 			}
 			seen[key] = true
