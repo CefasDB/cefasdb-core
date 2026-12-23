@@ -10,6 +10,7 @@ import (
 	codec "github.com/hashicorp/go-msgpack/v2/codec"
 	hraft "github.com/hashicorp/raft"
 
+	"github.com/CefasDb/cefasdb/internal/storage"
 	"github.com/CefasDb/cefasdb/internal/writestats"
 )
 
@@ -141,7 +142,35 @@ func (s *logStore) StoreLog(log *hraft.Log) error {
 	if s.stats != nil {
 		defer s.stats.Since(writestats.WAL, s.stats.Start())
 	}
-	return s.pebble.Set(logKey(log.Index), enc, s.write)
+	return s.pebble.Set(logKey(log.Index), enc, s.options(log))
+}
+
+// options returns how to write some entries. Usually they do not wait for the disk, so a
+// crash of a majority takes the last ones: see Config.QuorumSync. But other shards rely on
+// what ReplicateInTerm sends, such as which rows a shard has, or the tables that there are.
+// If only this log lost it, the shards would contradict each other from then on. An entry
+// that is on the disk keeps those before it there.
+//
+// What a leader knows of the catalog is no such entry. Only the rows after it in the same
+// log depend on it.
+func (s *logStore) options(logs ...*hraft.Log) *pebbledb.WriteOptions {
+	for _, log := range logs {
+		if len(log.Extensions) > 0 && !setsOnly(log, storage.KeyCatalogKnown()) {
+			return pebbledb.Sync
+		}
+	}
+	return s.write
+}
+
+// setsOnly says whether an entry changes a key and nothing else.
+func setsOnly(log *hraft.Log, key []byte) bool {
+	repr, err := decodeRaftPayload(log.Data)
+	if err != nil {
+		return false
+	}
+	batch, count := pebbledb.ReadBatch(repr)
+	_, first, _, ok, err := batch.Next()
+	return err == nil && ok && count == 1 && bytes.Equal(first, key)
 }
 
 func (s *logStore) StoreLogs(logs []*hraft.Log) error {
@@ -162,7 +191,7 @@ func (s *logStore) StoreLogs(logs []*hraft.Log) error {
 	if s.stats != nil {
 		defer s.stats.Since(writestats.WAL, s.stats.Start())
 	}
-	return b.Commit(s.write)
+	return b.Commit(s.options(logs...))
 }
 
 func (s *logStore) DeleteRange(min, max uint64) error {

@@ -27,6 +27,11 @@ type raftNodes struct {
 
 func openRaftNodes(t *testing.T, count, shards, replicationFactor int) *raftNodes {
 	t.Helper()
+	return startRaftNodes(t, raftConfigs(t, count, shards, replicationFactor))
+}
+
+func raftConfigs(t *testing.T, count, shards, replicationFactor int) (cfgs []Config) {
+	t.Helper()
 	peers := make(map[string]string)
 	for i := range count {
 		l, err := net.Listen("tcp", "127.0.0.1:0")
@@ -37,9 +42,8 @@ func openRaftNodes(t *testing.T, count, shards, replicationFactor int) *raftNode
 		peers[fmt.Sprintf("n%d", i)] = l.Addr().String()
 		_ = l.Close()
 	}
-	c := &raftNodes{nodes: make([]*Manager, count)}
 	for i := range count {
-		c.cfgs = append(c.cfgs, Config{
+		cfgs = append(cfgs, Config{
 			Root:              t.TempDir(),
 			Shards:            shards,
 			ReplicationFactor: replicationFactor,
@@ -55,6 +59,12 @@ func openRaftNodes(t *testing.T, count, shards, replicationFactor int) *raftNode
 			LogOutput:         io.Discard,
 		})
 	}
+	return cfgs
+}
+
+func startRaftNodes(t *testing.T, cfgs []Config) *raftNodes {
+	t.Helper()
+	c := &raftNodes{cfgs: cfgs, nodes: make([]*Manager, len(cfgs))}
 	t.Cleanup(func() {
 		var closing sync.WaitGroup
 		for _, m := range c.up() {
@@ -62,7 +72,7 @@ func openRaftNodes(t *testing.T, count, shards, replicationFactor int) *raftNode
 		}
 		closing.Wait()
 	})
-	for i := range count {
+	for i := range cfgs {
 		c.start(t, i)
 	}
 	return c

@@ -1,6 +1,7 @@
 package cluster
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -99,6 +100,8 @@ type testRows struct {
 	// nodes are those of the cluster. A client goes on to the next one if the first
 	// does not lead the shard.
 	nodes []*Manager
+	// patience is how long it goes on, if not as long as usual.
+	patience time.Duration
 
 	mu       sync.Mutex
 	versions map[string]int // 0: deleted
@@ -106,15 +109,7 @@ type testRows struct {
 
 func newTestRows(t *testing.T, name string, nodes ...*Manager) *testRows {
 	t.Helper()
-	r := &testRows{nodes: nodes, versions: make(map[string]int), td: types.TableDescriptor{
-		Name:         name,
-		KeySchema:    types.KeySchema{PK: "id"},
-		TTLAttribute: "exp",
-		GSIs: []types.GSIDescriptor{
-			{Name: "by_kind", KeySchema: types.KeySchema{PK: "kind"}},
-			{Name: "all_by_kind", KeySchema: types.KeySchema{PK: "kind"}, Projection: types.IndexProjection{Mode: "ALL"}},
-		},
-	}}
+	r := testRowsOf(name, nodes...)
 	eventually(t, "create the table", func() error {
 		var err error
 		for _, m := range nodes {
@@ -130,6 +125,19 @@ func newTestRows(t *testing.T, name string, nodes ...*Manager) *testRows {
 		return err
 	})
 	return r
+}
+
+// testRowsOf is newTestRows for a table that is there already.
+func testRowsOf(name string, nodes ...*Manager) *testRows {
+	return &testRows{nodes: nodes, versions: make(map[string]int), td: types.TableDescriptor{
+		Name:         name,
+		KeySchema:    types.KeySchema{PK: "id"},
+		TTLAttribute: "exp",
+		GSIs: []types.GSIDescriptor{
+			{Name: "by_kind", KeySchema: types.KeySchema{PK: "kind"}},
+			{Name: "all_by_kind", KeySchema: types.KeySchema{PK: "kind"}, Projection: types.IndexProjection{Mode: "ALL"}},
+		},
+	}}
 }
 
 func eventually(t *testing.T, what string, do func() error) {
@@ -161,7 +169,7 @@ func versionOf(item types.Item) int {
 // another node when one is not it.
 func (r *testRows) onLeader(id string, do func(db *pebble.DB) error) error {
 	var err error
-	for until := time.Now().Add(15 * time.Second); time.Now().Before(until); time.Sleep(5 * time.Millisecond) {
+	for until := time.Now().Add(cmp.Or(r.patience, 15*time.Second)); time.Now().Before(until); time.Sleep(5 * time.Millisecond) {
 		for _, m := range r.nodes {
 			err = m.Route(context.Background(), []byte(id), func(sh *Shard) error {
 				if err := sh.Storage.ReadBarrierCtx(context.Background(), time.Second); err != nil {

@@ -282,8 +282,12 @@ func (h *handover) own(sh *Shard, cat placement.PlacementCatalog, term uint64) e
 	if err != nil {
 		return err
 	}
-	err = sh.Storage.SetOwnership(record, term)
-	if errors.Is(err, craft.ErrTermChanged) || errors.Is(err, craft.ErrNotLeader) {
+	return inTerm(sh, sh.Storage.SetOwnership(record, term))
+}
+
+// inTerm returns the error of a write that is only for the leader of a term.
+func inTerm(sh *Shard, err error) error {
+	if errors.Is(err, craft.ErrNotLeader) {
 		return leaderChanged(sh, err)
 	}
 	return err
@@ -511,6 +515,9 @@ func (h *handover) cleanup(ctx context.Context) error {
 		if err != nil {
 			return fmt.Errorf("delete the rows that moved to shard %d: %w", h.to.ID, err)
 		}
+	}
+	if err := inTerm(h.from, h.from.Storage.Persist(h.fromTerm)); err != nil {
+		return err
 	}
 	return h.begin(phaseDone)
 }

@@ -217,6 +217,7 @@ type DB struct {
 
 type commitReq struct {
 	batch *pebbledb.Batch
+	sync  bool
 	done  chan error
 }
 
@@ -558,6 +559,17 @@ func (d *DB) CommitBatch(b *pebbledb.Batch) error {
 func (d *DB) commitMoved(b *pebbledb.Batch) error { return d.commit(b, false) }
 
 func (d *DB) commit(b *pebbledb.Batch, owned bool) error {
+	return d.admit(b, owned, func() error {
+		if d.repl == nil {
+			return d.commitLocal(b, d.syncOpt)
+		}
+		return d.replicate(d.repl, b.Repr(), owned)
+	})
+}
+
+// admit runs write if the store takes writes now, and, if owned is set, those to the rows
+// of the batch.
+func (d *DB) admit(b *pebbledb.Batch, owned bool, write func() error) error {
 	if err := d.rejectWriteErr(); err != nil {
 		return err
 	}
@@ -566,16 +578,12 @@ func (d *DB) commit(b *pebbledb.Batch, owned bool) error {
 	}
 	d.gate.RLock()
 	defer d.gate.RUnlock()
-	repr := b.Repr()
 	if owned {
-		if err := d.checkWrite(repr); err != nil {
+		if err := d.checkWrite(b.Repr()); err != nil {
 			return err
 		}
 	}
-	if d.repl == nil {
-		return d.commitLocal(b)
-	}
-	return d.replicate(d.repl, repr, owned)
+	return write()
 }
 
 func (d *DB) replicate(repl Replicator, repr []byte, owned bool) error {
@@ -590,8 +598,8 @@ func (d *DB) replicate(repl Replicator, repr []byte, owned bool) error {
 	return err
 }
 
-func (d *DB) commitLocal(b *pebbledb.Batch) error {
-	req := &commitReq{batch: b, done: make(chan error, 1)}
+func (d *DB) commitLocal(b *pebbledb.Batch, opts *pebbledb.WriteOptions) error {
+	req := &commitReq{batch: b, sync: opts.Sync, done: make(chan error, 1)}
 	select {
 	case d.commitCh <- req:
 	case <-d.stopCh:
@@ -761,7 +769,7 @@ func (d *DB) commitLoop() {
 			_ = merged.Close()
 			continue
 		}
-		reqs := []*commitReq{first}
+		reqs, opts := []*commitReq{first}, &pebbledb.WriteOptions{Sync: first.sync}
 
 		// MergeLimit() returns defaultMergeBatch when adaptive mode is off
 		// and the per-mode cap when on (workloadMode keeps it in
@@ -775,7 +783,7 @@ func (d *DB) commitLoop() {
 					more.done <- err
 					break drain
 				}
-				reqs = append(reqs, more)
+				reqs, opts.Sync = append(reqs, more), opts.Sync || more.sync
 			default:
 				break drain
 			}
@@ -783,7 +791,7 @@ func (d *DB) commitLoop() {
 
 		repr := merged.Repr() // Commit empties a large batch
 		indexed := d.indexes.begin(repr)
-		err := merged.Commit(d.syncOpt)
+		err := merged.Commit(opts)
 		d.indexes.end(indexed, repr)
 		if err == nil {
 			d.memoryCommitted(repr)

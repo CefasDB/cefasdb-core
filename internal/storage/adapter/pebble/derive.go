@@ -568,10 +568,13 @@ func (r PartReader) BuildDerived(ctx context.Context, t *derived.Table) (rows in
 		return 0, err
 	}
 	job := derivedJob{d, t, term}
-	if rows, err = job.build(ctx, r.part); err != nil {
+	if rows, err = job.build(ctx, r.part); err == nil {
+		err = job.sweep(ctx, r.part)
+	}
+	if err != nil {
 		return 0, err
 	}
-	return rows, job.sweep(ctx, r.part)
+	return rows, d.Persist(term) // The catalog will say that the table has these rows.
 }
 
 func (j derivedJob) build(ctx context.Context, want *Part) (rows int64, err error) {
@@ -809,10 +812,7 @@ func (r PartReader) ClearDropped(table string, used func() bool) error {
 			return err
 		}
 	}
-	if d.repl == nil {
-		return d.commitLocal(b)
-	}
-	return d.replicateInTerm(b, term)
+	return d.commitForOthers(b, term)
 }
 
 func (r *derivedRows) remove(key []byte, _ storage.Derived) error {

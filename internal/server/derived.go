@@ -267,7 +267,7 @@ func (c *core) changePart(ctx context.Context, sh *cluster.Shard, part pebble.Pa
 // leaderChanged reports whether a write or a strong read failed because this node does not
 // lead the shard, or no longer.
 func leaderChanged(err error) bool {
-	return errors.Is(err, pebble.ErrNotLeader) || errors.Is(err, craft.ErrNotLeader) || errors.Is(err, craft.ErrTermChanged)
+	return errors.Is(err, pebble.ErrNotLeader) || errors.Is(err, craft.ErrNotLeader)
 }
 
 // ChangePart is the peer side of changePart.

@@ -85,7 +85,7 @@ func (c *change) stillLeads(ctx context.Context, timeout time.Duration) error {
 
 func (c *change) set(key, value []byte) error {
 	err := c.shard0.Storage.SetInTerm(key, value, c.term)
-	if errors.Is(err, craft.ErrTermChanged) || errors.Is(err, craft.ErrNotLeader) {
+	if errors.Is(err, craft.ErrNotLeader) {
 		return fmt.Errorf("cluster: the leader of shard 0 changed: %w (%v)", pebble.ErrNotLeader, err)
 	}
 	return err

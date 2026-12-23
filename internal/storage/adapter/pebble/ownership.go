@@ -222,20 +222,31 @@ func (d *DB) SetOwnership(o *Ownership, term uint64) error {
 
 // SetInTerm sets a key, if this node has led the shard without interruption since
 // the term. So the value can depend on what the caller read in that term, after a
-// barrier. Without a replicator, the term does not matter.
+// barrier. Without a replicator, the term does not matter. Once it returns, a crash takes
+// neither the value nor what the shard wrote before, so other shards can rely on it.
 func (d *DB) SetInTerm(key, value []byte, term uint64) error {
-	if d.repl == nil {
-		return d.Set(key, value)
-	}
 	b := d.Batch()
 	defer b.Close()
 	if err := b.Set(key, value, nil); err != nil {
 		return err
 	}
-	return d.replicateInTerm(b, term)
+	return d.commitForOthers(b, term)
 }
 
-func (d *DB) replicateInTerm(b *pebbledb.Batch, term uint64) error {
+// Persist makes what the shard wrote so far survive a crash, before another shard says that
+// it is there.
+func (d *DB) Persist(term uint64) error { return d.SetInTerm(storage.BasedOnKey, nil, term) }
+
+// CommitForOthers is CommitInTerm for what other shards rely on, as on the catalog: see
+// SetInTerm.
+func (d *DB) CommitForOthers(b *pebbledb.Batch, term uint64) error {
+	return d.admit(b, true, func() error { return d.commitForOthers(b, term) })
+}
+
+func (d *DB) commitForOthers(b *pebbledb.Batch, term uint64) error {
+	if d.repl == nil {
+		return d.commitLocal(b, pebbledb.Sync)
+	}
 	repl, ok := d.repl.(interface {
 		ReplicateInTerm(repr []byte, term uint64) error
 	})

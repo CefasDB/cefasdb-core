@@ -82,6 +82,13 @@ func (n *replica) Replicate(repr []byte) error {
 	return n.catchUp()
 }
 
+func (n *replica) ReplicateInTerm(repr []byte, term uint64) error {
+	if n.Term() != term {
+		return pebble.ErrNotLeader
+	}
+	return n.Replicate(repr)
+}
+
 func (n *replica) Barrier(time.Duration) error { return n.catchUp() }
 
 func (n *replica) catchUp() error { return n.apply(-1, math.MaxInt) }

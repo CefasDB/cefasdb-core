@@ -199,7 +199,7 @@ func (c *Catalog) commit(b *pebbledb.Batch, clock uint64) error {
 	if err := b.Set(storage.KeyCatalogClock(), binary.BigEndian.AppendUint64(nil, clock), nil); err != nil {
 		return err
 	}
-	if err := c.db.CommitInTerm(b, c.term); err != nil {
+	if err := c.db.CommitForOthers(b, c.term); err != nil {
 		return err
 	}
 	c.clock = max(c.clock, clock)

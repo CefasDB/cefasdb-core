@@ -138,9 +138,9 @@ func (c Config) applyTimeout() time.Duration {
 // current raft leader.
 var ErrNotLeader = errors.New("cefas/raft: not leader")
 
-// ErrTermChanged is returned by ReplicateInTerm when the leader may have changed
+// ErrTermChanged is the ErrNotLeader of ReplicateInTerm when the leader may have changed
 // since the term. The batch had no effect.
-var ErrTermChanged = errors.New("cefas/raft: leader term changed")
+var ErrTermChanged = fmt.Errorf("%w in this term", ErrNotLeader)
 
 // ErrNotFound mirrors pebble.ErrNotFound so callers don't need to
 // import pebble.
@@ -715,7 +715,8 @@ func (d *DB) Term() uint64 {
 
 // ReplicateInTerm is Replicate for a batch that is right only while this node
 // has led without interruption since term. The batch gets its own log entry, and
-// no replica applies it if the entry has another term.
+// no replica applies it if the entry has another term. A crash takes neither the
+// entry nor those before it: see logStore.options.
 func (d *DB) ReplicateInTerm(repr []byte, term uint64) error {
 	if err := d.canPropose(); err != nil {
 		return err
