@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -508,6 +509,8 @@ func main() {
 	}
 
 	runtimeCtx, runtimeCancel := context.WithCancel(context.Background())
+	var background sync.WaitGroup // it uses the stores, so they close after it
+	defer background.Wait()
 	defer runtimeCancel()
 	backupScheduler := pebble.NewScheduledBackupRunner(db, bootstrapserver.ScheduledBackupConfig(cfg, prom, logf))
 
@@ -543,11 +546,11 @@ func main() {
 	if prom != nil {
 		apiSrv.AttachMetrics(prom)
 		if mgr != nil {
-			go metrics.RunShardCollector(runtimeCtx, prom, mgr, 5*time.Second)
+			background.Go(func() { metrics.RunShardCollector(runtimeCtx, prom, mgr, 5*time.Second) })
 		} else if db != nil {
-			go metrics.RunStorageCollector(runtimeCtx, prom, "0", db, raftDB, 5*time.Second)
+			background.Go(func() { metrics.RunStorageCollector(runtimeCtx, prom, "0", db, raftDB, 5*time.Second) })
 			if raftStore != nil {
-				go metrics.RunRaftLogStorageCollector(runtimeCtx, prom, "raft", raftStore, 5*time.Second)
+				background.Go(func() { metrics.RunRaftLogStorageCollector(runtimeCtx, prom, "raft", raftStore, 5*time.Second) })
 			}
 		}
 	}
@@ -567,7 +570,7 @@ func main() {
 		})
 	}
 	if cfg.BackupScheduler.Enabled {
-		go backupScheduler.Run(runtimeCtx)
+		background.Go(func() { backupScheduler.Run(runtimeCtx) })
 		logger.Info("scheduled backups enabled", "interval", cfg.BackupScheduler.Interval, "dryRun", cfg.BackupScheduler.DryRun, "template", cfg.BackupScheduler.NameTemplate, "tables", cfg.BackupScheduler.Tables)
 	}
 	if cfg.Rebalancer.Enabled {
@@ -578,7 +581,7 @@ func main() {
 		} else {
 			ctrl := rebalance.NewController(bootstrapserver.RebalancerConfig(cfg), mgr, prom, nil)
 			ctrl.SetLogger(logf)
-			go ctrl.Run(runtimeCtx)
+			background.Go(func() { ctrl.Run(runtimeCtx) })
 			logger.Info("rebalancer enabled", "mode", cfg.Rebalancer.Mode, "interval", cfg.Rebalancer.Interval, "maxConcurrent", cfg.Rebalancer.MaxConcurrentOperations)
 		}
 	}

@@ -90,11 +90,13 @@ func (s *GRPCServer) refreshComplete(ctx context.Context, viewName string) (int6
 // fallback in #541) invoke this directly to avoid self-deadlock.
 func (s *GRPCServer) runCompleteRefresh(ctx context.Context, mv types.MaterializedViewDescriptor) (int64, error) {
 	// Update status → building so observability sees the rebuild in
-	// progress. Best-effort: if the catalog update fails the refresh
-	// still runs and lifts status later.
+	// progress. A node that cannot do this, such as one that does not lead,
+	// could not record the refresh either.
 	building := mv
 	building.Status = types.MVStatusBuilding
-	_ = s.cat.UpdateView(building)
+	if err := s.cat.UpdateView(building); err != nil {
+		return 0, mapStorageErr(err)
+	}
 
 	rows, err := s.driveRefresh(ctx, mv)
 	if err != nil {

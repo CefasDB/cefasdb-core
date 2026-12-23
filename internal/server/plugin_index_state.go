@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"sync"
 
 	"google.golang.org/grpc/codes"
@@ -116,9 +117,7 @@ func (s *GRPCServer) rehydratePluginIndexLocalStates() {
 		return
 	}
 	for _, desc := range descs {
-		go func(d index.Descriptor) {
-			_ = s.ensurePluginIndexLocalState(d)
-		}(desc)
+		s.db.Go(func(context.Context) { _ = s.ensurePluginIndexLocalState(desc) })
 	}
 }
 

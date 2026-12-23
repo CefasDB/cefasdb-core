@@ -62,8 +62,10 @@ func NewGRPCServer(db *pebble.DB, cat *catalog.Catalog, cluster Cluster) *GRPCSe
 		cat.OnServiceLevelChanged(func(name string) {
 			s.invalidateServiceLevelLaneShares(name)
 		})
+	}
+	if db != nil && cat != nil {
 		s.mvScheduler = newMVScheduler(s, 30*time.Second)
-		s.mvScheduler.Start(context.Background())
+		s.mvScheduler.Start()
 	}
 	return s
 }

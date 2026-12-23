@@ -131,6 +131,7 @@ type DB struct {
 	repl       Replicator
 	bp         backpressureController
 	lanes      *dbLanes
+	background background
 	reads      sync.RWMutex // held shared by iterate, so Close waits for its iterators
 	keyLocks   *primaryLocks
 	writeStats *writestats.Recorder
@@ -267,6 +268,7 @@ func Open(opts Options) (*DB, error) {
 		streamTables:         make(map[string]struct{}),
 		events:               events,
 	}
+	wrapper.background.ctx, wrapper.background.end = context.WithCancel(context.Background())
 	if opts.KeyLocks {
 		wrapper.keyLocks = new(primaryLocks)
 	}
@@ -335,10 +337,45 @@ func (d *DB) rejectWriteErr() error {
 	return &DrainingError{Reason: reason}
 }
 
+// background is the work that runs on the store without a request.
+type background struct {
+	mu      sync.Mutex // nothing starts while Close waits
+	ctx     context.Context
+	end     context.CancelFunc
+	running sync.WaitGroup
+}
+
+// Go runs work that uses the store without a request, such as a periodic refresh.
+// Close ends its context and waits for it, so the work never meets a closed store.
+// The channel that Go returns closes when the work ends. Once the store closes, Go
+// runs nothing.
+func (d *DB) Go(work func(ctx context.Context)) (ended <-chan struct{}) {
+	done := make(chan struct{})
+	d.background.mu.Lock()
+	defer d.background.mu.Unlock()
+	if d.background.ctx.Err() != nil {
+		close(done)
+		return done
+	}
+	d.background.running.Go(func() {
+		defer close(done)
+		work(d.background.ctx)
+	})
+	return done
+}
+
+func (d *DB) endBackground() {
+	d.background.mu.Lock()
+	d.background.end()
+	d.background.mu.Unlock()
+	d.background.running.Wait()
+}
+
 func (d *DB) Close() error {
 	if d == nil || d.db == nil {
 		return nil
 	}
+	d.endBackground()
 	close(d.stopCh)
 	<-d.stopped
 	d.stopRetentionLoop()
