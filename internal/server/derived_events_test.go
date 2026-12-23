@@ -5,13 +5,16 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"math/rand/v2"
 	"slices"
 	"strconv"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/CefasDb/cefasdb/internal/storage"
 	cefaspb "github.com/CefasDb/cefasdb/pkg/protocol"
+	"github.com/CefasDb/cefasdb/pkg/types"
 )
 
 // The tests below look at what derives from the items of the table "events": a view of
@@ -54,15 +57,17 @@ func createEventViews(t *testing.T, c *testCluster) {
 	})
 }
 
-// ofOwner checks what a node finds of an owner: the values of v by the ids of the items.
+// valuesOf returns what a node finds of an owner: the values of v by the ids of the items.
+func valuesOf(n *multiRaftServerNode, table, index, owner string, consistency cefaspb.Consistency) (map[string]string, error) {
+	out := &itemStream{}
+	err := n.server.Query(&cefaspb.QueryRequest{Table: table, IndexName: index, PkValue: pbString(owner), Consistency: consistency}, out)
+	return pbValues(pbItems(out.items), err)
+}
+
+// ofOwner checks what a node finds of an owner.
 func ofOwner(n *multiRaftServerNode, owner string, want map[string]string) error {
-	query := func(table, index string) (map[string]string, error) {
-		out := &itemStream{}
-		err := n.server.Query(&cefaspb.QueryRequest{Table: table, IndexName: index, PkValue: pbString(owner)}, out)
-		return pbValues(pbItems(out.items), err)
-	}
-	inView, err1 := query(eventsView, "")
-	inIndex, err2 := query("events", eventsIndex)
+	inView, err1 := valuesOf(n, eventsView, "", owner, cefaspb.Consistency_CONSISTENCY_EVENTUAL)
+	inIndex, err2 := valuesOf(n, "events", eventsIndex, owner, cefaspb.Consistency_CONSISTENCY_EVENTUAL)
 	got, err3 := n.server.GetItem(context.Background(), &cefaspb.GetItemRequest{Table: eventsCount, Key: pbItem{"owner": pbString(owner)}})
 	if err := errors.Join(err1, err2, err3); err != nil {
 		return err
@@ -78,6 +83,16 @@ func ofOwner(n *multiRaftServerNode, owner string, want map[string]string) error
 		return fmt.Errorf("the view has %v, the index %v, and the count is %v", inView, inIndex, count)
 	}
 	return nil
+}
+
+// refresh rebuilds a view or the index.
+func refresh(ctx context.Context, n *multiRaftServerNode, name string) (err error) {
+	if name == eventsIndex {
+		_, err = n.server.RebuildGlobalIndex(ctx, &cefaspb.RebuildGlobalIndexRequest{Name: name})
+	} else {
+		_, err = n.server.RefreshMaterializedView(ctx, &cefaspb.RefreshMaterializedViewRequest{Name: name})
+	}
+	return err
 }
 
 // derive checks what every node finds of an owner. A node may be behind, but not for long.
@@ -179,16 +194,9 @@ func TestRebuildsOfDerivedRows(t *testing.T) {
 		createEventViews(t, c)
 		c.derive(t, "their creation", "o", want)
 		rebuild := func() {
-			for _, view := range []string{eventsView, eventsCount} {
-				c.anywhere(t, "refresh "+view, func(n *multiRaftServerNode) error {
-					_, err := n.server.RefreshMaterializedView(context.Background(), &cefaspb.RefreshMaterializedViewRequest{Name: view})
-					return err
-				})
+			for _, name := range []string{eventsView, eventsCount, eventsIndex} {
+				c.anywhere(t, "refresh "+name, func(n *multiRaftServerNode) error { return refresh(context.Background(), n, name) })
 			}
-			c.anywhere(t, "rebuild "+eventsIndex, func(n *multiRaftServerNode) error {
-				_, err := n.server.RebuildGlobalIndex(context.Background(), &cefaspb.RebuildGlobalIndexRequest{Name: eventsIndex})
-				return err
-			})
 		}
 		rebuild()
 		c.derive(t, "a rebuild", "o", want)
@@ -321,6 +329,66 @@ func TestDropWhileANodeIsDown(t *testing.T) {
 	}
 }
 
+// TestRefreshWhileANodeIsDown refreshes views while the only replica of some items is down.
+// None may say that it is done. Those that follow the writes are built again on their own
+// when the node is back.
+func TestRefreshWhileANodeIsDown(t *testing.T) {
+	t.Parallel()
+	c := newTestCluster(t, 3, 4, 1, false)
+	createEvents(t, c)
+	createEventViews(t, c)
+	want := map[string]string{}
+	for i := range 40 {
+		id := fmt.Sprintf("u%d", i)
+		c.put(t, eventItem("o", id, "1"))
+		want[id] = "1"
+	}
+	c.derive(t, "the inserts", "o", want)
+	state := func(n *multiRaftServerNode, name string) (string, error) {
+		if name == eventsIndex {
+			got, err := n.server.DescribeGlobalIndex(context.Background(), &cefaspb.DescribeGlobalIndexRequest{Name: name})
+			return got.GetDescriptor_().GetStatus(), err
+		}
+		got, err := n.server.DescribeMaterializedView(context.Background(), &cefaspb.DescribeMaterializedViewRequest{Name: name})
+		return got.GetDescriptor_().GetStatus(), err
+	}
+
+	shard, _ := c.nodes[0].manager.Shard(1)
+	down := c.nodes[slices.IndexFunc(c.nodes, func(n *multiRaftServerNode) bool { return n.id == shard.Voters[0] })]
+	up := slices.DeleteFunc(slices.Clone(c.nodes), func(n *multiRaftServerNode) bool { return n == down })
+	c.lead(t, 0, up[0])
+	c.stop(down)
+	var refreshes sync.WaitGroup
+	for _, name := range []string{eventsView, eventsCount, eventsIndex} {
+		refreshes.Go(func() {
+			ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+			defer cancel()
+			if err := refresh(ctx, up[0], name); err == nil {
+				t.Errorf("%s says that it is complete without the items on %s", name, down.id)
+			}
+			if is, err := state(up[0], name); err != nil || is == types.MVStatusActive {
+				t.Errorf("after a refresh that failed, %s is %q, %v", name, is, err)
+			}
+		})
+	}
+	refreshes.Wait()
+
+	c.start(t, down)
+	deadline := time.Now().Add(45 * time.Second) // the scheduler looks every 30 s
+	for _, name := range []string{eventsView, eventsCount, eventsIndex} {
+		for _, node := range c.nodes {
+			is, err := state(node, name)
+			for ; is != types.MVStatusActive && time.Now().Before(deadline); time.Sleep(20 * time.Millisecond) {
+				is, err = state(node, name)
+			}
+			if is != types.MVStatusActive {
+				t.Errorf("%s stays %q on %s, %v", name, is, node.id, err)
+			}
+		}
+	}
+	c.derive(t, "the return of the node", "o", want)
+}
+
 // TestDerivedRowsMoveWithTheirItems splits a shard, and moves a range of another one.
 func TestDerivedRowsMoveWithTheirItems(t *testing.T) {
 	c := newTestCluster(t, 3, 3, 3, true)
@@ -372,6 +440,141 @@ func TestNodeStopsDuringARebuild(t *testing.T) {
 	}
 }
 
+// TestRebuildsWhileLeadersChange gives the shards other leaders in the middle of rebuilds,
+// shard 0 too. A refresh that says that it is done has every row up to its start, the views
+// that follow the writes are right all the time, and no shard keeps a row that is gone.
+func TestRebuildsWhileLeadersChange(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	const snapshot = "events_snapshot" // a view that only a refresh changes
+	c := newTestCluster(t, 3, 3, 3, false)
+	createEvents(t, c)
+	owner := func(i int) string { return fmt.Sprintf("o%d", i%3) }
+	id := func(i int) string { return fmt.Sprintf("u%04d", i) }
+	want := map[string]map[string]string{owner(0): {}, owner(1): {}, owner(2): {}}
+	const items = 1500 // several batches of a rebuild in each shard
+	ofShard := map[uint32][]*cefaspb.BatchWriteOp{}
+	for i := range items {
+		shard := shardOf(t, c.nodes[0].manager, id(i))
+		ofShard[shard] = append(ofShard[shard], &cefaspb.BatchWriteOp{Kind: cefaspb.BatchWriteOp_KIND_PUT, Item: eventItem(owner(i), id(i), "0")})
+		want[owner(i)][id(i)] = "0"
+	}
+	for _, all := range ofShard {
+		for ops := range slices.Chunk(all, 100) {
+			c.anywhere(t, "put", func(n *multiRaftServerNode) error {
+				_, err := n.server.BatchWriteItem(ctx, &cefaspb.BatchWriteItemRequest{Table: "events", Ops: ops})
+				return err
+			})
+		}
+	}
+	createEventViews(t, c)
+	c.anywhere(t, "create "+snapshot, func(n *multiRaftServerNode) error {
+		_, err := n.server.CreateMaterializedView(ctx, &cefaspb.CreateMaterializedViewRequest{Descriptor_: &cefaspb.MaterializedViewDescriptor{
+			Name: snapshot, BaseTable: "events", KeySchema: &cefaspb.KeySchema{Pk: "owner", Sk: "id"}, RefreshPolicy: &cefaspb.RefreshPolicy{Mode: cefaspb.RefreshPolicy_ON_DEMAND},
+		}})
+		return err
+	})
+
+	rng := rand.New(rand.NewPCG(testSeed(), 11))
+	moved, failed := 0, 0
+	for round := range testRounds(12) {
+		for range 10 {
+			i := rng.IntN(items + 50)
+			if rng.IntN(3) == 0 {
+				c.anywhere(t, "delete", func(n *multiRaftServerNode) error { return eventDeletes["DeleteItem"](n, id(i)) })
+				delete(want[owner(i)], id(i))
+			} else {
+				v := strconv.Itoa(round + 1)
+				c.put(t, eventItem(owner(i), id(i), v))
+				want[owner(i)][id(i)] = v
+			}
+		}
+		live := []string{eventsView, eventsCount, eventsIndex}[round%3]
+		type result struct {
+			failed int
+			err    error
+		}
+		refreshed := make(chan result, 2)
+		for _, view := range []string{snapshot, live} {
+			first := rng.IntN(len(c.nodes))
+			go func() {
+				var r result
+				for deadline := time.Now().Add(30 * time.Second); ; r.failed++ {
+					r.err = refresh(ctx, c.nodes[(first+r.failed)%len(c.nodes)], view)
+					if r.err == nil || !notNow(r.err) || time.Now().After(deadline) {
+						break
+					}
+					time.Sleep(5 * time.Millisecond)
+				}
+				refreshed <- r
+			}()
+		}
+		for waiting := 2; waiting > 0; {
+			time.Sleep(time.Duration(rng.IntN(30)) * time.Millisecond)
+			select {
+			case r := <-refreshed:
+				if r.err != nil {
+					t.Fatalf("round %d: refresh: %v", round, r.err)
+				}
+				failed += r.failed
+				waiting--
+			default:
+				c.moveLead(t, rng.IntN(1<<20))
+				moved++
+			}
+		}
+		for o := range want {
+			c.anywhere(t, "query "+snapshot, func(n *multiRaftServerNode) error {
+				got, err := valuesOf(n, snapshot, "", o, cefaspb.Consistency_CONSISTENCY_STRONG)
+				if err == nil && !maps.Equal(got, want[o]) {
+					err = fmt.Errorf("after refresh %d there are %d rows of %s, want %d", round, len(got), o, len(want[o]))
+				}
+				return err
+			})
+			c.derive(t, fmt.Sprintf("round %d", round), o, want[o])
+		}
+	}
+	t.Logf("the lead moved %d times during a refresh, and %d attempts failed", moved, failed)
+	if moved < 10 {
+		t.Error("the leaders changed too seldom")
+	}
+
+	rows := 0
+	for _, of := range want {
+		rows += len(of)
+	}
+	for _, node := range c.nodes {
+		for table, bounds := range map[string]func(string) ([]byte, []byte){
+			snapshot: storage.PrefixDerived, eventsView: storage.PrefixDerived, eventsIndex: storage.PrefixDerived, eventsCount: storage.PrefixAllAddends,
+		} {
+			n := storedKeys(t, node, bounds, table)
+			for deadline := time.Now().Add(5 * time.Second); n != rows && time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
+				n = storedKeys(t, node, bounds, table)
+			}
+			if n != rows {
+				t.Errorf("%s has %d rows of %s, want %d", node.id, n, table, rows)
+			}
+		}
+	}
+}
+
+// storedKeys counts the keys of a table in all stores of a node.
+func storedKeys(t *testing.T, node *multiRaftServerNode, bounds func(table string) (lower, upper []byte), table string) (keys int) {
+	t.Helper()
+	lower, upper := bounds(table)
+	for _, sh := range node.manager.Shards() {
+		it, err := sh.Storage.Iter(lower, upper)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for ok := it.First(); ok; ok = it.Next() {
+			keys++
+		}
+		_ = it.Close()
+	}
+	return keys
+}
+
 // TestDroppedViewsLeaveNothing drops the views and the index of a table that stays, and
 // then the table with new ones. No shard may keep their rows: nobody would ever find or
 // delete them.
@@ -390,18 +593,8 @@ func TestDroppedViewsLeaveNothing(t *testing.T) {
 	}
 	c.derive(t, "the inserts", "o", want)
 	stored := func(name string) (keys int) {
-		lower, upper := storage.PrefixTable(name)
 		for _, node := range c.nodes {
-			for _, sh := range node.manager.Shards() {
-				it, err := sh.Storage.Iter(lower, upper)
-				if err != nil {
-					t.Fatal(err)
-				}
-				for ok := it.First(); ok; ok = it.Next() {
-					keys++
-				}
-				_ = it.Close()
-			}
+			keys += storedKeys(t, node, storage.PrefixTable, name)
 		}
 		return keys
 	}
