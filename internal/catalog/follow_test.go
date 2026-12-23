@@ -86,7 +86,7 @@ func (n *replica) catchUp() error {
 	n.of.mu.Lock()
 	defer n.of.mu.Unlock()
 	for ; n.applied < len(n.of.log); n.applied++ {
-		if err := n.db.ApplyCommittedBatch(n.of.log[n.applied]); err != nil {
+		if err := n.db.ApplyCommittedBatch(n.of.log[n.applied], nil); err != nil {
 			return err
 		}
 	}

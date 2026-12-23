@@ -164,7 +164,7 @@ func (r *raftLogModel) commitLocked(n int) error {
 	for ; r.applied < n && r.applied < len(r.log); r.applied++ {
 		e := r.log[r.applied]
 		if !e.barrier {
-			if err := r.db.ApplyCommittedBatch(e.data); err != nil {
+			if err := r.db.ApplyCommittedBatch(e.data, nil); err != nil {
 				return err
 			}
 		}

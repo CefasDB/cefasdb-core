@@ -2,6 +2,7 @@ package replication
 
 import (
 	"bufio"
+	"bytes"
 	"encoding/binary"
 	"fmt"
 	"io"
@@ -9,6 +10,8 @@ import (
 
 	pebbledb "github.com/cockroachdb/pebble"
 	hraft "github.com/hashicorp/raft"
+
+	"github.com/CefasDb/cefasdb/internal/storage"
 )
 
 // newSnapshotStore wraps hashicorp/raft's FileSnapshotStore. retain=3
@@ -18,7 +21,11 @@ func newSnapshotStore(dir string) (hraft.SnapshotStore, error) {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return nil, fmt.Errorf("snapshot dir %s: %w", dir, err)
 	}
-	return hraft.NewFileSnapshotStore(dir, 3, os.Stderr)
+	snaps, err := hraft.NewFileSnapshotStore(dir, 3, os.Stderr)
+	if err != nil {
+		return nil, err
+	}
+	return snapshotStore{snaps}, nil
 }
 
 // Snapshot wire format (streamed into the raft SnapshotSink):
@@ -69,6 +76,9 @@ func writeSnapshot(w io.Writer, snap *pebbledb.Snapshot) error {
 	var lenBuf [4]byte
 	for ok := iter.First(); ok; ok = iter.Next() {
 		key := iter.Key()
+		if bytes.Equal(key, storage.AppliedKey) {
+			continue // of this replica
+		}
 		val := iter.Value()
 		if err := bw.WriteByte(snapshotTagEntry); err != nil {
 			return err
@@ -95,6 +105,12 @@ func writeSnapshot(w io.Writer, snap *pebbledb.Snapshot) error {
 		return err
 	}
 	return bw.Flush()
+}
+
+// emptySnapshot returns the snapshot of an empty store.
+func emptySnapshot() []byte {
+	raw := binary.BigEndian.AppendUint32([]byte(snapshotMagic), snapshotVersionV1)
+	return append(raw, snapshotTagEOF)
 }
 
 // readSnapshot drains r and applies every (k, v) pair to db. Before
@@ -156,6 +172,9 @@ func readSnapshot(r io.Reader, db *pebbledb.DB) error {
 		val := make([]byte, vlen)
 		if _, err := io.ReadFull(br, val); err != nil {
 			return fmt.Errorf("snapshot val: %w", err)
+		}
+		if bytes.Equal(key, storage.AppliedKey) {
+			continue // An earlier version sends it, if its store was once open in this one.
 		}
 		if err := batch.Set(key, val, nil); err != nil {
 			return fmt.Errorf("snapshot batch set: %w", err)

@@ -9,9 +9,12 @@ import (
 	"encoding/binary"
 	"fmt"
 	"io"
+	"sync/atomic"
 
 	pebbledb "github.com/cockroachdb/pebble"
 	hraft "github.com/hashicorp/raft"
+
+	"github.com/CefasDb/cefasdb/internal/storage"
 )
 
 // fsm is the hashicorp/raft.FSM for a cefas node. Apply replays a
@@ -31,13 +34,20 @@ type fsm struct {
 	// applyIndex tracks the most recent log index for the CDC event
 	// stamps. The raft engine hands us the log via Apply(*Log) so we
 	// pull it from there.
+
+	history history
+	out     io.Writer     // for what the operator should know
+	last    mark          // up to where the store has the log
+	seen    uint64        // the last entry from Raft, which is before last after a start
+	cuts    atomic.Uint64 // how often the log has lost its end, or may have
+	settled atomic.Uint64 // up to which of these cuts the store agrees with the log
 }
 
 // inTerm is the Extensions of a log entry that takes effect only in one term.
 func inTerm(term uint64) []byte { return binary.BigEndian.AppendUint64(nil, term) }
 
 func newFSM(pebble *pebbledb.DB, applier CommittedBatchApplier) *fsm {
-	return &fsm{pebble: pebble, applier: applier}
+	return &fsm{pebble: pebble, applier: applier, out: io.Discard}
 }
 
 // AttachPublisher wires a Publisher onto the FSM. After this call
@@ -52,8 +62,29 @@ func (f *fsm) AttachPublisher(p *Publisher) { f.publisher = p }
 //
 // Non-command entries and empty payloads are no-ops — raft's runFSM
 // already filters most of them but defensive code costs nothing.
+//
+// After a start, raft begins with entries that the store has already.
 func (f *fsm) Apply(log *hraft.Log) any {
-	if log == nil || log.Type != hraft.LogCommand || len(log.Data) == 0 {
+	if log == nil || log.Type != hraft.LogCommand {
+		return nil
+	}
+	if f.inDoubt() {
+		if apply, err := f.settle(log); err != nil {
+			fmt.Fprintf(f.out, "raft: apply entry %d: %v\n", log.Index, err)
+			return fmt.Errorf("fsm apply: %w", err)
+		} else if !apply {
+			return nil
+		}
+	}
+	f.seen = log.Index
+	if log.Index <= f.last.index {
+		return nil
+	}
+	return f.apply(log)
+}
+
+func (f *fsm) apply(log *hraft.Log) any {
+	if !forStore(log) {
 		return nil
 	}
 	if len(log.Extensions) > 0 && !bytes.Equal(log.Extensions, inTerm(log.Term)) {
@@ -63,16 +94,18 @@ func (f *fsm) Apply(log *hraft.Log) any {
 	if err != nil {
 		return fmt.Errorf("fsm apply: decode raft payload: %w", err)
 	}
+	f.last = markOf(f.history.log, log)
+	applied := f.last.encode()
 
 	if f.publisher != nil {
-		if err := applyAndPublish(f.pebble, repr, log.Index, f.publisher, f.applier); err != nil {
+		if err := applyAndPublish(f.pebble, repr, applied, log.Index, f.publisher, f.applier); err != nil {
 			return fmt.Errorf("fsm apply (cdc): %w", err)
 		}
 		return nil
 	}
 
 	if f.applier != nil {
-		if err := f.applier.ApplyCommittedBatch(repr); err != nil {
+		if err := f.applier.ApplyCommittedBatch(repr, applied); err != nil {
 			return fmt.Errorf("fsm apply: %w", err)
 		}
 		return nil
@@ -83,6 +116,9 @@ func (f *fsm) Apply(log *hraft.Log) any {
 	if err := batch.SetRepr(repr); err != nil {
 		return fmt.Errorf("fsm apply: SetRepr: %w", err)
 	}
+	if err := batch.Set(storage.AppliedKey, applied, nil); err != nil {
+		return fmt.Errorf("fsm apply: %w", err)
+	}
 	if err := batch.Commit(pebbledb.NoSync); err != nil {
 		return fmt.Errorf("fsm apply: commit: %w", err)
 	}
@@ -92,7 +128,13 @@ func (f *fsm) Apply(log *hraft.Log) any {
 // Snapshot grabs a point-in-time pebble.Snapshot. The snapshot stays
 // pinned until raft calls Persist or Release on the returned
 // FSMSnapshot.
+//
+// Raft labels it with the last entry that it has passed on. The store must not have
+// later ones.
 func (f *fsm) Snapshot() (hraft.FSMSnapshot, error) {
+	if f.inDoubt() || f.seen < f.last.index {
+		return nil, hraft.ErrNothingNewToSnapshot
+	}
 	snap := f.pebble.NewSnapshot()
 	return &fsmSnapshot{snap: snap}, nil
 }
@@ -112,6 +154,13 @@ func (f *fsm) Restore(rc io.ReadCloser) error {
 	}
 	if err := readSnapshot(rc, f.pebble); err != nil {
 		return fmt.Errorf("fsm restore: %w", err)
+	}
+	f.last, f.seen = mark{log: f.history.log}, 0
+	if snapshot, ok := snapshotOf(rc); ok {
+		f.last.index, f.last.term, f.seen = snapshot.Index, snapshot.Term, snapshot.Index
+		if err := f.pebble.Set(storage.AppliedKey, f.last.encode(), pebbledb.NoSync); err != nil {
+			return fmt.Errorf("fsm restore: %w", err)
+		}
 	}
 	if store != nil {
 		if err := store.StoreReplaced(); err != nil {

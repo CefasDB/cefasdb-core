@@ -91,11 +91,11 @@ func (l *testLeader) Replicate(repr []byte) error {
 		l.before(repr)
 	}
 	if l.also != nil {
-		if err := l.also.ApplyCommittedBatch(repr); err != nil {
+		if err := l.also.ApplyCommittedBatch(repr, nil); err != nil {
 			return err
 		}
 	}
-	err := l.db.ApplyCommittedBatch(repr)
+	err := l.db.ApplyCommittedBatch(repr, nil)
 	if n := l.entries.Add(1); err == nil && l.applied != nil {
 		l.applied(n)
 	}
@@ -979,7 +979,7 @@ func TestRebuildWhileRowsMove(t *testing.T) {
 		b := db.Batch()
 		defer b.Close()
 		requireLockTestSuccess(t, b.Set(storage.OwnershipKey, raw, nil))
-		requireLockTestSuccess(t, db.ApplyCommittedBatch(b.Repr()))
+		requireLockTestSuccess(t, db.ApplyCommittedBatch(b.Repr(), nil))
 	}
 	const events = 3 * derivedBatchRows
 	for _, kind := range []int{0, 2} { // a view with a row for each event, and one with sums

@@ -142,7 +142,7 @@ type recordingApplier struct {
 	repr []byte
 }
 
-func (r *recordingApplier) ApplyCommittedBatch(repr []byte) error {
+func (r *recordingApplier) ApplyCommittedBatch(repr, _ []byte) error {
 	r.repr = append([]byte(nil), repr...)
 	return nil
 }

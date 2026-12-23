@@ -96,16 +96,6 @@ func (c *testCluster) start(t *testing.T, node *multiRaftServerNode) {
 		}
 	}
 	c.serve(t, node)
-	if len(c.nodes) > 1 || c.path != "" {
-		return
-	}
-	// Until a node has applied its log again, what it answers can be old.
-	for _, sh := range node.manager.Shards() {
-		waitShardLeader(t, c.nodes, sh.ID)
-		if err := sh.Storage.ReadBarrierCtx(context.Background(), 10*time.Second); err != nil {
-			t.Fatal(err)
-		}
-	}
 }
 
 // stores returns the stores of a node.

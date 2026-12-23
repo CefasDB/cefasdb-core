@@ -634,7 +634,9 @@ func (d *DB) watches() []keyWatch {
 // Every replica applies every entry, whatever it owns, so that they stay the
 // same. A NotOwnerError says that the batch had rows of a partition that was
 // already on another shard: nobody reads them here.
-func (d *DB) ApplyCommittedBatch(repr []byte) error {
+//
+// applied is the new value of storage.AppliedKey, or nil.
+func (d *DB) ApplyCommittedBatch(repr, applied []byte) error {
 	if len(repr) == 0 {
 		return nil
 	}
@@ -697,6 +699,11 @@ func (d *DB) ApplyCommittedBatch(repr []byte) error {
 			}
 			if index > appliedIndex {
 				appliedIndex = index
+			}
+		}
+		if applied != nil {
+			if err := batch.Set(storage.AppliedKey, applied, nil); err != nil {
+				return fmt.Errorf("fsm apply: %w", err)
 			}
 		}
 		indexed := d.indexes.begin(repr)

@@ -140,7 +140,7 @@ func TestMemoryCopyEqualsPebble(t *testing.T) {
 			return db.BatchWriteItem(memoryTD, ops)
 		},
 		"raw batch":  func() error { return raw(nil) },
-		"raft entry": func() error { return raw(db.ApplyCommittedBatch) },
+		"raft entry": func() error { return raw(func(repr []byte) error { return db.ApplyCommittedBatch(repr, nil) }) },
 		"delete a range": func() error {
 			b := db.Batch()
 			defer b.Close()
@@ -310,7 +310,7 @@ func TestMemoryTableOnReplica(t *testing.T) {
 type twoReplicas struct{ leader, replica *DB }
 
 func (r *twoReplicas) Replicate(repr []byte) error {
-	return errors.Join(r.leader.ApplyCommittedBatch(repr), r.replica.ApplyCommittedBatch(repr))
+	return errors.Join(r.leader.ApplyCommittedBatch(repr, nil), r.replica.ApplyCommittedBatch(repr, nil))
 }
 func (r *twoReplicas) IsLeader() bool                { return true }
 func (r *twoReplicas) LeaderHTTPAddr() string        { return "" }

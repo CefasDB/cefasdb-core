@@ -930,9 +930,9 @@ func (r *mergingReplicator) Replicate(repr []byte) error {
 			_ = b.Apply(one, nil)
 			_ = one.Close()
 		}
-		err := r.db.ApplyCommittedBatch(r.first)
+		err := r.db.ApplyCommittedBatch(r.first, nil)
 		if err == nil {
-			if err = r.db.ApplyCommittedBatch(b.Repr()); err != nil {
+			if err = r.db.ApplyCommittedBatch(b.Repr(), nil); err != nil {
 				err = fmt.Errorf("fsm apply: %w", err)
 			}
 		}
@@ -964,7 +964,7 @@ func TestOnApply(t *testing.T) {
 		b := db.Batch()
 		defer b.Close()
 		requireLockTestSuccess(t, change(b))
-		requireLockTestSuccess(t, db.ApplyCommittedBatch(b.Repr()))
+		requireLockTestSuccess(t, db.ApplyCommittedBatch(b.Repr(), nil))
 	}
 	apply(func(b *pebbledb.Batch) error { return b.Set([]byte("cefas/other"), nil, nil) })
 	apply(func(b *pebbledb.Batch) error { return b.Set([]byte("cefas/watched"), []byte("1"), nil) })

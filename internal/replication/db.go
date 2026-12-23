@@ -86,7 +86,8 @@ type Config struct {
 }
 
 type CommittedBatchApplier interface {
-	ApplyCommittedBatch(repr []byte) error
+	// ApplyCommittedBatch applies a batch, and sets storage.AppliedKey to applied with it.
+	ApplyCommittedBatch(repr, applied []byte) error
 }
 
 func (c Config) heartbeat() time.Duration {
@@ -252,7 +253,12 @@ func Open(ctx context.Context, cfg Config, pdb *pebbledb.DB, raftStores ...*pebb
 		}
 	}
 	d.fsm = newFSM(pdb, cfg.CommittedApplier)
+	d.fsm.out = asWriter(logOutput)
 	d.snapshotStore = snaps
+	if d.fsm.history, err = openHistory(logs, stable, snaps, pdb); err != nil {
+		return nil, fmt.Errorf("raft log: %w", err)
+	}
+	logs.cut = func() { d.fsm.cuts.Add(1) }
 
 	t := &transport{}
 	if cfg.StreamLayer != nil {
@@ -303,6 +309,9 @@ func Open(ctx context.Context, cfg Config, pdb *pebbledb.DB, raftStores ...*pebb
 		}
 	}
 
+	if rcfg.NoSnapshotRestoreOnStart, err = d.fsm.resume(rcfg.LocalID); err != nil {
+		return nil, fmt.Errorf("resume the store: %w", err)
+	}
 	r, err := hraft.NewRaft(rcfg, d.fsm, logs, stable, snaps, t)
 	if err != nil {
 		return nil, fmt.Errorf("NewRaft: %w", err)
@@ -632,7 +641,23 @@ func (d *DB) Barrier(timeout time.Duration) error {
 	if d.raft == nil {
 		return fmt.Errorf("raft: not initialised")
 	}
+	if d.fsm.inDoubt() {
+		// The store may have to change even if no command follows. A barrier does not reach it.
+		return applyResult(d.raft.Apply(nil, timeout))
+	}
 	return mapApplyError(d.raft.Barrier(timeout).Error())
+}
+
+// canPropose returns nil on a leader whose store is what the log says. A new entry is made
+// from the store.
+func (d *DB) canPropose() error {
+	if !d.IsLeader() {
+		return ErrNotLeader
+	}
+	if d.fsm.inDoubt() {
+		return d.Barrier(d.cfg.applyTimeout())
+	}
+	return nil
 }
 
 // Replicate ships a serialized pebble.Batch through raft and waits for
@@ -644,8 +669,8 @@ func (d *DB) Barrier(timeout time.Duration) error {
 // into a single raft.Apply. Each caller still gets its own done
 // channel and an independent error.
 func (d *DB) Replicate(repr []byte) error {
-	if !d.IsLeader() {
-		return ErrNotLeader
+	if err := d.canPropose(); err != nil {
+		return err
 	}
 	if len(repr) == 0 {
 		return nil
@@ -692,8 +717,8 @@ func (d *DB) Term() uint64 {
 // has led without interruption since term. The batch gets its own log entry, and
 // no replica applies it if the entry has another term.
 func (d *DB) ReplicateInTerm(repr []byte, term uint64) error {
-	if !d.IsLeader() {
-		return ErrNotLeader
+	if err := d.canPropose(); err != nil {
+		return err
 	}
 	data, err := d.payloadEncoder.Encode(repr)
 	if err != nil {

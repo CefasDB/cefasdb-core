@@ -1,0 +1,543 @@
+package replication
+
+import (
+	"context"
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"io"
+	"maps"
+	"math/rand/v2"
+	"net"
+	"os"
+	"path/filepath"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	pebbledb "github.com/cockroachdb/pebble"
+	hraft "github.com/hashicorp/raft"
+
+	pebble "github.com/CefasDb/cefasdb/internal/storage/adapter/pebble"
+)
+
+// A crash takes the last writes that are not on the disk yet, and it takes them from the
+// store and from the log of a node one by one: each has another last write after that.
+// These tests copy the files of the two at different moments, and start again with the
+// copies.
+
+const (
+	filesOfStore     = "state"
+	filesOfLog       = "raft/store"
+	filesOfSnapshots = "raft/snapshots"
+)
+
+type testServer struct {
+	t     testing.TB
+	id    string
+	dir   string
+	addrs map[string]string
+	store *pebble.DB
+	log   *pebble.DB
+	raft  *DB
+	line  *line
+}
+
+// A line connects a server with the others, unless it is cut.
+type line struct {
+	net.Listener
+	mu    sync.Mutex
+	off   bool
+	conns []net.Conn
+}
+
+func (l *line) Accept() (net.Conn, error) {
+	conn, err := l.Listener.Accept()
+	if err == nil {
+		l.keep(conn)
+	}
+	return conn, err
+}
+
+func (l *line) Dial(to hraft.ServerAddress, timeout time.Duration) (net.Conn, error) {
+	conn, err := net.DialTimeout("tcp", string(to), timeout)
+	if err == nil {
+		l.keep(conn)
+	}
+	return conn, err
+}
+
+func (l *line) keep(conn net.Conn) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.conns = append(l.conns, conn); l.off {
+		_ = conn.Close()
+	}
+}
+
+func (l *line) cut(off bool) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.off = off
+	for _, conn := range l.conns {
+		_ = conn.Close()
+	}
+	l.conns = nil
+}
+
+func freeAddrs(t testing.TB, n int) map[string]string {
+	t.Helper()
+	addrs := map[string]string{}
+	for i := range n {
+		l, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer l.Close()
+		addrs[fmt.Sprintf("n%d", i)] = l.Addr().String()
+	}
+	return addrs
+}
+
+// start opens the files in dir. between runs before the Raft group does anything.
+func (s *testServer) start(between func()) {
+	s.t.Helper()
+	open := func(files string) *pebble.DB {
+		s.t.Helper()
+		path := filepath.Join(s.dir, files)
+		if err := os.MkdirAll(path, 0o755); err != nil {
+			s.t.Fatal(err)
+		}
+		db, err := pebble.Open(pebble.Options{Path: path})
+		if err != nil {
+			s.t.Fatal(err)
+		}
+		return db
+	}
+	s.store, s.log = open(filesOfStore), open(filesOfLog)
+	if between != nil {
+		between()
+	}
+	listener, err := net.Listen("tcp", s.addrs[s.id])
+	if err != nil {
+		s.t.Fatal(err)
+	}
+	s.line = &line{Listener: listener}
+	raft, err := Open(context.Background(), Config{
+		Path: filepath.Join(s.dir, "raft"), SelfID: s.id, BindAddr: s.addrs[s.id], StreamLayer: s.line, PeerAddrs: s.addrs, Bootstrap: true,
+		CommittedApplier: s.store, HeartbeatMS: 60, ElectionMS: 60, LeaderLeaseMS: 50, CommitMS: 5, LogOutput: io.Discard,
+	}, s.store.Raw(), s.log.Raw())
+	if err != nil {
+		s.t.Fatal(err)
+	}
+	s.raft = raft
+	s.store.AttachReplicator(raft)
+}
+
+func (s *testServer) stop() {
+	s.t.Helper()
+	if err := errors.Join(s.raft.Close(), s.log.Close(), s.store.Close()); err != nil {
+		s.t.Fatal(err)
+	}
+}
+
+// copyFiles copies some files of the server as they are now.
+func (s *testServer) copyFiles(files, to string) {
+	s.t.Helper()
+	to = filepath.Join(to, files)
+	err := os.MkdirAll(filepath.Dir(to), 0o755)
+	switch files {
+	case filesOfStore:
+		err = errors.Join(err, s.store.Raw().Checkpoint(to, pebbledb.WithFlushedWAL()))
+	case filesOfLog:
+		err = errors.Join(err, s.log.Raw().Checkpoint(to, pebbledb.WithFlushedWAL()))
+	default:
+		err = errors.Join(err, os.CopyFS(to, os.DirFS(filepath.Join(s.dir, files))))
+	}
+	if err != nil {
+		s.t.Fatal(err)
+	}
+}
+
+// The writes of the tests have numbers. Each gives a row its number, and moves the entry
+// that the row has in an index. What the entry was comes from the store, so a store that
+// is not what its log says does not get right again.
+const testRows = "cefas/test/"
+
+func (s *testServer) write(n uint64) error {
+	term, err := s.store.LeadTerm()
+	if err != nil {
+		return err
+	}
+	row, value := fmt.Sprintf("row/%d", n*n%23), binary.BigEndian.AppendUint64(nil, n)
+	b := s.store.Batch()
+	defer b.Close()
+	old, err := s.store.Get([]byte(testRows + row))
+	if err == nil {
+		err = b.Delete(testIndexKey(binary.BigEndian.Uint64(old), row), nil)
+	} else if errors.Is(err, pebble.ErrNotFound) {
+		err = nil
+	}
+	if err := errors.Join(err, b.Set([]byte(testRows+row), value, nil), b.Set(testIndexKey(n, row), value, nil), b.Set([]byte(testRows+"last"), value, nil)); err != nil {
+		return err
+	}
+	return s.store.CommitInTerm(b, term)
+}
+
+func testIndexKey(n uint64, row string) []byte {
+	return fmt.Appendf(nil, "%sindex/%06d/%s", testRows, n, row)
+}
+
+func (s *testServer) contents() map[string]uint64 { return testContents(s.t, s.store.Raw()) }
+
+func testContents(t testing.TB, db *pebbledb.DB) map[string]uint64 {
+	t.Helper()
+	it, err := db.NewIter(&pebbledb.IterOptions{LowerBound: []byte(testRows), UpperBound: []byte("cefas/test0")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer it.Close()
+	all := map[string]uint64{}
+	for ok := it.First(); ok; ok = it.Next() {
+		all[strings.TrimPrefix(string(it.Key()), testRows)] = binary.BigEndian.Uint64(it.Value())
+	}
+	if err := it.Error(); err != nil {
+		t.Fatal(err)
+	}
+	return all
+}
+
+// checkTestRows fails if some row and its entry in the index do not agree.
+func checkTestRows(t testing.TB, what string, all map[string]uint64) {
+	t.Helper()
+	rows := 0
+	for key, n := range all {
+		if row, ok := strings.CutPrefix(key, "row/"); ok {
+			rows++
+			if entry := strings.TrimPrefix(string(testIndexKey(n, "row/"+row)), testRows); all[entry] != n {
+				t.Errorf("%s: %s has version %d, and no entry in the index", what, key, n)
+			}
+		}
+	}
+	if entries := len(all) - rows - 1; len(all) > 0 && entries != rows {
+		t.Errorf("%s: %d rows, and %d entries in the index", what, rows, entries)
+	}
+}
+
+func (s *testServer) lastWrite() uint64 {
+	raw, err := s.store.Get([]byte(testRows + "last"))
+	if errors.Is(err, pebble.ErrNotFound) {
+		return 0
+	}
+	if err != nil {
+		s.t.Fatal(err)
+	}
+	return binary.BigEndian.Uint64(raw)
+}
+
+func (s *testServer) takeSnapshot() {
+	if err := s.raft.raft.Snapshot().Error(); err != nil {
+		s.t.Errorf("snapshot on %s: %v", s.id, err)
+	}
+}
+
+func crashSeeds(t testing.TB, normal int) []uint64 {
+	t.Helper()
+	if raw := os.Getenv("CEFAS_TEST_SEED"); raw != "" {
+		seed, err := strconv.ParseUint(raw, 10, 64)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return []uint64{seed}
+	}
+	seeds := make([]uint64, normal)
+	for i := range seeds {
+		seeds[i] = uint64(i)
+	}
+	return seeds
+}
+
+// TestKilledServer kills a server without other voters again and again. It must go on with
+// every write that its store or its log still has, and never show an older state, not even
+// while it starts.
+func TestKilledServer(t *testing.T) {
+	for _, seed := range crashSeeds(t, 8) {
+		t.Run(fmt.Sprint(seed), func(t *testing.T) {
+			t.Parallel()
+			rng := rand.New(rand.NewPCG(seed, 1))
+			s := &testServer{t: t, id: "n0", dir: t.TempDir(), addrs: freeAddrs(t, 1)}
+			var stored, last uint64 // up to which write the store and the server are
+			for life := range 12 {
+				what := fmt.Sprintf("life %d", life)
+				started, watched := make(chan struct{}), make(chan uint64)
+				s.start(func() {
+					if got := s.lastWrite(); got != stored {
+						t.Fatalf("%s: the store has %d writes, want %d", what, got, stored)
+					}
+					go func() {
+						least := stored
+						for {
+							least = min(least, s.lastWrite())
+							select {
+							case <-started:
+								watched <- least
+								return
+							default:
+							}
+						}
+					}()
+				})
+				err := waitUntil(func() error { return s.raft.Barrier(time.Second) })
+				close(started)
+				if least := <-watched; err != nil || least < stored {
+					t.Fatalf("%s: a server with %d writes went back to %d while it started (%v)", what, stored, least, err)
+				}
+				got := s.contents()
+				checkTestRows(t, what, got)
+				if got["last"] != last || t.Failed() {
+					t.Fatalf("%s: %d writes, want %d", what, got["last"], last)
+				}
+
+				killed, first := t.TempDir(), last
+				stored = first + rng.Uint64N(60)
+				logged := first + rng.Uint64N(60)
+				snapshot := first + 1 + rng.Uint64N(120) // if there are so many
+				for last = max(stored, logged); ; first++ {
+					if first == snapshot && first <= stored {
+						s.takeSnapshot()
+					}
+					if first == stored {
+						s.copyFiles(filesOfStore, killed)
+					}
+					if first == logged {
+						s.copyFiles(filesOfLog, killed)
+					}
+					if first == last {
+						break
+					}
+					if err := s.write(first + 1); err != nil {
+						t.Fatal(err)
+					}
+				}
+				s.copyFiles(filesOfSnapshots, killed)
+				s.stop()
+				s.dir = killed
+			}
+		})
+	}
+}
+
+// TestFirstWriteOfALeader: what a write is made of can come from the store, so that must be
+// what the log says before the write gets there.
+func TestFirstWriteOfALeader(t *testing.T) {
+	for name, replicate := range map[string]func(*DB, []byte) error{
+		"any term": (*DB).Replicate,
+		"one term": func(d *DB, repr []byte) error { return d.ReplicateInTerm(repr, d.Term()) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			s := &testServer{t: t, id: "n0", dir: t.TempDir(), addrs: freeAddrs(t, 1)}
+			s.start(nil)
+			defer s.stop()
+			b := s.store.Batch()
+			defer b.Close()
+			if err := b.Set([]byte(testRows+"row"), make([]byte, 8), nil); err != nil {
+				t.Fatal(err)
+			}
+			if err := waitUntil(func() error {
+				// The leader has begun its term once its own first entry is there.
+				if r := s.raft.raft; !s.raft.IsLeader() || r.LastIndex() < 2 || r.AppliedIndex() < r.LastIndex() {
+					return ErrNotLeader
+				}
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			for _, want := range []uint64{2, 1} { // entries of the log
+				before := s.raft.raft.LastIndex()
+				if err := replicate(s.raft, b.Repr()); err != nil {
+					t.Fatal(err)
+				}
+				if got := s.raft.raft.LastIndex() - before; got != want {
+					t.Errorf("a write takes %d entries, want %d", got, want)
+				}
+			}
+		})
+	}
+}
+
+func waitUntil(done func() error) error {
+	for deadline := time.Now().Add(30 * time.Second); ; time.Sleep(5 * time.Millisecond) {
+		if err := done(); err == nil || time.Now().After(deadline) {
+			return err
+		}
+	}
+}
+
+// TestKilledVoters kills some of three voters, or all. A write must survive if a majority
+// of the logs still has it. Afterwards, all the stores must be the same, also those that
+// have applied writes that are lost. A voter that goes on alone does not always reach the
+// others at once: then they decide without it what is lost. Half of the clusters keep only
+// the end of the log after a snapshot, so a voter that was away gets the snapshot of another
+// one.
+func TestKilledVoters(t *testing.T) {
+	for _, seed := range crashSeeds(t, 6) {
+		t.Run(fmt.Sprint(seed), func(t *testing.T) {
+			t.Parallel()
+			rng := rand.New(rand.NewPCG(seed, 3))
+			addrs := freeAddrs(t, 3)
+			all := make([]*testServer, len(addrs))
+			short := seed%2 == 1
+			start := func(s *testServer) {
+				t.Helper()
+				s.start(nil)
+				if short {
+					cfg := s.raft.raft.ReloadableConfig()
+					cfg.TrailingLogs = 100 // more than a crash takes: Raft relies on that
+					if err := s.raft.raft.ReloadConfig(cfg); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			for i := range all {
+				all[i] = &testServer{t: t, id: fmt.Sprintf("n%d", i), dir: t.TempDir(), addrs: addrs}
+				start(all[i])
+			}
+			defer func() {
+				for _, s := range all {
+					s.stop()
+				}
+			}()
+			n, sure := uint64(0), uint64(0)
+			write := func(what string) {
+				t.Helper()
+				n++
+				if err := waitUntil(func() error {
+					err := errors.New("no leader")
+					for _, s := range all {
+						if s.raft != nil && s.raft.IsLeader() {
+							if sure > 0 { // the first write since the crash
+								if _, err := s.store.LeadTerm(); err != nil {
+									return err
+								}
+								if got := s.lastWrite(); got < sure {
+									t.Fatalf("%s: %s leads with %d writes, but a majority has %d", what, s.id, got, sure)
+								}
+								sure = 0
+							}
+							err = s.write(n)
+						}
+					}
+					return err
+				}); err != nil {
+					t.Fatalf("%s: write %d: %v", what, n, err)
+				}
+			}
+			has := func(s *testServer, what string, n uint64) {
+				t.Helper()
+				if err := waitUntil(func() error {
+					if got := s.lastWrite(); got != n {
+						return fmt.Errorf("it has write %d", got)
+					}
+					return nil
+				}); err != nil {
+					t.Fatalf("%s: %s never gets write %d: %v", what, s.id, n, err)
+				}
+			}
+			for life := range 8 {
+				what := fmt.Sprintf("life %d", life)
+				// More writes than a crash takes, so that every index of the log is used again.
+				const writes = 90
+				first := n
+				killed := all[:0:0]
+				for _, i := range rng.Perm(len(all))[:1+rng.IntN(len(all))] {
+					killed = append(killed, all[i])
+				}
+				type moment struct {
+					s     *testServer
+					files string
+				}
+				moments, dirs := map[uint64][]moment{}, map[*testServer]string{}
+				logs := []uint64{} // the last write of each log
+				for range len(all) - len(killed) {
+					logs = append(logs, first+writes)
+				}
+				for _, s := range killed {
+					dirs[s] = t.TempDir()
+					at := first + writes - rng.Uint64N(60)
+					moments[at] = append(moments[at], moment{s, filesOfLog})
+					logs = append(logs, at)
+					at = first + writes - rng.Uint64N(60)
+					moments[at] = append(moments[at], moment{s, filesOfStore})
+				}
+				slices.Sort(logs)
+				snapshot := first + 1 + rng.Uint64N(2*writes) // if there are so many
+				if short {
+					// Without the log before it, a snapshot must not have writes that the logs lose.
+					snapshot = first + 1 + rng.Uint64N(writes-60)
+				}
+				for n < first+writes {
+					write(what)
+					for _, m := range moments[n] {
+						has(m.s, what, n)
+						m.s.copyFiles(m.files, dirs[m.s])
+					}
+					if n == snapshot {
+						s := all[rng.IntN(len(all))]
+						has(s, what, n)
+						s.takeSnapshot()
+					}
+				}
+				for _, s := range all {
+					has(s, what, n)
+					checkTestRows(t, what+" on "+s.id, s.contents())
+					if got, want := s.contents(), all[0].contents(); !maps.Equal(got, want) {
+						t.Errorf("%s: %s and %s are not the same", what, s.id, all[0].id)
+					}
+				}
+				if t.Failed() {
+					return
+				}
+
+				for _, s := range killed {
+					s.copyFiles(filesOfSnapshots, dirs[s])
+					s.stop()
+					s.raft = nil
+				}
+				if sure = logs[1]; len(killed) == 1 && rng.IntN(2) == 0 {
+					more := 1 + rng.IntN(20) // the others go on
+					if short {
+						more += 100
+					}
+					for range more {
+						write(what)
+					}
+					for _, s := range all {
+						if s.raft != nil {
+							has(s, what, n)
+							s.takeSnapshot()
+						}
+					}
+					sure = n
+				}
+				var away *testServer
+				if len(killed) == 2 && rng.IntN(2) == 0 {
+					away = all[slices.IndexFunc(all, func(s *testServer) bool { return !slices.Contains(killed, s) })]
+					away.line.cut(true)
+				}
+				for _, s := range killed {
+					s.dir = dirs[s]
+					start(s)
+				}
+				if away != nil {
+					for range 1 + rng.IntN(40) {
+						write(what + ", without " + away.id)
+					}
+					away.line.cut(false)
+				}
+			}
+		})
+	}
+}

@@ -88,7 +88,7 @@ func (r *jitterReplicator) Replicate(raw []byte) error {
 	delay := time.Duration(r.rng.Intn(1500)) * time.Microsecond
 	r.mu.Unlock()
 	time.Sleep(delay)
-	return r.db.ApplyCommittedBatch(raw)
+	return r.db.ApplyCommittedBatch(raw, nil)
 }
 
 // TestNativeStreamConcurrentCursorsNeverSkipAllocatedUncommitted runs
@@ -308,7 +308,7 @@ func (b *slowBarrier) Barrier(timeout time.Duration) error {
 		return errors.New("timed out enqueuing operation")
 	}
 }
-func (b *slowBarrier) Replicate(raw []byte) error { return b.db.ApplyCommittedBatch(raw) }
+func (b *slowBarrier) Replicate(raw []byte) error { return b.db.ApplyCommittedBatch(raw, nil) }
 
 func TestNativeStreamReadHonoursContextWhileBarrierIsSlow(t *testing.T) {
 	db, td := nativeStreamDB(t)

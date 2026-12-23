@@ -57,6 +57,10 @@ var ChangeCounterKey = []byte(pAdmin + "change/counter")
 // OwnershipKey has the record of the partitions that a shard's store owns.
 var OwnershipKey = []byte(pInternal + "ownership")
 
+// AppliedKey says up to which entry of its Raft log a store has the writes. It belongs to
+// one replica: snapshots do not have it.
+var AppliedKey = []byte(pInternal + "applied")
+
 func KeyChangeLog(index uint64) []byte {
 	base := []byte(pChangeLog)
 	var b [8]byte

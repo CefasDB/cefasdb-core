@@ -25,6 +25,7 @@ type logStore struct {
 	stats  *writestats.Recorder
 	pebble *pebbledb.DB
 	write  *pebbledb.WriteOptions
+	cut    func() // runs after the log has lost its end
 }
 
 var (
@@ -179,5 +180,15 @@ func (s *logStore) DeleteRange(min, max uint64) error {
 			break
 		}
 	}
-	return s.pebble.DeleteRange(logKey(min), endNext, s.write)
+	last, err := s.LastIndex()
+	if err != nil {
+		return err
+	}
+	if err := s.pebble.DeleteRange(logKey(min), endNext, s.write); err != nil {
+		return err
+	}
+	if s.cut != nil && max >= last {
+		s.cut()
+	}
+	return nil
 }

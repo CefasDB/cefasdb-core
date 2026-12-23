@@ -33,7 +33,7 @@ func (r *recordingReplicator) Replicate(raw []byte) error {
 	if r.failAt > 0 && n == r.failAt {
 		return errors.New("fixture commit failure")
 	}
-	return r.db.ApplyCommittedBatch(raw)
+	return r.db.ApplyCommittedBatch(raw, nil)
 }
 
 func (r *recordingReplicator) commits() []int {
