@@ -1,6 +1,7 @@
 package catalog_test
 
 import (
+	"errors"
 	"encoding/json"
 	"fmt"
 	"maps"
@@ -198,6 +199,36 @@ var ddl = map[string]func(c *catalog.Catalog, name, base string, n int) error{
 		return err
 	},
 	"drop service level": func(c *catalog.Catalog, name, _ string, _ int) error { return c.DropServiceLevel(name) },
+}
+
+// TestFollowerDoesNotJudge: a follower may not know yet what the last change did, so it
+// must not say that a name is taken or unknown, only that it does not lead.
+func TestFollowerDoesNotJudge(t *testing.T) {
+	r := openReplicas(t, 2)
+	leader, follower := r.nodes[0], r.nodes[1]
+	for _, exist := range []bool{false, true} {
+		if exist {
+			for _, one := range [][2]string{{"create table", "a"}, {"create view", "v"}, {"create global index", "w"}, {"create service level", "a"}} {
+				if err := ddl[one[0]](leader.cat, one[1], "a", 1); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := follower.catchUp(); err != nil {
+				t.Fatal(err)
+			}
+		}
+		for kind, change := range ddl {
+			name := "a"
+			if strings.HasSuffix(kind, "view") {
+				name = "v"
+			} else if strings.HasSuffix(kind, "index") {
+				name = "w"
+			}
+			if err := change(follower.cat, name, "a", 1); !errors.Is(err, pebble.ErrNotLeader) {
+				t.Errorf("%s on a follower (its name exists: %v): error %v, want %v", kind, exist, err, pebble.ErrNotLeader)
+			}
+		}
+	}
 }
 
 // everything is all that a catalog answers. A stream gets its name from the clock, so

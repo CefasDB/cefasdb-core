@@ -149,14 +149,19 @@ func (d *DB) rmwReadBarrier() error {
 // row it replaces. A new leader may still have to apply what earlier leaders
 // committed; after that, every write of its term goes through this node, which
 // applies it before it confirms it. So one barrier per term is enough: if another
-// node leads by the time of the commit, the commit fails.
+// node leads by the time of the commit, the commit fails. On a node that does not
+// lead it is a NotLeaderError at once: what such a node reads can be old, and would
+// give the write another error than that of its commit.
 func (d *DB) LeaderRead() error {
 	raft, ok := d.repl.(interface{ Term() uint64 })
 	if !ok {
 		return nil
 	}
 	term := raft.Term()
-	if term == d.readTerm.Load() || !d.repl.IsLeader() {
+	if !d.repl.IsLeader() {
+		return &NotLeaderError{LeaderURL: d.repl.LeaderHTTPAddr()}
+	}
+	if term == d.readTerm.Load() {
 		return nil
 	}
 	if err := d.ReadBarrier(5 * time.Second); err != nil {
