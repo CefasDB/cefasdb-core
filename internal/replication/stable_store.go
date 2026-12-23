@@ -14,6 +14,11 @@ import (
 //
 // Per the StableStore docstring (raft@v1.7.3/stable.go:16-17), missing
 // keys return zero values — not errors.
+//
+// A vote always waits for the disk, also without Config.QuorumSync. Otherwise a crash of a
+// majority could take the last term from them, and they would use it again. Raft tells two
+// entries of the log apart only by index and term, so a voter that still has an entry of
+// the first time would keep it for good, and never take the one that the others have.
 type stableStore struct {
 	pebble *pebbledb.DB
 	write  *pebbledb.WriteOptions
@@ -32,8 +37,10 @@ func stableKey(key []byte) []byte {
 	return out
 }
 
+// Set ends a vote: Raft gives the candidate to Set after the term to SetUint64. What is on
+// the disk keeps there what was written before it.
 func (s *stableStore) Set(key, val []byte) error {
-	return s.pebble.Set(stableKey(key), val, s.write)
+	return s.pebble.Set(stableKey(key), val, pebbledb.Sync)
 }
 
 func (s *stableStore) Get(key []byte) ([]byte, error) {
@@ -51,9 +58,7 @@ func (s *stableStore) Get(key []byte) ([]byte, error) {
 }
 
 func (s *stableStore) SetUint64(key []byte, val uint64) error {
-	var buf [8]byte
-	binary.BigEndian.PutUint64(buf[:], val)
-	return s.Set(key, buf[:])
+	return s.pebble.Set(stableKey(key), binary.BigEndian.AppendUint64(nil, val), s.write)
 }
 
 func (s *stableStore) GetUint64(key []byte) (uint64, error) {

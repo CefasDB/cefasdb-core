@@ -114,7 +114,7 @@ func main() {
 		streamRetentionCleanupBatch = flag.Int("storage-stream-retention-cleanup-batch-size", 0, "Maximum expired CDC records removed per cleanup tick. 0 inherits config/default.")
 		storageChangeLogMode        = flag.String("storage-changelog-mode", "", "Physical changelog mode: always, streams-only, or off. Empty inherits config/default.")
 		storageAdaptiveMode         = flag.Bool("storage-adaptive-mode", false, "Enable workload-mode adaptive tuner (read/write ratio observer adjusts commitLoop merge cap and retention interval). Off by default.")
-		raftQuorumSync              = flag.Bool("raft-quorum-sync", false, "Sync Raft log and vote writes on each voter")
+		raftQuorumSync              = flag.Bool("raft-quorum-sync", false, "Sync all Raft log writes on each voter (votes are always synced)")
 		raftWindow                  = flag.Int("raft-apply-window", 1, "In-flight proposals (2..4 need -raft-quorum-sync)")
 		writePathMetrics            = flag.Bool("write-path-metrics", false, "Export write stage timings on /metrics")
 		storageKeyLocks             = flag.Bool("storage-key-locks", false, "Use experimental per-key Pebble locks")

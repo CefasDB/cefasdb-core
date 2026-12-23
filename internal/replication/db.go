@@ -25,7 +25,8 @@ import (
 // from the current leader.
 type Config struct {
 	// QuorumSync waits for the WAL on each voter before acknowledging a
-	// log, term or vote update. Zero preserves the existing storage profile.
+	// log entry. Zero preserves the existing storage profile: only votes, and
+	// what other shards rely on, wait for it.
 	QuorumSync bool
 	// WriteStats enables optional timers shared by the server's groups.
 	WriteStats *writestats.Recorder
@@ -243,13 +244,11 @@ func Open(ctx context.Context, cfg Config, pdb *pebbledb.DB, raftStores ...*pebb
 	if err != nil {
 		return nil, fmt.Errorf("snapshot store: %w", err)
 	}
-	if cfg.QuorumSync {
-		// HashiCorp creates snapshots/snapshots under the group root.
-		// Publish newly created stores before any voter can reply.
-		for _, path := range []string{cfg.Path + "/snapshots", cfg.Path} {
-			if err := syncStoreDir(vfs.Default, path); err != nil {
-				return nil, fmt.Errorf("sync store directory %s: %w", path, err)
-			}
+	// HashiCorp creates snapshots/snapshots under the group root.
+	// Publish newly created stores before any voter can reply.
+	for _, path := range []string{cfg.Path + "/snapshots", cfg.Path} {
+		if err := syncStoreDir(vfs.Default, path); err != nil {
+			return nil, fmt.Errorf("sync store directory %s: %w", path, err)
 		}
 	}
 	d.fsm = newFSM(pdb, cfg.CommittedApplier)

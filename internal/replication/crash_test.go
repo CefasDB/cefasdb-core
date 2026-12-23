@@ -19,6 +19,7 @@ import (
 	"time"
 
 	pebbledb "github.com/cockroachdb/pebble"
+	"github.com/cockroachdb/pebble/vfs"
 	hraft "github.com/hashicorp/raft"
 
 	pebble "github.com/CefasDb/cefasdb/internal/storage/adapter/pebble"
@@ -40,11 +41,19 @@ type testServer struct {
 	id    string
 	dir   string
 	addrs map[string]string
+	disk  *vfs.MemFS // for the log, if not in dir
 	store *pebble.DB
-	log   *pebble.DB
-	raft  *DB
-	line  *line
+	log   interface {
+		Raw() *pebbledb.DB
+		Close() error
+	}
+	raft *DB
+	line *line
 }
+
+type rawStore struct{ *pebbledb.DB }
+
+func (s rawStore) Raw() *pebbledb.DB { return s.DB }
 
 // A line connects a server with the others, unless it is cut.
 type line struct {
@@ -117,7 +126,19 @@ func (s *testServer) start(between func()) {
 		}
 		return db
 	}
-	s.store, s.log = open(filesOfStore), open(filesOfLog)
+	s.store = open(filesOfStore)
+	if s.disk == nil {
+		s.log = open(filesOfLog)
+	} else {
+		log, err := pebbledb.Open("log", &pebbledb.Options{FS: s.disk})
+		if err == nil {
+			err = syncStoreDir(s.disk, "")
+		}
+		if err != nil {
+			s.t.Fatal(err)
+		}
+		s.log = rawStore{log}
+	}
 	if between != nil {
 		between()
 	}
@@ -373,6 +394,112 @@ func waitUntil(done func() error) error {
 		if err := done(); err == nil || time.Now().After(deadline) {
 			return err
 		}
+	}
+}
+
+// TestTermIsUsedOnce crashes two of three voters. They lose the last term, but for their
+// votes, and go on without the third. That one still has entries of the lost term. It would
+// keep them, and never get those of the others, if they used the same term again: Raft
+// compares the terms of two entries, not what is in them.
+func TestTermIsUsedOnce(t *testing.T) {
+	for _, stops := range []bool{true, false} {
+		t.Run(fmt.Sprintf("the third stops %v", stops), func(t *testing.T) {
+			t.Parallel()
+			addrs := freeAddrs(t, 3)
+			all := make([]*testServer, len(addrs))
+			for i := range all {
+				all[i] = &testServer{t: t, id: fmt.Sprintf("n%d", i), dir: t.TempDir(), addrs: addrs, disk: vfs.NewStrictMem()}
+				all[i].start(nil)
+			}
+			defer func() {
+				for _, s := range all {
+					s.stop()
+				}
+			}()
+			n := uint64(0)
+			write := func(servers []*testServer, count int) {
+				t.Helper()
+				for range count {
+					n++
+					if err := waitUntil(func() error {
+						for _, s := range servers {
+							if s.raft.IsLeader() {
+								return s.write(n)
+							}
+						}
+						return ErrNotLeader
+					}); err != nil {
+						t.Fatalf("write %d: %v", n, err)
+					}
+				}
+				for _, s := range servers {
+					if err := waitUntil(func() error {
+						if got := s.lastWrite(); got != n {
+							return fmt.Errorf("it has write %d", got)
+						}
+						return nil
+					}); err != nil {
+						t.Fatalf("%s never gets write %d: %v", s.id, n, err)
+					}
+				}
+			}
+			toDisk := func(servers ...*testServer) {
+				t.Helper()
+				for _, s := range servers {
+					if err := s.log.Raw().Flush(); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			two, third := all[:2], all[2]
+			for round := range 4 {
+				write(all, 5)
+				toDisk(all...)
+				before := third.raft.Term()
+				for _, s := range all {
+					if s.raft.IsLeader() {
+						if err := s.raft.raft.LeadershipTransfer().Error(); err != nil {
+							t.Fatal(err)
+						}
+						break
+					}
+				}
+				write(all, 10)
+				if third.raft.Term() == before {
+					t.Fatal("there is no new term")
+				}
+				toDisk(third)
+
+				third.line.cut(true)
+				for _, s := range two {
+					s.disk.SetIgnoreSyncs(true)
+				}
+				for _, s := range two {
+					s.stop()
+					s.disk.ResetToSyncedState()
+					s.disk.SetIgnoreSyncs(false)
+				}
+				if stops {
+					third.stop()
+				}
+				for _, s := range two {
+					s.start(nil)
+				}
+				write(two, 20) // so many that the third gets some that Raft did not apply there yet
+				if stops {
+					third.start(nil)
+				} else {
+					third.line.cut(false)
+				}
+				write(all, 1)
+				for _, s := range all {
+					checkTestRows(t, fmt.Sprintf("round %d: %s", round, s.id), s.contents())
+					if got, want := s.contents(), all[0].contents(); !maps.Equal(got, want) {
+						t.Fatalf("round %d: %s and %s are not the same", round, s.id, all[0].id)
+					}
+				}
+			}
+		})
 	}
 }
 

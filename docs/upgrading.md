@@ -143,8 +143,8 @@ not an empty list.
 - **What a crash can lose.** `storage.fsyncOnCommit` (`-fsync`) protects confirmed
   writes on a server without Raft. With Raft only `-raft-quorum-sync` does; without it,
   a crash of all replicas of a shard at the same time can lose the last ones. That
-  is as before. New: changes of tables, views, indexes and the placement, and
-  each step of a split, always wait for the disk. After a crash that took the
+  is as before. New: votes, changes of tables, views, indexes and the placement, and
+  each step of a split always wait for the disk. After a crash that took the
   end of the log, a shard with one replica keeps what its store has, and says so
   in the log of the server.
 - **Splits and range moves** no longer need the writes to stop, and can be tried
