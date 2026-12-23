@@ -88,8 +88,9 @@ func (sh *Shard) member() bool {
 	return sh.IsLocalVoter || sh.IsLocalNonVoter || len(sh.Voters)+len(sh.NonVoters) == 0
 }
 
-// HasReplica reports whether this node can read the shard from its own store.
-func (sh *Shard) HasReplica() bool { return sh.Storage != nil && sh.member() }
+// HasReplica reports whether this node can read the shard from its own store. A node
+// that left the group may never see the placement that says so.
+func (sh *Shard) HasReplica() bool { return sh.Storage != nil && sh.member() && !sh.Raft.Removed() }
 
 // ready returns an error if the replica on this node, if any, does not have the
 // rows yet that the shard took over from another one.

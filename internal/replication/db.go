@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net"
 	"os"
+	"slices"
 	"time"
 
 	pebbledb "github.com/cockroachdb/pebble"
@@ -409,6 +410,19 @@ func (d *DB) LeaderInfo() (id, addr string) {
 	}
 	rawAddr, rawID := d.raft.LeaderWithID()
 	return string(rawID), string(rawAddr)
+}
+
+// Removed reports whether the leader took this node out of the group, so that it
+// gets no more writes. The node still knows its last leader for a short while.
+func (d *DB) Removed() bool {
+	if d == nil || d.raft == nil {
+		return false
+	}
+	if id, _ := d.LeaderInfo(); id != "" {
+		return false
+	}
+	servers := d.raft.GetConfiguration().Configuration().Servers
+	return len(servers) > 0 && !slices.ContainsFunc(servers, func(s hraft.Server) bool { return string(s.ID) == d.cfg.SelfID })
 }
 
 // AttachPublisher wires a CDC Publisher onto the FSM. After this

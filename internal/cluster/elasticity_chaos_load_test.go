@@ -294,51 +294,55 @@ func runRangeMoveChaosScenario(t *testing.T, bucket, phaseName string, crashPhas
 	return report
 }
 
+// runDrainLoadScenario takes a node out of a cluster of three while clients write.
 func runDrainLoadScenario(t *testing.T, bucket string) elasticityScenarioReport {
 	t.Helper()
-	ctx := context.Background()
-	root := t.TempDir()
 	td := elasticityChaosTableDescriptor()
-	writeDrainPlacement(t, root)
-	mgr := openElasticityManager(t, root, 1)
-	defer mgr.Close()
-	createElasticityTable(t, mgr, td)
+	c := openRaftNodes(t, 3, 1, 0)
+	c.lead(t, 0, 0)
+	leader, drained := c.nodes[0], c.nodes[1]
+	createElasticityTable(t, leader, td)
 
 	rec := &elasticityRecorder{}
-	stop := startElasticityWriteLoad(t, mgr, td, nil, bucket, rec)
+	stop := startElasticityWriteLoad(t, leader, td, nil, bucket, rec)
 	waitForElasticityWrites(t, rec, 32)
 
-	plan, err := mgr.PlanPlacement(placement.PlacementPlanRequest{
+	plan, err := leader.PlanPlacement(placement.PlacementPlanRequest{
 		Operation:   placement.PlacementOperationDrain,
 		NodeID:      "n1",
 		TargetNodes: []string{"n2"},
-		MinVoters:   1,
+		MinVoters:   2,
 	})
 	if err != nil {
 		stop()
 		t.Fatalf("plan drain: %v", err)
 	}
-	localPlan := plan
-	localPlan.Steps = nil // local no-Raft harness applies the drain metadata without external peers.
-	if _, err := mgr.ApplyPlacement(ctx, placement.PlacementApplyRequest{
-		Plan:          localPlan,
+	if _, err := leader.ApplyPlacement(context.Background(), placement.PlacementApplyRequest{
+		Plan:          plan,
 		ExpectedEpoch: plan.BeforeEpoch,
 	}); err != nil {
 		stop()
-		t.Fatalf("apply drain metadata: %v", err)
+		t.Fatalf("apply drain: %v", err)
 	}
-	waitForElasticityWrites(t, rec, 96)
+	waitForElasticityWrites(t, rec, len(rec.successes())+64)
 	stop()
 
-	cat := mgr.Placement()
+	cat := leader.Placement()
 	if cat.Nodes["n1"].State != placement.NodeStateDraining {
 		t.Fatalf("n1 state = %s, want draining", cat.Nodes["n1"].State)
 	}
-	if slices.Contains(cat.Shards[0].Voters, "n1") || !slices.Contains(cat.Shards[0].Voters, "n2") {
-		t.Fatalf("drain voters = %v, want n1 removed and n2 present", cat.Shards[0].Voters)
+	if voters := cat.Shards[0].Voters; !slices.Equal(voters, []string{"n0", "n2"}) {
+		t.Fatalf("drain voters = %v, want n0 and n2", voters)
 	}
+	eventually(t, "the drained node refuses to read its old rows", func() error {
+		err := drained.Route(context.Background(), []byte("any"), func(*Shard) error { return nil })
+		if errors.Is(err, ErrNoLocalReplica) {
+			return nil
+		}
+		return fmt.Errorf("error %v", err)
+	})
 
-	return buildElasticityScenarioReport(t, mgr, td, bucket, rec, plan.BeforeEpoch, mgr.RoutingEpoch(), "metadata_apply")
+	return buildElasticityScenarioReport(t, leader, td, bucket, rec, plan.BeforeEpoch, leader.RoutingEpoch(), "metadata_apply")
 }
 
 func openElasticityManager(t *testing.T, root string, shards int) *Manager {
@@ -382,17 +386,6 @@ func elasticityChaosTableDescriptor() types.TableDescriptor {
 			},
 			Projection: types.IndexProjection{Mode: "ALL"},
 		}},
-	}
-}
-
-func writeDrainPlacement(t *testing.T, root string) {
-	t.Helper()
-	cat := placement.DefaultPlacement(1, "n1", nil, nil, placement.NodeCapacity{}, placement.PlacementStrategyTokenRange)
-	cat.Nodes["n2"] = placement.NodeDescriptor{ID: "n2", RaftAddr: "127.0.0.1:9202", State: placement.NodeStateActive, Capacity: placement.NodeCapacity{Weight: 1}}
-	cat.Nodes["n3"] = placement.NodeDescriptor{ID: "n3", RaftAddr: "127.0.0.1:9203", State: placement.NodeStateActive, Capacity: placement.NodeCapacity{Weight: 1}}
-	cat.Normalize()
-	if err := placement.SavePlacementFile(filepath.Join(root, "placement.json"), cat); err != nil {
-		t.Fatalf("save drain placement: %v", err)
 	}
 }
 

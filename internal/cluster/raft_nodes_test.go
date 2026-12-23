@@ -209,6 +209,46 @@ func TestMoveOnACluster(t *testing.T) {
 	}
 }
 
+// TestDrain takes a node out of the cluster while clients use the others. It must not
+// answer from its old rows then.
+func TestDrain(t *testing.T) {
+	t.Parallel()
+	c := openRaftNodes(t, 3, 1, 0)
+	c.lead(t, 0, 0)
+	rows := newTestRows(t, "events", c.nodes[0], c.nodes[2])
+	rows.change(t, 1)
+	drained := func(do func(*Shard) error) error {
+		return c.nodes[1].Route(context.Background(), []byte("row-1"), do)
+	}
+	eventually(t, "a read on the node", func() error {
+		return drained(func(sh *Shard) error {
+			_, err := sh.Storage.GetItem(rows.td.Name, rows.td.KeySchema, testRow("row-1", 0))
+			return err
+		})
+	})
+	runTraffic(t, rows, func() {
+		c.onLeader(t, "drain", func(m *Manager) error {
+			plan, err := m.PlanPlacement(placement.PlacementPlanRequest{Operation: placement.PlacementOperationDrain, NodeID: "n1", TargetNodes: []string{"n2"}, MinVoters: 2})
+			if err != nil {
+				return err
+			}
+			_, err = m.ApplyPlacement(context.Background(), placement.PlacementApplyRequest{Plan: plan})
+			return err
+		})
+	})
+	rows.change(t, 2)
+	rows.check(t, "after the drain")
+	eventually(t, "the drained node has no replica", func() error {
+		if err := drained(func(*Shard) error { return nil }); !errors.Is(err, ErrNoLocalReplica) {
+			return fmt.Errorf("error %v", err)
+		}
+		return nil
+	})
+	if voters := c.nodes[0].Shards()[0].Voters; !slices.Equal(voters, []string{"n0", "n2"}) {
+		t.Errorf("the voters are %v", voters)
+	}
+}
+
 // TestNewShardWithoutTheFirstNode splits a shard into one that has no replica on the
 // node that started the cluster.
 func TestNewShardWithoutTheFirstNode(t *testing.T) {
