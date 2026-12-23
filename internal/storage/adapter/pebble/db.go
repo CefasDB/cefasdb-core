@@ -805,6 +805,12 @@ func (d *DB) IterCtx(ctx context.Context, lower, upper []byte) (*pebbledb.Iterat
 	return it, err
 }
 
+// IterNow is Iter without the read lane. Who holds a lock that a read in the lane can wait
+// for needs it, as the catalog does.
+func (d *DB) IterNow(lower, upper []byte) (*pebbledb.Iterator, error) {
+	return d.iterNoLane(lower, upper)
+}
+
 func (d *DB) iterNoLane(lower, upper []byte) (*pebbledb.Iterator, error) {
 	return d.db.NewIter(&pebbledb.IterOptions{LowerBound: lower, UpperBound: upper})
 }

@@ -479,3 +479,66 @@ func TestServiceLevelListeners(t *testing.T) {
 	other.install(t, r.nodes[0])
 	expect("a snapshot", "b", "c")
 }
+
+// TestCatalogNeedsNoReadLane: reads in the lane wait for the catalog, so the catalog must
+// not wait for the lane. Here a read keeps the only worker of it.
+func TestCatalogNeedsNoReadLane(t *testing.T) {
+	db, err := pebble.Open(pebble.Options{Path: t.TempDir(), Lanes: pebble.LaneOptions{Mode: pebble.LaneModeOn, ReadWorkers: 1}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	cat, err := catalog.New(db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cat.Follow()
+	td := types.TableDescriptor{Name: "read", KeySchema: types.KeySchema{PK: "id"}}
+	if err := cat.Create(td); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.PutItem(td.Name, td.KeySchema, types.Item{"id": {T: types.AttrS, S: "x"}}); err != nil {
+		t.Fatal(err)
+	}
+	db.StoreReplacing() // by a snapshot: the catalog has to read all again
+	if err := db.StoreReplaced(); err != nil {
+		t.Fatal(err)
+	}
+	began, end, read := make(chan struct{}), make(chan struct{}), make(chan error, 1)
+	stop := sync.OnceFunc(func() { close(end) })
+	defer stop() // the store closes after its reads
+	go func() {
+		read <- db.VisitTable(td.Name, func(_, _ []byte) (bool, error) {
+			close(began)
+			<-end
+			return false, nil
+		})
+	}()
+	<-began
+	within := func(what string, do func()) {
+		t.Helper()
+		done := make(chan struct{})
+		go func() { defer close(done); do() }()
+		select {
+		case <-done:
+		case <-time.After(10 * time.Second):
+			t.Fatalf("%s waits for the read lane", what)
+		}
+	}
+	within("the first look after a snapshot", func() { everything(t, cat) })
+	for step, kind := range slices.Sorted(maps.Keys(ddl)) { // most of the creations come first
+		for _, name := range []string{"a", "v"} {
+			within(kind, func() { _ = ddl[kind](cat, name, "a", step) })
+		}
+		within("a look after "+kind, func() { everything(t, cat) })
+	}
+	within("Reload", func() {
+		if err := cat.Reload(); err != nil {
+			t.Error(err)
+		}
+	})
+	stop()
+	if err := <-read; err != nil {
+		t.Fatal(err)
+	}
+}

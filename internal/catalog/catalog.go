@@ -106,7 +106,7 @@ func (c *Catalog) loadEverything() error {
 }
 
 func loadAll[D any](db *pebble.DB, within func() (lower, upper []byte), decode func(raw []byte) (string, D, error)) (map[string]D, error) {
-	it, err := db.Iter(within())
+	it, err := db.IterNow(within()) // reads in the lane wait for the lock that the caller has
 	if err != nil {
 		return nil, err
 	}
