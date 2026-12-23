@@ -308,7 +308,7 @@ func TestNewShardWithoutTheFirstNode(t *testing.T) {
 	if !errors.Is(err, ErrNoLocalReplica) {
 		t.Fatalf("n0 routes to the new shard: error %v", err)
 	}
-	rows.nodes = c.nodes[1:]
+	rows.nodes, rows.partial = c.nodes[1:], c.nodes[:1]
 	rows.check(t, "after the split")
 	rows.checkStores(t, "after the split")
 }

@@ -100,6 +100,8 @@ type testRows struct {
 	// nodes are those of the cluster. A client goes on to the next one if the first
 	// does not lead the shard.
 	nodes []*Manager
+	// partial are nodes without a replica of some shard. They can lead the others.
+	partial []*Manager
 	// patience is how long it goes on, if not as long as usual.
 	patience time.Duration
 
@@ -170,7 +172,7 @@ func versionOf(item types.Item) int {
 func (r *testRows) onLeader(id string, do func(db *pebble.DB) error) error {
 	var err error
 	for until := time.Now().Add(cmp.Or(r.patience, 15*time.Second)); time.Now().Before(until); time.Sleep(5 * time.Millisecond) {
-		for _, m := range r.nodes {
+		for _, m := range slices.Concat(r.nodes, r.partial) {
 			err = m.Route(context.Background(), []byte(id), func(sh *Shard) error {
 				if err := sh.Storage.ReadBarrierCtx(context.Background(), time.Second); err != nil {
 					return err
@@ -302,7 +304,7 @@ func (r *testRows) check(t *testing.T, when string) {
 				if len(r.nodes) > 1 { // a follower is a little behind
 					eventually(t, when, func() error {
 						if got, err := r.scan(m, index, parallel); err != nil || !maps.Equal(got, want) {
-							return fmt.Errorf("node %d: a scan of %q returns %d rows, error %v, want %d", i, index, len(got), err, len(want))
+							return fmt.Errorf("node %d: a scan of %q returns %d rows, error %v, want %d%s", i, index, len(got), err, len(want), otherVersions(got, want))
 						}
 						return nil
 					})
@@ -314,6 +316,17 @@ func (r *testRows) check(t *testing.T, when string) {
 			}
 		}
 	}
+}
+
+// otherVersions names some rows of which a scan finds another version.
+func otherVersions(got, want map[string]int) string {
+	some := ""
+	for id, version := range want {
+		if v, ok := got[id]; ok && v != version && len(some) < 200 {
+			some += fmt.Sprintf("; %s has version %d, want %d", id, v, version)
+		}
+	}
+	return some
 }
 
 // checkStores checks that each store has the rows of its shard and no others, nor
