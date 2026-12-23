@@ -47,22 +47,14 @@ func (s *GRPCServer) refreshFast(ctx context.Context, view string) (rows int64, 
 		if err != nil {
 			return 0, 0, err
 		}
-		base, err := s.cat.Describe(t.Base)
+		// The view will have every change up to here.
+		head, err := s.logHead(t.Base)
 		if err != nil {
 			return 0, 0, err
 		}
-		// The view will have every change up to here.
-		head := mvCursor{index: s.db.SettledChangeIndex()}
-		if s.db.LogsStreams() {
-			head.stream = base.LatestStreamArn
-		}
 		ops, last, n, err := s.fastOps(t, cursor, head)
 		if errors.Is(err, errLogTooShort) {
-			generation, rows, err := s.runRebuild(ctx, view)
-			if err == nil {
-				err = s.writeMVCursor(view, head)
-			}
-			return generation, rows, err
+			return s.runRebuild(ctx, view)
 		}
 		if err != nil {
 			return 0, 0, err
@@ -87,6 +79,35 @@ var errLogTooShort = errors.New("the change log does not have every change since
 type mvCursor struct {
 	index  uint64
 	stream string // its ARN; "" is none
+}
+
+// logHead returns how far the change log of a table goes. Who reads the rows of the table
+// from now on finds all changes up to there.
+func (s *GRPCServer) logHead(table string) (mvCursor, error) {
+	td, err := s.cat.Describe(table)
+	if err != nil {
+		return mvCursor{}, err
+	}
+	head := mvCursor{index: s.db.SettledChangeIndex()}
+	if s.db.LogsStreams() {
+		head.stream = td.LatestStreamArn
+	}
+	return head, nil
+}
+
+// skipLog is for a rebuild that begins. A FAST view goes on after it from where the change
+// log is now, as soon as ended runs: what the log has from before would take the view back.
+// If the rebuild does not end, the next refresh has to be one.
+func (s *GRPCServer) skipLog(t *derived.Table) (ended func() error, err error) {
+	mv, err := s.cat.DescribeView(t.Name)
+	if err != nil || mv.RefreshPolicy.Mode != types.RefreshModeFast || s.manager != nil {
+		return func() error { return nil }, nil // nobody reads the log for it
+	}
+	head, err := s.logHead(t.Base)
+	if err == nil {
+		err = s.writeMVCursor(t.Name, mvCursor{})
+	}
+	return func() error { return s.writeMVCursor(t.Name, head) }, err
 }
 
 // fastOps returns what the records after cursor change in a view, up to head or to a limit,

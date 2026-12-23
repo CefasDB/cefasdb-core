@@ -142,7 +142,10 @@ func (s *GRPCServer) runRebuild(ctx context.Context, name string) (generation ui
 	if err != nil {
 		return 0, 0, err
 	}
-	rows, err = s.changeParts(ctx, cefaspb.ChangePartRequest_CHANGE_BUILD, name, t.Generation)
+	built, err := s.skipLog(t)
+	if err == nil {
+		rows, err = s.changeParts(ctx, cefaspb.ChangePartRequest_CHANGE_BUILD, name, t.Generation)
+	}
 	if status.Code(err) == codes.FailedPrecondition && ctx.Err() == nil {
 		later := func() bool {
 			now, ok := s.cat.DerivedTable(name)
@@ -154,6 +157,9 @@ func (s *GRPCServer) runRebuild(ctx context.Context, name string) (generation ui
 	}
 	if ended := s.cat.EndRebuild(t, err); err == nil {
 		err = ended
+	}
+	if err == nil {
+		err = built()
 	}
 	return t.Generation, rows, err
 }

@@ -2,10 +2,12 @@ package server
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"maps"
 	"math/rand/v2"
 	"reflect"
+	"slices"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -254,6 +256,84 @@ func TestRefreshFast_FallsBackToCompleteOnStaleCursor(t *testing.T) {
 	if cursor2.index == 0 {
 		t.Error("cursor stayed at 0 after second refresh — fallback or drain should advance it")
 	}
+}
+
+// TestFastViewAfterARebuildByHand rebuilds a FAST view on request while more changes wait
+// than one refresh takes from the log. The next refresh goes on from there: the older changes
+// would bring back rows that are gone. After a rebuild that did not end, it is a rebuild too.
+func TestFastViewAfterARebuildByHand(t *testing.T) {
+	ctx := context.Background()
+	srv, cleanup := fastFixture(t)
+	defer cleanup()
+	srv.StopMVScheduler()
+	str := func(v string) types.AttributeValue { return types.AttributeValue{T: types.AttrS, S: v} }
+	if err := srv.cat.Create(types.TableDescriptor{Name: "base", KeySchema: types.KeySchema{PK: "id"}, StreamSpecification: &types.StreamSpecification{StreamEnabled: true}}); err != nil {
+		t.Fatal(err)
+	}
+	base, err := srv.cat.Describe("base")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := srv.cat.CreateView(types.MaterializedViewDescriptor{
+		Name: "fast", BaseTable: "base", KeySchema: types.KeySchema{PK: "owner", SK: "id"},
+		RefreshPolicy: types.RefreshPolicy{Mode: types.RefreshModeFast, IntervalSeconds: 3600},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	change := func(ops ...pebble.BatchOp) {
+		t.Helper()
+		if err := srv.batchWriteItem(ctx, base, ops); err != nil {
+			t.Fatal(err)
+		}
+	}
+	put := func(id, owner string) pebble.BatchOp {
+		return pebble.BatchOp{Op: pebble.BatchOpPut, Item: types.Item{"id": str(id), "owner": str(owner)}}
+	}
+	drop := func(id string) pebble.BatchOp {
+		return pebble.BatchOp{Op: pebble.BatchOpDelete, Key: types.Item{"id": str(id)}}
+	}
+	// expect refreshes the view, and says whether that has to be a rebuild.
+	expect := func(when string, refresh func(ctx context.Context, view string) (int64, error), rebuilds bool, want ...string) {
+		t.Helper()
+		before, _ := srv.cat.DerivedTable("fast")
+		if _, err := refresh(ctx, "fast"); err != nil {
+			t.Fatalf("%s: %v", when, err)
+		}
+		view, _ := srv.cat.DerivedTable("fast")
+		if rebuilt := view.Generation > before.Generation; rebuilt != rebuilds {
+			t.Errorf("%s: it is a rebuild: %v, want %v", when, rebuilt, rebuilds)
+		}
+		var got []string
+		err := srv.visitView(ctx, view, str("o"), pebble.KeyRange{}, 0, false, func(item types.Item, _ []byte) (bool, error) {
+			got = append(got, item["id"].S)
+			return true, nil
+		})
+		if err != nil || !slices.Equal(got, want) {
+			t.Errorf("%s: the view has %v, %v, want %v", when, got, err, want)
+		}
+	}
+	many := make([]pebble.BatchOp, fastRefreshBatchLimit)
+	for i := range many {
+		many[i] = put(strconv.Itoa(i), "p")
+	}
+	expect("the first refresh", srv.refreshFast, true)
+	change(put("x", "o"))
+	change(many...)
+	change(drop("x"), put("y", "o"))
+	expect("a refresh by hand", srv.rebuild, true, "y")
+	expect("the next refresh", srv.refreshFast, false, "y")
+	change(drop("y"), put("z", "o"))
+	expect("one with changes", srv.refreshFast, false, "z")
+
+	change(put("x", "o"))
+	change(many...)
+	change(drop("x"))
+	ended, end := context.WithCancel(ctx)
+	end()
+	if _, err := srv.rebuild(ended, "fast"); !errors.Is(err, context.Canceled) {
+		t.Fatalf("a rebuild that is interrupted: %v", err)
+	}
+	expect("the refresh after a rebuild that did not end", srv.refreshFast, true, "z")
 }
 
 func TestRefreshFast_RejectsNonFastView(t *testing.T) {
