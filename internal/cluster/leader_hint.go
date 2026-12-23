@@ -45,7 +45,8 @@ func (m *Manager) startLeaderHintReconciliation(shards ...uint32) {
 // ApplyLeaderHints asks any locally-led shard to transfer leadership to
 // the placement catalog's hinted voter. Followers skip the shard; the
 // same reconciliation runs on every node during startup, so whichever
-// process currently leads a shard performs the handoff.
+// process currently leads a shard performs the handoff. A hinted voter
+// that gave its lead away gets it back after it was restarted.
 //
 // It does nothing during a handover: see gatherLeads.
 func (m *Manager) ApplyLeaderHints(ctx context.Context) error {
@@ -63,6 +64,9 @@ func (m *Manager) applyLeaderHints(ctx context.Context, shards []uint32) error {
 			return err
 		}
 		if leader := leaderOf(sh); leader == "" || leader == sh.LeaderHint || !sh.Raft.IsLeader() {
+			continue
+		}
+		if len(shards) == 0 && sh.Raft.GaveLead(sh.LeaderHint) { // after a handover it did so for that
 			continue
 		}
 		addr := leaderHintRaftAddr(v.cat, sh.LeaderHint)

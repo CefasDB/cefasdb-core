@@ -62,3 +62,35 @@ func TestHintedLeaderIsDown(t *testing.T) {
 	})
 	eventually(t, "a write on the hinted leader", put)
 }
+
+// TestStoppingNodeGetsNoLead: a node that is about to stop hands its leads over. A node that
+// has just started looks after the leads, but it must not give one back before the other
+// node has stopped and started again.
+func TestStoppingNodeGetsNoLead(t *testing.T) {
+	t.Parallel()
+	c := openRaftNodes(t, 3, 3, 3)
+	c.waitHints(t)
+	const node, stopping = 1, 2
+	shards := c.nodes[node].Shards()
+	i := slices.IndexFunc(shards, func(sh *Shard) bool { return sh.LeaderHint == c.cfgs[stopping].SelfID })
+	if i < 0 {
+		t.Fatal("no shard has the hinted leader")
+	}
+	shard := shards[i].ID
+	c.stop(t, node)
+	c.start(t, node)
+	c.lead(t, node, shard)
+	for start := time.Now(); time.Since(start) < 5*leaderHintReconcileInterval; time.Sleep(5 * time.Millisecond) {
+		if now := c.leader(shard); now != node {
+			t.Fatalf("%v after n%d handed over its lead, the leader is n%d", time.Since(start), stopping, now)
+		}
+	}
+	c.stop(t, stopping)
+	c.start(t, stopping)
+	eventually(t, "the hinted leader leads again", func() error {
+		if now := c.leader(shard); now != stopping {
+			return fmt.Errorf("the leader is n%d", now)
+		}
+		return nil
+	})
+}

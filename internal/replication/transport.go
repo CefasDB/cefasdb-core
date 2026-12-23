@@ -14,6 +14,7 @@ type transport struct {
 
 	mu        sync.Mutex
 	followers map[hraft.ServerID]follower
+	given     uint64 // the last term that this node was asked to lead
 }
 
 // follower is what a follower last told the leader of a term.
@@ -21,6 +22,7 @@ type follower struct {
 	term  uint64
 	has   uint64 // the last log entry that it confirmed
 	fails bool   // it did not answer, or refused, or needs a snapshot
+	away  bool   // it did not answer at some time in this term
 }
 
 func (t *transport) follower(id hraft.ServerID) follower {
@@ -35,11 +37,25 @@ func (t *transport) setFollower(id hraft.ServerID, f follower) {
 	if t.followers == nil {
 		t.followers = make(map[hraft.ServerID]follower)
 	}
+	if old := t.followers[id]; old.away && old.term == f.term {
+		f.away = true
+	}
 	t.followers[id] = f
 }
 
-func (t *transport) answered(id hraft.ServerID, req *hraft.AppendEntriesRequest, ok bool) {
-	f := follower{term: req.Term, has: req.PrevLogEntry, fails: !ok}
+// gaveLead reports whether another node handed the lead of a term to this one, and a node
+// has been there all the time since.
+func (t *transport) gaveLead(id hraft.ServerID, term uint64) bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	f := t.followers[id]
+	return t.given == term && !(f.term == term && f.away)
+}
+
+// answered notes what an answer to the leader says, or that there was none.
+func (t *transport) answered(id hraft.ServerID, req *hraft.AppendEntriesRequest, resp *hraft.AppendEntriesResponse, err error) {
+	ok := err == nil && resp.Success
+	f := follower{term: req.Term, has: req.PrevLogEntry, fails: !ok, away: err != nil}
 	if n := len(req.Entries); n > 0 {
 		f.has = req.Entries[n-1].Index
 	}
@@ -51,8 +67,19 @@ func (t *transport) answered(id hraft.ServerID, req *hraft.AppendEntriesRequest,
 
 func (t *transport) AppendEntries(id hraft.ServerID, target hraft.ServerAddress, req *hraft.AppendEntriesRequest, resp *hraft.AppendEntriesResponse) error {
 	err := t.NetworkTransport.AppendEntries(id, target, req, resp)
-	t.answered(id, req, err == nil && resp.Success)
+	t.answered(id, req, resp, err)
 	return err
+}
+
+// RequestVote also notes the terms for which another node asks this one to take over: only
+// then the request says that it is part of a transfer.
+func (t *transport) RequestVote(id hraft.ServerID, target hraft.ServerAddress, req *hraft.RequestVoteRequest, resp *hraft.RequestVoteResponse) error {
+	if req.LeadershipTransfer {
+		t.mu.Lock()
+		t.given = req.Term
+		t.mu.Unlock()
+	}
+	return t.NetworkTransport.RequestVote(id, target, req, resp)
 }
 
 func (t *transport) InstallSnapshot(id hraft.ServerID, target hraft.ServerAddress, req *hraft.InstallSnapshotRequest, resp *hraft.InstallSnapshotResponse, data io.Reader) error {
@@ -66,7 +93,7 @@ func (t *transport) AppendEntriesPipeline(id hraft.ServerID, target hraft.Server
 		return nil, err
 	}
 	out := &pipeline{AppendPipeline: p, responses: make(chan hraft.AppendFuture), closed: make(chan struct{})}
-	go out.pass(p.Consumer(), func(f hraft.AppendFuture) { t.answered(id, f.Request(), f.Response().Success) })
+	go out.pass(p.Consumer(), func(f hraft.AppendFuture) { t.answered(id, f.Request(), f.Response(), f.Error()) })
 	return out, nil
 }
 

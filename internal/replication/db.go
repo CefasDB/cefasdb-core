@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"net"
 	"os"
 	"slices"
@@ -481,6 +482,14 @@ func (d *DB) LeaderHTTPAddr() string {
 	return d.cfg.PeerHTTPAddrs[id]
 }
 
+// PeerHTTPAddrs returns the HTTP base URLs of the other nodes, by ID, as far as they are
+// known.
+func (d *DB) PeerHTTPAddrs() map[string]string {
+	others := maps.Clone(d.cfg.PeerHTTPAddrs)
+	delete(others, d.cfg.SelfID)
+	return others
+}
+
 // SelfID returns the configured raft ServerID for this node.
 func (d *DB) SelfID() string { return d.cfg.SelfID }
 
@@ -552,6 +561,11 @@ func (d *DB) CanLead(id string) error {
 	}
 	return fmt.Errorf("%w: %s confirmed entry %d of %d in term %d", ErrFollowerBehind, id, f.has, last, f.term)
 }
+
+// GaveLead reports whether a node may be the one that handed the lead to this one, as a
+// node does before it stops, and has not come back since. It must not get the lead again:
+// it would refuse all writes until it stops, and then leave the others without a leader.
+func (d *DB) GaveLead(id string) bool { return d.trans.gaveLead(hraft.ServerID(id), d.Term()) }
 
 // TransferLeadership asks the local leader to hand leadership to the
 // supplied voter. It is a no-op when the requested target is this node.
