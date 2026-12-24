@@ -77,7 +77,7 @@ func TestQuorumSyncSurvivesUnsyncedStateLoss(t *testing.T) {
 }
 
 // TestCrashLeavesWhatOthersRelyOn: without quorum sync, a crash takes the last entries of the
-// log, but not one that other shards rely on, nor those before it.
+// log, but not one that other shards rely on, nor what decides who can lead, nor those before it.
 func TestCrashLeavesWhatOthersRelyOn(t *testing.T) {
 	t.Parallel()
 	entry := func(index uint64, extensions []byte, keys ...string) *hraft.Log {
@@ -102,6 +102,9 @@ func TestCrashLeavesWhatOthersRelyOn(t *testing.T) {
 		{"that and more", entry(3, inTerm(3), known, "row"), 3},
 		{"more and that", entry(3, inTerm(3), "row", known), 3},
 		{"no batch", &hraft.Log{Index: 3, Term: 3, Data: []byte("?"), Extensions: inTerm(3)}, 3},
+		{"a change of the members", &hraft.Log{Index: 3, Term: 3, Type: hraft.LogConfiguration, Data: []byte("?")}, 3},
+		{"the first entry of a leader", &hraft.Log{Index: 3, Term: 3, Type: hraft.LogNoop}, 3},
+		{"a barrier", &hraft.Log{Index: 3, Term: 3, Type: hraft.LogBarrier}, 0},
 	} {
 		for _, together := range []bool{false, true} {
 			t.Run(fmt.Sprintf("%s/together %v", c.name, together), func(t *testing.T) {

@@ -312,9 +312,16 @@ func (s *logStore) StoreLog(log *hraft.Log) error {
 //
 // What a leader knows of the catalog is no such entry. Only the rows after it in the same
 // log depend on it.
+//
+// A change of the members waits, too. Otherwise a crash of one node would be enough for two majorities: a node
+// that has forgotten the change can lead alone, or with the vote of one that has left the group. So does the
+// first entry of a leader, because a change from an earlier term is certain only with that one.
 func (s *logStore) options(logs ...*hraft.Log) *pebbledb.WriteOptions {
 	for _, log := range logs {
-		if len(log.Extensions) > 0 && !setsOnly(log, storage.KeyCatalogKnown()) {
+		switch {
+		case log.Type == hraft.LogConfiguration, log.Type == hraft.LogNoop:
+			return pebbledb.Sync
+		case len(log.Extensions) > 0 && !setsOnly(log, storage.KeyCatalogKnown()):
 			return pebbledb.Sync
 		}
 	}

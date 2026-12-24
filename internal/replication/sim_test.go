@@ -43,13 +43,16 @@ import (
 //   - Raft never forgets a change of the members of the group. It can go by one that a crash took
 //     from the others, until it starts again.
 //   - The group keeps each certain entry as long as a majority has it. A crash can take it from
-//     a voter, but not with Config.QuorumSync.
+//     a voter, but not with Config.QuorumSync, nor if it has waited for the disk, as each change of the
+//     members does, and the first entry of each leader. In some runs these do not wait, as in an earlier
+//     version.
 
 type simEntry struct {
 	parent  place
 	n       uint64 // the value that it writes; 0 if it has no effect
 	members string // which change of the members of the group it is
 	keeps   bool   // a leader keeps its rows with it: see keep
+	waits   bool   // for the disk
 }
 
 // changeOf says which change made these the members of the group. They stay the same, so it is the
@@ -66,6 +69,7 @@ type simulation struct {
 	nodes      []*simNode
 	trailing   uint64
 	quorumSync bool
+	early      bool      // see store
 	safe       []simSafe // the certain entries that a majority still has
 
 	tree   map[place]simEntry
@@ -91,7 +95,8 @@ type simulation struct {
 // simSafe is an entry, and who has it. For a node that is down, that is what it had before.
 type simSafe struct {
 	place
-	has map[int]bool
+	has   map[int]bool
+	stays bool // it has waited for the disk
 }
 
 func (e simSafe) lost(voters int) bool {
@@ -144,15 +149,33 @@ func (n *simNode) lacks(e place) bool {
 	return p != e
 }
 
-// certain notes on a leader that an entry is certain. A crash can have taken it from a node that has
-// confirmed it.
+// certain notes on a leader that an entry is certain, and those before it. A crash can have taken it from a
+// node that has confirmed it.
 func (n *simNode) certain(p place) {
-	e := simSafe{p, map[int]bool{}}
-	for _, x := range n.nodes {
-		e.has[x.id] = n.match[x.id] >= p.index && (n.quorumSync || x.up && x.history()[p])
+	all := []simSafe{{place: p, has: map[int]bool{}}}
+	stays := p
+	for stays != (place{}) && !n.tree[stays].waits {
+		stays = n.tree[stays].parent
 	}
-	if !e.lost(len(n.nodes)) {
-		n.safe = append(n.safe, e)
+	if stays != (place{}) && !slices.ContainsFunc(n.safe, func(e simSafe) bool { return e.stays && e.place == stays }) {
+		all = append(all, simSafe{stays, map[int]bool{}, true})
+	}
+	for _, x := range n.nodes {
+		if n.match[x.id] < p.index || !n.quorumSync && !x.up {
+			continue
+		}
+		var has map[place]bool
+		if !n.quorumSync {
+			has = x.history()
+		}
+		for _, e := range all {
+			e.has[x.id] = n.quorumSync || has[e.place]
+		}
+	}
+	for _, e := range all {
+		if !e.lost(len(n.nodes)) {
+			n.safe = append(n.safe, e)
+		}
 	}
 }
 
@@ -169,14 +192,21 @@ func (n *simNode) forgets() {
 	}
 	n.safe = slices.DeleteFunc(n.safe, func(e simSafe) bool {
 		for id, all := range have {
+			if e.stays && e.has[id] && !all[e.place] {
+				n.fail("n%d has lost entry %v, which was certain, and which was on its disk", id+1, e.place)
+			}
 			e.has[id] = all[e.place]
 		}
-		if e.lost(len(n.nodes)) {
-			n.stats["certain entries that a crash took from a majority"]++
-			return true
-		}
-		return false
+		return n.drops(e)
 	})
+}
+
+func (s *simulation) drops(e simSafe) bool {
+	if !e.lost(len(s.nodes)) {
+		return false
+	}
+	s.stats["certain entries that a crash took from a majority"]++
+	return true
 }
 
 func (s *simulation) logf(format string, args ...any) {
@@ -280,6 +310,7 @@ type simDisk struct {
 type simFS struct {
 	*vfs.MemFS
 	wals []*simWAL
+	lazy bool // nothing gets to the disk
 }
 
 func (fs *simFS) Create(name string) (vfs.File, error) {
@@ -287,7 +318,7 @@ func (fs *simFS) Create(name string) (vfs.File, error) {
 	if !strings.HasSuffix(name, ".log") {
 		return file, err
 	}
-	wal := &simWAL{File: file}
+	wal := &simWAL{File: file, fs: fs}
 	_, err2 := fmt.Sscanf(fs.PathBase(name), "%d.log", &wal.number)
 	must(err2)
 	fs.wals = append(fs.wals, wal)
@@ -301,6 +332,7 @@ func (fs *simFS) ReuseForWrite(old, name string) (vfs.File, error) {
 
 type simWAL struct {
 	vfs.File
+	fs      *simFS
 	number  pebbledb.FileNum
 	data    bytes.Buffer
 	durable int
@@ -313,7 +345,7 @@ func (f *simWAL) Write(p []byte) (int, error) {
 }
 
 func (f *simWAL) Sync() error {
-	if !f.closing.Load() {
+	if !f.closing.Load() && !f.fs.lazy {
 		f.durable = f.data.Len()
 	}
 	return f.File.Sync()
@@ -706,7 +738,10 @@ func (n *simNode) hook() {
 	}
 }
 
+// store writes some entries into the log. An earlier version waits for the disk only with some of the commands.
 func (n *simNode) store(entries ...*hraft.Log) (err error) {
+	n.log.fs.lazy = n.early && !slices.ContainsFunc(entries, func(e *hraft.Log) bool { return len(e.Extensions) > 0 })
+	defer func() { n.log.fs.lazy = false }()
 	n.alone(func() { err = n.raftLogs.StoreLogs(entries) })
 	if err == nil {
 		n.last = placeOf(entries[len(entries)-1])
@@ -898,6 +933,10 @@ func (n *simNode) crash(store, log int) {
 // have voted in before: Raft would not stand that.
 func (n *simNode) replaceDisk() {
 	n.logf("gets a new disk")
+	n.safe = slices.DeleteFunc(n.safe, func(e simSafe) bool {
+		e.has[n.id] = false
+		return n.drops(e)
+	})
 	n.visible, n.earlier = nil, nil
 	n.snaps = &testSnapshots{raw: map[string][]byte{}}
 	n.data.batches = nil
@@ -1059,7 +1098,7 @@ func (n *simNode) append(kind hraft.LogType, data, extensions []byte, value uint
 	if _, ok := n.tree[placeOf(e)]; ok {
 		panic(fmt.Sprintf("two entries %v", placeOf(e)))
 	}
-	entry := simEntry{parent: n.at(parent), n: value, keeps: keepsRows(e)}
+	entry := simEntry{parent: n.at(parent), n: value, keeps: keepsRows(e), waits: !n.early && (kind == hraft.LogConfiguration || kind == hraft.LogNoop || len(extensions) > 0)}
 	if kind == hraft.LogConfiguration {
 		entry.members = changeOf(hraft.DecodeConfiguration(data))
 	}
@@ -1111,7 +1150,7 @@ func (n *simNode) write() {
 	}
 	data, value := n.command()
 	kind := n.rng.IntN(12)
-	if n.lazy && kind < 3 {
+	if n.lazy && (kind < 3 || kind == 3 && !n.early) {
 		kind = 0
 	}
 	switch kind {
@@ -1775,7 +1814,7 @@ func (n *simNode) trim() {
 }
 
 func newSimulation(seed uint64, voters int, trailing uint64) *simulation {
-	s := &simulation{rng: rand.New(rand.NewPCG(seed, 7)), trailing: trailing, quorumSync: seed%4 == 0, tree: map[place]simEntry{}, byN: map[uint64]place{},
+	s := &simulation{rng: rand.New(rand.NewPCG(seed, 7)), trailing: trailing, quorumSync: seed%4 == 0, early: seed%2 == 1, tree: map[place]simEntry{}, byN: map[uint64]place{},
 		states: map[place]map[string]uint64{}, alias: map[place]place{}, stats: map[string]int{}}
 	for i := range voters {
 		s.nodes = append(s.nodes, &simNode{simulation: s, id: i, snaps: &testSnapshots{raw: map[string][]byte{}}})

@@ -592,9 +592,9 @@ func TestCrashAfterAnUpgrade(t *testing.T) {
 }
 
 // TestLeaderWithAShortLog: the third voter has a snapshot with writes that the two others lost. The first
-// entry of their new leader takes the place of one of these. They crash again, before that is on
-// their disks. Now the third leads. For Raft, its log ends where the snapshot ends, so it goes on
-// after that. The others need the entries in between.
+// entry of their new leader takes the place of one of these. They crash again, and lose that one too: they
+// run an earlier version, in which it does not wait for the disk. Now the third leads. For Raft, its log ends
+// where the snapshot ends, so it goes on after that. The others need the entries in between.
 func TestLeaderWithAShortLog(t *testing.T) {
 	t.Parallel()
 	g := startGroup(t, 0, true)
@@ -621,17 +621,20 @@ func TestLeaderWithAShortLog(t *testing.T) {
 	third.line.cut(true)
 	crash()
 	for _, s := range two {
+		s.disk.SetIgnoreSyncs(true)
 		s.start(nil)
 	}
-	g.leader(two...)
-	end := two[0].raft.raft.LastIndex()
+	leader, end := g.leader(two...), uint64(0)
 	third.line.cut(false)
-	if err := waitUntil(func() error {
-		last, err := newLogStore(third.log.Raw(), nil).LastIndex()
-		if err == nil && last != end {
-			err = fmt.Errorf("the log of %s ends with entry %d, not %d", third.id, last, end)
+	if err := waitUntil(func() error { // the first entry of a leader comes a moment after its lead begins
+		var first hraft.Log
+		end = leader.raft.raft.LastIndex()
+		last, err1 := newLogStore(third.log.Raw(), nil).LastIndex()
+		err2 := newLogStore(leader.log.Raw(), nil).GetLog(end, &first)
+		if err := errors.Join(err1, err2); err != nil || last == end && first.Term == leader.raft.Term() {
+			return err
 		}
-		return err
+		return fmt.Errorf("the log of %s ends with entry %d, and that of %s with entry %d of term %d", third.id, last, leader.id, end, first.Term)
 	}); err != nil {
 		t.Fatal(err)
 	}
