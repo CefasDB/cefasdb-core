@@ -15,6 +15,8 @@ type transport struct {
 	mu        sync.Mutex
 	followers map[hraft.ServerID]follower
 	given     uint64 // the last term that this node was asked to lead
+
+	heartbeats sync.RWMutex // held for reading while Raft handles one
 }
 
 // follower is what a follower last told the leader of a term.
@@ -63,6 +65,25 @@ func (t *transport) answered(id hraft.ServerID, req *hraft.AppendEntriesRequest,
 		return // a heartbeat: it does not say what the follower has
 	}
 	t.setFollower(id, f)
+}
+
+// SetHeartbeatHandler lets Close know which heartbeats Raft still handles. It does so on the
+// goroutine of their connection, for which its shutdown does not wait.
+func (t *transport) SetHeartbeatHandler(handle func(hraft.RPC)) {
+	t.NetworkTransport.SetHeartbeatHandler(func(rpc hraft.RPC) {
+		t.heartbeats.RLock()
+		defer t.heartbeats.RUnlock()
+		handle(rpc)
+	})
+}
+
+// Close comes after the shutdown of Raft, which takes no heartbeat any more. It waits for the
+// last one: if that has a new term, Raft writes it to its store, which must still be open.
+func (t *transport) Close() error {
+	err := t.NetworkTransport.Close()
+	t.heartbeats.Lock()
+	defer t.heartbeats.Unlock()
+	return err
 }
 
 func (t *transport) AppendEntries(id hraft.ServerID, target hraft.ServerAddress, req *hraft.AppendEntriesRequest, resp *hraft.AppendEntriesResponse) error {
