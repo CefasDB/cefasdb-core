@@ -48,6 +48,8 @@ type testServer struct {
 	trailing uint64     // how many entries stay in the log after a snapshot, if not 0
 	disk     *vfs.MemFS // for the log, if not in dir
 
+	applyTimeout time.Duration // if not the default
+
 	store *pebble.DB
 	log   interface {
 		Raw() *pebbledb.DB
@@ -194,7 +196,7 @@ func (s *testServer) start(between func()) {
 	}
 	raft, err := Open(context.Background(), Config{
 		Path: filepath.Join(s.dir, "raft"), SelfID: s.id, BindAddr: s.addrs[s.id], StreamLayer: s.line, PeerAddrs: s.addrs, Bootstrap: !s.joins,
-		CommittedApplier: steps{s.store, midway, s.gets}, HeartbeatMS: 200, ElectionMS: 200, LeaderLeaseMS: 150, CommitMS: 5, LogOutput: said{s},
+		CommittedApplier: steps{s.store, midway, s.gets}, HeartbeatMS: 200, ElectionMS: 200, LeaderLeaseMS: 150, CommitMS: 5, ApplyTimeout: s.applyTimeout, LogOutput: said{s},
 	}, s.store.Raw(), s.log.Raw())
 	if err != nil {
 		s.t.Fatal(err)

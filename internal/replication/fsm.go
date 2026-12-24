@@ -113,9 +113,15 @@ func (f *fsm) Apply(log *hraft.Log) any {
 	if log.Index <= f.has.index {
 		return nil
 	}
-	f.has = placeOf(log)
-	if err := f.apply(log); err != nil {
-		return err
+	if keepsRows(log) {
+		if _, err := f.passes(f.cuts.Load(), log.Index, log.Index); err != nil {
+			return fmt.Errorf("fsm apply: %w", err)
+		}
+	} else {
+		f.has = placeOf(log)
+		if err := f.apply(log); err != nil {
+			return err
+		}
 	}
 	if err := f.loaded(); err != nil {
 		return fmt.Errorf("fsm apply: %w", err)

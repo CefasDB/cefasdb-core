@@ -8,7 +8,10 @@ import (
 	"sync"
 	"time"
 
+	pebbledb "github.com/cockroachdb/pebble"
 	hraft "github.com/hashicorp/raft"
+
+	"github.com/CefasDb/cefasdb/internal/storage"
 )
 
 // A store can be past the help of its own node: nothing there leads to what the log says. For
@@ -20,7 +23,8 @@ import (
 // A follower says so when it answers a heartbeat, and the leader sends it a snapshot, as Raft
 // does if the log of the leader does not have all that a follower lacks. A leader that needs
 // rows itself gives the lead to a voter that has them. If all the voters need rows, then there
-// are none better than those of the leader: it goes on with them, and the others get them.
+// are none better than those of the leader: it goes on with them, and the others get them. The log
+// says so with an entry, which a store cannot pass without these rows.
 //
 // Raft on a follower can be past help, too: see need. It asks in the same way.
 
@@ -299,7 +303,7 @@ func (d *DB) giveUpLead() error {
 		return fmt.Errorf("raft: this node leads, but its rows are not right. "+
 			"It waits for %v, which can have better ones. If they are gone for good, remove them from the group", silent)
 	}
-	err = d.fsm.keepRows(term, d.raft.CommitIndex())
+	err = d.keepRows(term)
 	if errors.Is(err, errHalf) {
 		// Another one can have more. But not all can take the entries of this leader.
 		if i := slices.IndexFunc(needy, func(s hraft.Server) bool { return d.confirms(string(s.ID)) == nil }); i >= 0 {
@@ -307,6 +311,20 @@ func (d *DB) giveUpLead() error {
 		}
 	}
 	return err
+}
+
+// keepRows lets this leader keep its rows, because no other voter has better ones. Some can come from writes that the log
+// lost. So the log says from which entry on they count. A node that begins with nothing, or with what a crash left of
+// its store, would believe otherwise that the log leads to all rows. Its own would be others then, for good.
+func (d *DB) keepRows(term uint64) error {
+	if err := d.fsm.canKeepRows(term, d.raft.CommitIndex()); err != nil {
+		return err
+	}
+	kept := d.raft.ApplyLog(hraft.Log{Extensions: keptRows(term)}, d.cfg.applyTimeout())
+	if err := d.askWithin(d.cfg.applyTimeout(), kept.Error); err != nil {
+		return mapApplyError(err)
+	}
+	return d.fsm.keepRows(term, kept.Index())
 }
 
 // keepMembers repeats the last change of the members of the group for all. A crash took it from the
@@ -382,37 +400,62 @@ func (h *history) joins(said heard) (bool, error) {
 
 var errHalf = errors.New("raft: this node has only a part of the rows")
 
+// canKeepRows says whether the store has something to keep, and the group follows this leader up to an entry.
+func (f *fsm) canKeepRows(term, certain uint64) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if _, err := f.beforeLog(); err != nil {
+		return err
+	}
+	var entry hraft.Log
+	found, err := f.history.get(certain, &entry)
+	if err == nil && (!found || entry.Term != term) {
+		err = errors.New("raft: this node leads, but nothing in its term is certain yet")
+	}
+	return err
+}
+
+// beforeLog returns the first entry of the log, or errHalf if the store does not have all that came before that,
+// or has only a part of a snapshot.
+func (f *fsm) beforeLog() (first uint64, err error) {
+	first, err = f.history.logs.FirstIndex()
+	if err == nil && (f.last.log != f.history.log || f.last.index+1 < first) {
+		err = errHalf
+	}
+	return first, err
+}
+
 // keepRows makes the store what the log says up to the entry to, as far as the log knows, and
 // keeps the other rows, although some come from writes that the log lost. This node leads in
-// the given term.
+// the given term, and has written the entry for that: see DB.keepRows.
 func (f *fsm) keepRows(term, to uint64) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if !f.needsRows() {
 		return nil
 	}
-	first, err := f.history.logs.FirstIndex()
+	cuts := f.cuts.Load()
+	first, err := f.beforeLog()
 	if err != nil {
 		return err
-	}
-	if f.last.log != f.history.log || f.last.index+1 < first {
-		return errHalf // a part of a snapshot, or not all that came before the log
 	}
 	var last hraft.Log
 	if found, err := f.history.get(to, &last); err != nil {
 		return err
-	} else if !found || last.Term != term {
-		return errors.New("raft: this node leads, but nothing in its term is certain yet")
+	} else if !found || last.Term != term || !keepsRows(&last) {
+		return errors.New("raft: this node does not lead any more, so it does not keep its rows")
 	}
 	f.say("no voter has better rows than this node, so it keeps them. Some can be from writes that are lost.")
 	if err := f.history.beginsAt(to); err != nil {
 		return err
 	}
 	// The store has these already, or not, or it has others that took their place. What the
-	// last of them says about a row is right.
+	// last of them says about a row is right. If a crash comes in between, the mark says that the store
+	// can have been there: the log does not lead to its rows, also if it loses that entry.
+	f.last.was, f.last.mixed = placeOf(&last), true
 	for i := first; i <= to; i++ {
 		var entry hraft.Log
-		if found, err := f.history.get(i, &entry); err != nil {
+		if found, err := f.getSince(cuts, i, &entry); err != nil {
 			return err
 		} else if found {
 			f.apply(&entry)
@@ -421,6 +464,10 @@ func (f *fsm) keepRows(term, to uint64) error {
 	f.last = markOf(f.history.log, &last)
 	f.last.lacks = true
 	f.has = f.last.place
+	// No other node has these rows yet, and the next entries are made for them. So a crash must not take them away.
+	if err := f.pebble.Set(storage.AppliedKey, f.last.encode(), pebbledb.Sync); err != nil {
+		return err
+	}
 	f.helpless.Store(0)
 	return f.loaded()
 }

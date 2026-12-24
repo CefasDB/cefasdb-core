@@ -56,7 +56,9 @@ type mark struct {
 	entry uint64 // see digest; 0 if the store comes from a snapshot
 	was   place  // where the store was once, if that is after its last write
 	lacks bool   // rows that it had there
-	mixed bool   // it can still have some of these: an earlier version made it, and left no mark
+	// It can still have some of these, or others to which the log does not lead. An earlier version made it,
+	// and left no mark. Or a crash came while a leader kept its rows.
+	mixed bool
 }
 
 func markOf(log logID, entry *hraft.Log) mark {
@@ -503,7 +505,7 @@ func (h *history) writes() (place, error) {
 		if found, err := h.get(i, &entry); err != nil || !found || !placeOf(&entry).after(end) {
 			return end, err
 		}
-		if forStore(&entry) {
+		if forStore(&entry) || keepsRows(&entry) {
 			return placeOf(&entry), nil
 		}
 	}
@@ -534,7 +536,7 @@ func (h *history) covers(m mark, snapshot hraft.SnapshotMeta) (bool, error) {
 		}
 	}
 	for i := m.index + 1; i <= snapshot.Index; i++ {
-		if found, err := h.get(i, &entry); err != nil || !found || forStore(&entry) {
+		if found, err := h.get(i, &entry); err != nil || !found || forStore(&entry) || keepsRows(&entry) {
 			return false, err
 		}
 	}
@@ -850,6 +852,16 @@ func (h *history) keepsMembers(snapshot place) error {
 }
 
 func forStore(entry *hraft.Log) bool { return entry.Type == hraft.LogCommand && len(entry.Data) > 0 }
+
+// keptRows is the Extensions of an entry with which the leader of a term keeps its rows: see DB.keepRows. What comes
+// before the entry does not lead to the rows after it.
+func keptRows(term uint64) []byte { return append([]byte(keptRowsPrefix), inTerm(term)...) }
+
+const keptRowsPrefix = "kept rows "
+
+func keepsRows(entry *hraft.Log) bool {
+	return bytes.HasPrefix(entry.Extensions, []byte(keptRowsPrefix)) && bytes.Equal(entry.Extensions, keptRows(entry.Term))
+}
 
 // resume finds out how far the store has applied the log. It returns false if the store has
 // to begin again with the snapshot that Raft begins with, or with the first entry if there is none.
@@ -1176,7 +1188,7 @@ func (f *fsm) follow(cuts, known, term, to uint64) (follows bool, err error) {
 	case reaches:
 	case term > has.term, has.index <= known && (found || f.partial.Load() && has.index <= last):
 		var err error
-		if from, err = f.restart(cuts, to); err != nil {
+		if from, err = f.lostWrites(cuts, to); err != nil {
 			return false, err
 		}
 	default:
@@ -1191,7 +1203,7 @@ func (f *fsm) follow(cuts, known, term, to uint64) (follows bool, err error) {
 			if found, err := f.getSince(cuts, known, &entry); err != nil || !found {
 				return false, err
 			}
-			if from, err = f.restart(cuts, to); err == nil {
+			if from, err = f.lostWrites(cuts, to); err == nil {
 				missing, err = f.goOn(cuts, from, to)
 			}
 		}
@@ -1238,10 +1250,32 @@ func (f *fsm) goOn(cuts uint64, from place, to uint64) (missing uint64, err erro
 		if found, err := f.getSince(cuts, i, &entry); err != nil || !found {
 			return i, err
 		}
+		if keepsRows(&entry) {
+			later, err := f.passes(cuts, i, to)
+			if err != nil {
+				return 0, err
+			}
+			i = later.index
+			continue
+		}
 		f.apply(&entry)
 		f.has = placeOf(&entry)
 	}
 	return 0, nil
+}
+
+// passes is called when the store comes to an entry with which a leader has kept its rows. Nothing before that leads to
+// them, neither on this node nor in the log. So the store goes on from a later snapshot, whose end it returns, or
+// needs the rows of another voter.
+func (f *fsm) passes(cuts, kept, to uint64) (place, error) {
+	f.settled.Store(0) // the store does not get what Raft passes on meanwhile
+	f.wake()
+	if kept > f.history.least.Load() {
+		if err := f.history.beginsAt(kept); err != nil {
+			return place{}, err
+		}
+	}
+	return f.restart(cuts, to)
 }
 
 var errCut = errors.New("raft: the log has got another end meanwhile")
@@ -1257,12 +1291,17 @@ func (f *fsm) getSince(cuts, index uint64, entry *hraft.Log) (bool, error) {
 	return found, err
 }
 
-// restart takes the store back to a state from which the log leads to that after the entry
-// to, and returns the last entry of that state.
-func (f *fsm) restart(cuts, to uint64) (place, error) {
+// lostWrites is restart if the store has writes that the log lost.
+func (f *fsm) lostWrites(cuts, to uint64) (place, error) {
 	if f.last.index > 0 {
 		f.say("the store has writes up to entry %d that the log lost. It begins again.", f.last.index)
 	}
+	return f.restart(cuts, to)
+}
+
+// restart takes the store back to a state from which the log leads to that after the entry
+// to, and returns the last entry of that state.
+func (f *fsm) restart(cuts, to uint64) (place, error) {
 	snapshots, err := f.history.snaps.List() // the newest first
 	if err != nil {
 		return place{}, err

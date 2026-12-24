@@ -166,16 +166,14 @@ not an empty list.
   - `this node leads, but its rows are not right`: the shard waits for the nodes that the
     message names, because they can have the right rows. Start them. If they are gone
     for good, use `cefasctl cluster remove-server --id <node> --shard <shard>`. The shard
-    then goes on with the best rows that are left.
+    then goes on with the best rows that are left. If the log also says `no voter has
+    better rows than this node`, some can be from lost writes. Refresh the views and rebuild
+    the global indexes then, because old entries can be left in them.
   - `a crash took the last change of the members of the group from the others`: nodes that
     lost power forgot that a node had come or gone, but this one still counts on it. It
     gets a snapshot of the leader, and then goes by the same members as the others. If the
     shard has no leader, restart this node. Repeat the change, for instance with
     `cefasctl cluster add-voter`.
-
-  If all replicas of a shard have crashed, wait some minutes before you replace the disk of
-  one of them. The leader can have kept rows that all logs have lost. A new disk gets them
-  only once the leader has finished its next snapshot.
 - **Splits and range moves** no longer need the writes to stop, and can be tried
   again on any node after an error. Clients that write faster than the rows are
   copied are slowed down. `--writes-quiesced` has no effect any more. For the end of

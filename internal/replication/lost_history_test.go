@@ -3329,18 +3329,26 @@ func TestKeepRows(t *testing.T) {
 		r.crash(6)
 		r.start()
 		r.writes(max(7, first), 12, 2, 100)
-		r.settle(12)
+		r.kept(13, 2)
+		r.settle(13)
 		r.wantNeedsRows()
 		return r
 	}
 
 	t.Run("the leader keeps its own", func(t *testing.T) {
 		r := helpless(t, 5)
-		if err := r.fsm.keepRows(3, 12); err == nil || errors.Is(err, errHalf) || !r.loading {
-			t.Errorf("nothing of term 3 is certain yet: %v (refuses reads: %v)", err, r.loading)
+		if err := r.fsm.canKeepRows(3, 13); err == nil || errors.Is(err, errHalf) {
+			t.Errorf("nothing of term 3 is certain yet: %v", err)
 		}
-		r.batches = 0
-		if err := r.fsm.keepRows(2, 12); err != nil {
+		if err := r.fsm.canKeepRows(2, 13); err != nil {
+			t.Error(err)
+		}
+		for _, wrong := range []place{{13, 3}, {12, 2}, {14, 2}} {
+			if err := r.fsm.keepRows(wrong.term, wrong.index); err == nil || errors.Is(err, errHalf) || !r.loading {
+				t.Errorf("the log has no such entry: %v (refuses reads: %v)", err, r.loading)
+			}
+		}
+		if err := r.fsm.keepRows(2, 13); err != nil {
 			t.Fatal(err)
 		}
 		r.wantSaid("no voter has better rows")
@@ -3353,20 +3361,20 @@ func TestKeepRows(t *testing.T) {
 		if got["only/4"] != 4 || r.loading {
 			t.Errorf("the store has %v, and refuses reads: %v", got, r.loading)
 		}
-		if err := r.fsm.keepRows(2, 12); err != nil || r.fsm.needsRows() {
+		if err := r.fsm.keepRows(2, 13); err != nil || r.fsm.needsRows() {
 			t.Errorf("once more: %v (needs rows: %v)", err, r.fsm.needsRows())
 		}
-		r.settle(12)
+		r.settle(13)
 		r.wantSettled(true)
 		r.wantComplete(false) // the log does not have all that the store has
-		r.commit(12)
-		r.writes(13, 13, 2, 100)
 		r.commit(13)
-		r.snapshot(13, 2)
+		r.writes(14, 14, 2, 100)
+		r.commit(14)
+		r.snapshot(14, 2)
 		r.wantComplete(true)
 		want := testContents(t, r.store)
 		r.start()
-		r.wantBase(13, 2)
+		r.wantBase(14, 2)
 		if got := testContents(t, r.store); !maps.Equal(got, want) || r.loading {
 			t.Errorf("after a start the store has %v, and refuses reads: %v; want %v", got, r.loading, want)
 		}
@@ -3385,9 +3393,10 @@ func TestKeepRows(t *testing.T) {
 		r.start()
 		r.snaps.raw[damaged.ID] = nil
 		r.writes(10, 12, 2, 100)
-		r.settle(12)
+		r.kept(13, 2)
+		r.settle(13)
 		r.wantNeedsRows()
-		if err := r.fsm.keepRows(2, 12); err != nil {
+		if err := r.fsm.keepRows(2, 13); err != nil {
 			t.Fatal(err)
 		}
 		r.wantComplete(false) // a new node would get the damaged one
@@ -3397,8 +3406,10 @@ func TestKeepRows(t *testing.T) {
 		if err := r.log.DeleteRange(logKeyPrefix, logKey(12), nil); err != nil {
 			t.Fatal(err)
 		}
-		if err := r.fsm.keepRows(2, 12); !errors.Is(err, errHalf) || !r.loading {
-			t.Errorf("entry 11 is nowhere: %v (refuses reads: %v)", err, r.loading)
+		for what, err := range map[string]error{"canKeepRows": r.fsm.canKeepRows(2, 13), "keepRows": r.fsm.keepRows(2, 13)} {
+			if !errors.Is(err, errHalf) || !r.loading {
+				t.Errorf("entry 11 is nowhere: %s: %v (refuses reads: %v)", what, err, r.loading)
+			}
 		}
 	})
 	t.Run("only a part of a snapshot", func(t *testing.T) {
@@ -3411,10 +3422,12 @@ func TestKeepRows(t *testing.T) {
 		if err := r.fsm.Restore(source); err == nil {
 			t.Error("no error")
 		}
-		r.settle(12)
+		r.settle(13)
 		r.wantNeedsRows()
-		if err := r.fsm.keepRows(2, 12); !errors.Is(err, errHalf) || !r.loading {
-			t.Errorf("the store has the half of a snapshot: %v (refuses reads: %v)", err, r.loading)
+		for what, err := range map[string]error{"canKeepRows": r.fsm.canKeepRows(2, 13), "keepRows": r.fsm.keepRows(2, 13)} {
+			if !errors.Is(err, errHalf) || !r.loading {
+				t.Errorf("the store has the half of a snapshot: %s: %v (refuses reads: %v)", what, err, r.loading)
+			}
 		}
 	})
 }
