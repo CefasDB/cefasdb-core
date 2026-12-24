@@ -699,6 +699,7 @@ func (d *DB) Barrier(timeout time.Duration) error {
 			return err
 		}
 		// The store may have to change even if no command follows. A barrier does not reach it.
+		d.fsm.lead(d.raft.LastIndex())
 		return applyResult(d.raft.Apply(nil, timeout))
 	}
 	return mapApplyError(d.raft.Barrier(timeout).Error())

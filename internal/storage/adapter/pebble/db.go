@@ -428,7 +428,8 @@ func (d *DB) Metrics() pebbledb.Metrics {
 	return *m
 }
 
-// Get returns the value at key. Returns (nil, ErrNotFound) on miss.
+// Get returns the value at key. Returns (nil, ErrNotFound) on miss. Like Has, HasValue and
+// Iter, it fails with ErrLoading if the store does not have all its rows.
 //
 // Point reads bypass the read lane: the lane round-trip (~500 ns
 // channel send + worker pickup + done signal) costs more than the
@@ -436,7 +437,12 @@ func (d *DB) Metrics() pebbledb.Metrics {
 // safe. The lane stays in place for Iter/Scan/Query — long-running
 // work where serialization keeps tail latency bounded.
 func (d *DB) Get(key []byte) ([]byte, error) {
-	return d.getNoLane(key)
+	before := d.own()
+	value, err := d.getNoLane(key)
+	if d.own().loadedSince(before) {
+		return nil, ErrLoading
+	}
+	return value, err
 }
 
 func (d *DB) getNoLane(key []byte) ([]byte, error) { return d.getFrom(d.db, key) }
@@ -462,13 +468,25 @@ func (d *DB) getFrom(r pebbledb.Reader, key []byte) ([]byte, error) {
 // Has reports membership without copying the value. Bypasses the read
 // lane for the same reason as Get; see the Get docstring.
 func (d *DB) Has(key []byte) (bool, error) {
-	return d.hasNoLane(key)
+	before := d.own()
+	found, err := d.hasNoLane(key)
+	if d.own().loadedSince(before) {
+		return false, ErrLoading
+	}
+	return found, err
 }
 
 // HasValue reports whether key has this value, without copying it. Bypasses
 // the read lane for the same reason as Get; see the Get docstring.
 func (d *DB) HasValue(key, value []byte) (bool, error) {
+	before := d.own()
 	v, closer, err := d.db.Get(key)
+	if d.own().loadedSince(before) {
+		if err == nil {
+			_ = closer.Close()
+		}
+		return false, ErrLoading
+	}
 	if err == pebbledb.ErrNotFound {
 		return false, nil
 	}
@@ -813,11 +831,16 @@ func (d *DB) Iter(lower, upper []byte) (*pebbledb.Iterator, error) {
 // service level read lane. Caller MUST Close.
 func (d *DB) IterCtx(ctx context.Context, lower, upper []byte) (*pebbledb.Iterator, error) {
 	var it *pebbledb.Iterator
+	before := d.own()
 	err := d.runReadCtx(ctx, func() error {
 		var err error
 		it, err = d.iterNoLane(lower, upper)
 		return err
 	})
+	if err == nil && d.own().loadedSince(before) {
+		_ = it.Close()
+		return nil, ErrLoading
+	}
 	return it, err
 }
 

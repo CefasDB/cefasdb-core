@@ -172,7 +172,7 @@ func ownedOps() []ownedOp {
 
 func storeDigest(t *testing.T, db *DB) uint64 {
 	t.Helper()
-	it, err := db.Iter([]byte(storage.Namespace), []byte("cefas0"))
+	it, err := db.iterNoLane([]byte(storage.Namespace), []byte("cefas0")) // also while it is loading
 	requireLockTestSuccess(t, err)
 	defer it.Close()
 	var sum uint64

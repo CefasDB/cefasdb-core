@@ -9,6 +9,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"io"
+	"math"
 	"sync"
 	"sync/atomic"
 
@@ -40,20 +41,21 @@ type fsm struct {
 	out     io.Writer     // for what the operator should know
 	cuts    atomic.Uint64 // how often the log has lost its end, or may have
 	settled atomic.Uint64 // up to which of these cuts the store agrees with the log
+	partial atomic.Bool   // the store lacks rows, and refuses reads: see mark.lacks
 
-	mu      sync.Mutex // Raft calls one after the other, but settleNow comes from elsewhere
-	last    mark       // the last entry that the store has
-	has     uint64     // up to where it has the log, unless in doubt: entries after last can be without effect
-	seen    uint64     // the last entry from Raft, which is before last after a start
-	told    mark       // the last entry that subscribers got: a store that begins again does not repeat them
-	partial bool       // between load and loaded
+	mu   sync.Mutex // Raft calls one after the other, but settleNow comes from elsewhere
+	last mark       // the last entry that the store has
+	has  place      // up to where it has the log, unless in doubt: entries after last can be without effect
+	seen uint64     // the last entry from Raft, which is before last after a start
+	told place      // the last entry that subscribers got: a store that begins again does not repeat them
+	led  uint64     // see lead
 }
 
 // inTerm is the Extensions of a log entry that takes effect only in one term.
 func inTerm(term uint64) []byte { return binary.BigEndian.AppendUint64(nil, term) }
 
 func newFSM(pebble *pebbledb.DB, applier CommittedBatchApplier) *fsm {
-	return &fsm{pebble: pebble, applier: applier, out: io.Discard}
+	return &fsm{pebble: pebble, applier: applier, out: io.Discard, led: math.MaxUint64}
 }
 
 // AttachPublisher wires a Publisher onto the FSM. After this call
@@ -85,11 +87,17 @@ func (f *fsm) Apply(log *hraft.Log) any {
 		}
 	}
 	f.seen = log.Index
-	if log.Index <= f.has {
+	if log.Index <= f.has.index {
 		return nil
 	}
-	f.has = log.Index
-	return f.apply(log)
+	f.has = placeOf(log)
+	if err := f.apply(log); err != nil {
+		return err
+	}
+	if err := f.loaded(); err != nil {
+		return fmt.Errorf("fsm apply: %w", err)
+	}
+	return nil
 }
 
 func (f *fsm) apply(log *hraft.Log) any {
@@ -103,11 +111,13 @@ func (f *fsm) apply(log *hraft.Log) any {
 	if err != nil {
 		return fmt.Errorf("fsm apply: decode raft payload: %w", err)
 	}
+	was, lacks := f.last.was, f.last.lacks
 	f.last = markOf(f.history.log, log)
+	f.last.was, f.last.lacks = was, lacks
 	applied := f.last.encode()
 	isNew := f.last.after(f.told)
 	if isNew {
-		f.told = f.last
+		f.told = f.last.place
 	}
 
 	if f.publisher != nil && isNew {
@@ -159,41 +169,61 @@ func (f *fsm) Snapshot() (hraft.FSMSnapshot, error) {
 func (f *fsm) Restore(rc io.ReadCloser) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	if err := f.load(rc); err != nil {
+	var as mark
+	if snapshot, ok := snapshotOf(rc); ok {
+		as = mark{log: f.history.log, place: place{snapshot.Index, snapshot.Term}}
+	}
+	if err := f.load(rc, as); err != nil {
 		return err
 	}
 	return f.loaded()
 }
 
-// load replaces the store. Until loaded runs, the store refuses reads: they must not see it
-// half replaced.
-func (f *fsm) load(rc io.ReadCloser) error {
+// load replaces the store with a snapshot, which has the mark as. Reads must not see the store
+// half replaced, nor older than it was: it refuses them until it is there again, or knows that
+// the entries up to there are lost. The mark says so from the first batch on, because the node
+// can crash.
+func (f *fsm) load(rc io.ReadCloser, as mark) error {
 	defer rc.Close()
-	f.partial = true
-	if store, ok := f.applier.(replaceable); ok {
-		store.StoreReplacing()
-	}
-	if err := readSnapshot(rc, f.pebble); err != nil {
+	as.was, as.lacks = f.last.last(), true
+	f.last, f.has, f.seen = mark{was: as.was, lacks: true}, place{}, 0
+	f.replacing()
+	if err := readSnapshot(rc, f.pebble, f.last.encode()); err != nil {
 		return fmt.Errorf("fsm restore: %w", err)
 	}
-	f.last, f.has, f.seen = mark{log: f.history.log}, 0, 0
-	if snapshot, ok := snapshotOf(rc); ok {
-		f.last.index, f.last.term = snapshot.Index, snapshot.Term
-		f.has, f.seen = snapshot.Index, snapshot.Index
-		if err := f.pebble.Set(storage.AppliedKey, f.last.encode(), pebbledb.NoSync); err != nil {
-			return fmt.Errorf("fsm restore: %w", err)
-		}
+	f.last, f.has, f.seen = as, as.place, as.index
+	return f.keepMark()
+}
+
+func (f *fsm) keepMark() error {
+	if err := f.pebble.Set(storage.AppliedKey, f.last.encode(), pebbledb.NoSync); err != nil {
+		return fmt.Errorf("fsm restore: %w", err)
 	}
 	return nil
 }
 
+func (f *fsm) replacing() {
+	f.partial.Store(true)
+	if store, ok := f.applier.(replaceable); ok {
+		store.StoreReplacing()
+	}
+}
+
+// loaded lets the store answer reads again, if it was replaced and has all its rows now.
 func (f *fsm) loaded() error {
+	if !f.partial.Load() || f.last.was.after(f.has) {
+		return nil
+	}
+	f.last.was, f.last.lacks = f.has, false
+	if err := f.keepMark(); err != nil {
+		return err
+	}
 	if store, ok := f.applier.(replaceable); ok {
 		if err := store.StoreReplaced(); err != nil {
 			return fmt.Errorf("fsm restore: %w", err)
 		}
 	}
-	f.partial = false
+	f.partial.Store(false)
 	return nil
 }
 

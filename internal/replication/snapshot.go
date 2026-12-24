@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -113,12 +114,16 @@ func emptySnapshot() []byte {
 	return append(raw, snapshotTagEOF)
 }
 
+// snapshotBatch is how many keys go into the store at once.
+var snapshotBatch = 1024
+
 // readSnapshot drains r and applies every (k, v) pair to db. Before
 // streaming new keys it wipes the existing cefas/ range so the
 // follower's state ends up exactly matching the leader at snapshot
 // time. The raft/ range is left alone — log and stable state belong
-// to the local node, not the snapshot stream.
-func readSnapshot(r io.Reader, db *pebbledb.DB) error {
+// to the local node, not the snapshot stream. The store gets the mark
+// (storage.AppliedKey) at the moment when it loses its old keys.
+func readSnapshot(r io.Reader, db *pebbledb.DB, mark []byte) error {
 	br := bufio.NewReader(r)
 
 	header := make([]byte, len(snapshotMagic))
@@ -136,14 +141,12 @@ func readSnapshot(r io.Reader, db *pebbledb.DB) error {
 		return fmt.Errorf("snapshot version %d not supported (this build expects %d)", version, snapshotVersionV1)
 	}
 
-	if err := db.DeleteRange([]byte(snapshotStatePrefix), []byte(snapshotStateEnd), pebbledb.NoSync); err != nil {
+	batch := db.NewBatch()
+	defer func() { _ = batch.Close() }() // the last one: others can use the first again by then
+	if err := errors.Join(batch.DeleteRange([]byte(snapshotStatePrefix), []byte(snapshotStateEnd), nil), batch.Set(storage.AppliedKey, mark, nil)); err != nil {
 		return fmt.Errorf("snapshot wipe: %w", err)
 	}
-
-	batch := db.NewBatch()
-	defer batch.Close()
-	const flushEvery = 1024
-	pending := 0
+	pending := 1 // an empty snapshot wipes the store, too
 
 	var lenBuf [4]byte
 	for {
@@ -180,7 +183,7 @@ func readSnapshot(r io.Reader, db *pebbledb.DB) error {
 			return fmt.Errorf("snapshot batch set: %w", err)
 		}
 		pending++
-		if pending >= flushEvery {
+		if pending >= snapshotBatch {
 			if err := batch.Commit(pebbledb.NoSync); err != nil {
 				return fmt.Errorf("snapshot batch commit: %w", err)
 			}

@@ -38,8 +38,9 @@ the last section.
 ## During the upgrade
 
 - Restart the nodes one after another, as usual. The first start of each node
-  applies its Raft log once more, as every start did until now. Later starts go
-  on where the node was.
+  applies its Raft log once more, as every start did until now. Meanwhile the
+  node no longer answers with old rows: requests wait, and fail with
+  `Unavailable` (503) after 10 seconds. Later starts go on where the node was.
 - Do not split a shard or move a range while nodes of both versions run.
 - Materialized views and global indexes are built once more. That begins by
   itself within a second or two after the last node was upgraded, whatever
@@ -146,7 +147,9 @@ not an empty list.
   is as before. New: votes, changes of tables, views, indexes and the placement, and
   each step of a split always wait for the disk. After a crash that took the
   end of the log, all replicas of a shard get the same rows again, and a shard with one
-  replica keeps what its store has. The log of the server says so.
+  replica keeps what its store has. A node that has to load rows again does not
+  answer without them: its requests wait, as at the first start. The log of the server
+  says so.
 - **Splits and range moves** no longer need the writes to stop, and can be tried
   again on any node after an error. Clients that write faster than the rows are
   copied are slowed down. `--writes-quiesced` has no effect any more. For the end of

@@ -247,7 +247,7 @@ func (d *DB) memoryLoad(table string, load *memLoad) {
 }
 
 func (d *DB) readPrimaryRows(table string) (map[string][]byte, error) {
-	it, err := d.Iter(storage.PrefixPrimaryAll(table))
+	it, err := d.iterNoLane(storage.PrefixPrimaryAll(table))
 	if err != nil {
 		return nil, err
 	}

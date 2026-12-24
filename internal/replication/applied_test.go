@@ -166,8 +166,8 @@ func (r *replica) crash(last uint64) {
 	}
 }
 
-// snapshot keeps the store as a snapshot that ends with an entry.
-func (r *replica) snapshot(index, term uint64) {
+// snapshot keeps the store as a snapshot that ends with an entry. It returns all snapshots.
+func (r *replica) snapshot(index, term uint64) *testSnapshots {
 	r.t.Helper()
 	snap := r.store.NewSnapshot()
 	defer snap.Close()
@@ -181,6 +181,7 @@ func (r *replica) snapshot(index, term uint64) {
 	meta := &hraft.SnapshotMeta{Version: hraft.SnapshotVersionMax, ID: fmt.Sprint(index), Index: index, Term: term}
 	r.snaps.metas = append([]*hraft.SnapshotMeta{meta}, r.snaps.metas...)
 	r.snaps.raw[meta.ID] = raw.Bytes()
+	return r.snaps
 }
 
 // want fails if the store is not what these entries of the log make, after some rows that
@@ -282,6 +283,17 @@ func TestStoreFollowsItsLog(t *testing.T) {
 		return r
 	}
 
+	t.Run("a new node", func(t *testing.T) {
+		r := newReplica(t)
+		r.logs, _ = newRaftStores(r.log, false)
+		if err := r.logs.StoreLog(&hraft.Log{Index: 1, Term: 1, Type: hraft.LogConfiguration, Data: hraft.EncodeConfiguration(configurationOf("n1", "n2"))}); err != nil {
+			t.Fatal(err)
+		}
+		r.noop(2, 2)
+		r.start()
+		r.want(0, nil, 1, 0) // no write is missing, so there is nothing to wait for
+		r.wantSaid("")
+	})
 	t.Run("a start goes on", func(t *testing.T) {
 		r := tenWrites(t)
 		if !r.start() {
@@ -318,14 +330,12 @@ func TestStoreFollowsItsLog(t *testing.T) {
 		r.want(1, nil, 1, 12)
 	})
 	t.Run("the store is older than the snapshot", func(t *testing.T) {
-		r := tenWrites(t)
-		old := r.store
-		r.store = openMemPebble(t)
+		r := newReplica(t)
 		r.start()
+		r.writes(1, 10, 1, 0)
 		r.commit(5)
-		old, r.store = r.store, old
-		r.snapshot(8, 1) // of all ten, which shows where the store comes from
-		r.store, r.batches = old, 0
+		r.snaps = tenWrites(t).snapshot(8, 1) // of all ten, which shows where the store comes from
+		r.batches = 0
 		if r.start() {
 			t.Error("the store lacks writes")
 		}
@@ -339,6 +349,40 @@ func TestStoreFollowsItsLog(t *testing.T) {
 		r.commit(10)
 		r.want(2, map[string]uint64{"mine": 0}, 1, 10)
 	})
+	for _, c := range []string{"an earlier version leaves no mark", "an earlier version leaves no mark, and there is a snapshot", "somebody deletes the store"} {
+		t.Run(c, func(t *testing.T) {
+			r := tenWrites(t)
+			r.noop(11, 2)
+			passed := uint64(0)
+			switch {
+			case strings.HasSuffix(c, "store"):
+				r.store = openMemPebble(t)
+			case strings.HasSuffix(c, "snapshot"):
+				r.snapshot(4, 1)
+				passed = 4
+				fallthrough
+			default:
+				if err := r.store.Delete(storage.AppliedKey, nil); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if r.start() {
+				t.Error("the store does not know what it has")
+			}
+			for ; passed < 10; passed++ {
+				if !r.loading {
+					t.Errorf("a reader sees the store after entry %d", passed)
+				}
+				if passed == 6 {
+					r.start() // it knows more by now
+				}
+				r.commit(passed + 1)
+			}
+			r.want(r.batches, nil, 1, 10)
+			r.settle(11)
+			r.wantDoubt(false)
+		})
+	}
 	t.Run("another log", func(t *testing.T) {
 		r := tenWrites(t)
 		before := testContents(t, r.store)
@@ -429,8 +473,8 @@ func TestStoreFollowsItsLog(t *testing.T) {
 		r.want(8, nil, 1, 8)
 		r.wantDoubt(false)
 		r.wantSaid("begins again")
-		if r.seen != 2 { // the last ones, that Raft passed on
-			t.Errorf("a reader sees the store go through %d batches, want 2", r.seen)
+		if r.seen != 1 { // the last one: without that before it, the ten writes may not be lost
+			t.Errorf("a reader sees the store go through %d batches, want 1", r.seen)
 		}
 	})
 	t.Run("another end, and no command", func(t *testing.T) {
@@ -518,6 +562,15 @@ func TestStoreFollowsItsLog(t *testing.T) {
 		r.writes(8, 8, 2, 100)
 		r.commit(8)
 		want("a start", 108)
+		r.log = openMemPebble(t)
+		r.start()
+		r.fsm.AttachPublisher(subscribers)
+		r.writes(1, 2, 1, 300)
+		r.commit(2)
+		want("another log", 301, 302)
+		r.writes(3, 8, 1, 300)
+		r.commit(8)
+		want("more of it", 303, 304, 305, 306, 307, 308)
 		r.crash(5)
 		r.start()
 		r.fsm.AttachPublisher(subscribers)
@@ -563,6 +616,27 @@ func TestStoreFollowsItsLog(t *testing.T) {
 			t.Errorf("the store has %v, and refuses reads: %v; want %v", got, r.loading, want)
 		}
 		r.wantSettled(true)
+	})
+	t.Run("a crash brings back another end than that of a snapshot, just as long", func(t *testing.T) {
+		from := newReplica(t)
+		from.start()
+		from.writes(1, 10, 3, 200)
+		from.commit(10)
+		from.snapshot(10, 3)
+		from.writes(11, 12, 3, 200)
+		from.commit(12)
+		r := tenWrites(t)
+		r.snaps = from.snaps
+		r.crash(0)
+		r.writes(11, 12, 3, 200)
+		if r.start() {
+			t.Error("the store does not have the snapshot")
+		}
+		r.commit(12)
+		if got, want := testContents(t, r.store), testContents(t, from.store); !maps.Equal(got, want) {
+			t.Errorf("the store has %v, want %v", got, want)
+		}
+		r.wantDoubt(false)
 	})
 	t.Run("a snapshot is newer than the log", func(t *testing.T) {
 		for _, again := range []bool{true, false} {
@@ -637,14 +711,23 @@ func TestStoreFollowsItsLog(t *testing.T) {
 		r.wantDoubt(false)
 	})
 	t.Run("a new leader does not wait for the end", func(t *testing.T) {
-		r := lostEnd(t)
-		r.writes(7, 8, 1, 100)
-		if err := r.logs.StoreLog(&hraft.Log{Index: 9, Term: 1, Type: hraft.LogCommand}); err != nil {
-			t.Fatal(err)
+		for _, leads := range []bool{false, true} {
+			r := lostEnd(t)
+			had := testContents(t, r.store)
+			r.writes(7, 8, 1, 100)
+			if err := r.logs.StoreLog(&hraft.Log{Index: 9, Term: 1, Type: hraft.LogCommand}); err != nil {
+				t.Fatal(err)
+			}
+			if leads {
+				r.fsm.lead(8)
+			}
+			r.commit(9)
+			if r.wantDoubt(!leads); leads {
+				r.want(8, nil, 1, 9)
+			} else {
+				r.want(0, had, 1, 0) // the command can be that of an earlier leader
+			}
 		}
-		r.commit(9)
-		r.want(8, nil, 1, 9)
-		r.wantDoubt(false)
 	})
 	t.Run("another end after a snapshot", func(t *testing.T) {
 		r := newReplica(t)
@@ -840,7 +923,7 @@ func TestStoreFollowsItsLog(t *testing.T) {
 	t.Run("a mark that another store has sent", func(t *testing.T) {
 		r := tenWrites(t)
 		raw := binary.BigEndian.AppendUint32([]byte(snapshotMagic), snapshotVersionV1)
-		foreign := mark{log: r.fsm.history.log, index: 99, term: 1}
+		foreign := mark{log: r.fsm.history.log, place: place{99, 1}}
 		for key, value := range map[string][]byte{string(storage.AppliedKey): foreign.encode(), testRows + "row/1": binary.BigEndian.AppendUint64(nil, 5)} {
 			raw = append(raw, snapshotTagEntry)
 			raw = append(binary.BigEndian.AppendUint32(raw, uint32(len(key))), key...)
@@ -849,8 +932,8 @@ func TestStoreFollowsItsLog(t *testing.T) {
 		if err := r.fsm.Restore(io.NopCloser(bytes.NewReader(append(raw, snapshotTagEOF)))); err != nil {
 			t.Fatal(err)
 		}
-		if m, err := readMark(r.store); err != nil || m != (mark{}) {
-			t.Errorf("mark %+v (%v), want none", m, err)
+		if m, err := readMark(r.store); err != nil || m != (mark{was: place{10, 1}, lacks: true}) {
+			t.Errorf("mark %+v (%v), want one that says only where the store was", m, err)
 		}
 		if got := testContents(t, r.store); !maps.Equal(got, map[string]uint64{"row/1": 5}) {
 			t.Errorf("the store has %v", got)

@@ -568,7 +568,7 @@ func (d *DB) loadPersistedChangeIndex() (uint64, error) {
 // recover from a stale ChangeCounterKey after an unclean shutdown.
 func (d *DB) scanMaxChangeIndex() (uint64, error) {
 	lower, upper := storage.PrefixChangeLog()
-	it, err := d.Iter(lower, upper)
+	it, err := d.iterNoLane(lower, upper)
 	if err != nil {
 		return 0, err
 	}
