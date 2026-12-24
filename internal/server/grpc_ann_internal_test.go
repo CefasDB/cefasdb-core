@@ -3,8 +3,10 @@ package server
 import (
 	"context"
 	"fmt"
+	"slices"
 	"sync"
 	"testing"
+	"time"
 
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -175,6 +177,64 @@ func TestPluginIndexDescriptorSurvivesRestartAndRebuild(t *testing.T) {
 	}
 	if len(topk.GetRows()) == 0 || topk.GetRows()[0].GetItem().GetAttributes()["id"].GetS() != "a" {
 		t.Fatalf("unexpected rows: %+v", topk.GetRows())
+	}
+}
+
+// TestWritesAfterARestartWithAVectorIndex: the descriptor of such an index does not have the
+// name of its plugin. Nobody has asked for a rebuild when the first write comes.
+func TestWritesAfterARestartWithAVectorIndex(t *testing.T) {
+	dir, ctx, table := t.TempDir(), context.Background(), "Docs"
+	open := func() (*pebble.DB, *GRPCServer) {
+		t.Helper()
+		db, err := pebble.Open(pebble.Options{Path: dir})
+		if err != nil {
+			t.Fatal(err)
+		}
+		cat, err := catalog.New(db)
+		if err != nil {
+			t.Fatal(err)
+		}
+		srv := NewGRPCServer(db, cat, nil)
+		srv.AttachPluginRegistry(testANNRegistry(t))
+		return db, srv
+	}
+	db, srv := open()
+	createANNTableAndItems(t, ctx, srv, table)
+	if _, err := srv.CreateIndex(ctx, &cefaspb.CreateIndexRequest{Descriptor_: annDescriptorPB(table)}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	db, srv = open()
+	defer db.Close()
+	time.Sleep(20 * time.Millisecond) // a server loads its indexes before the first client comes
+	key := func(id string) map[string]*cefaspb.AttributeValue {
+		return map[string]*cefaspb.AttributeValue{"id": {Value: &cefaspb.AttributeValue_S{S: id}}}
+	}
+	d := key("d")
+	d["emb"] = testPBVec(0.99, 0.05, 0)
+	if _, err := srv.PutItem(ctx, &cefaspb.PutItemRequest{Table: table, Item: d}); err != nil {
+		t.Errorf("PutItem: %v", err)
+	}
+	if _, err := srv.UpdateItem(ctx, &cefaspb.UpdateItemRequest{Table: table, Key: key("c"), UpdateExpression: "SET emb = :e",
+		ExpressionAttributeValues: map[string]*cefaspb.AttributeValue{":e": testPBVec(1, 0, 0)}}); err != nil {
+		t.Errorf("UpdateItem: %v", err)
+	}
+	if _, err := srv.DeleteItem(ctx, &cefaspb.DeleteItemRequest{Table: table, Key: key("a")}); err != nil {
+		t.Errorf("DeleteItem: %v", err)
+	}
+	found, err := srv.TopK(ctx, &cefaspb.TopKRequest{Table: table, Field: "emb", Target: testPBVec(1, 0, 0), K: 5})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var ids []string
+	for _, row := range found.GetRows() {
+		ids = append(ids, row.GetItem().GetAttributes()["id"].GetS())
+	}
+	if want := []string{"c", "d", "b"}; !slices.Equal(ids, want) {
+		t.Errorf("a search finds %v, want %v", ids, want)
 	}
 }
 
