@@ -27,8 +27,9 @@ func (m *Manager) ApplyPlacement(ctx context.Context, req placement.PlacementApp
 	timeout := applyTimeout(req.TimeoutMS)
 	err = m.change(ctx, timeout, func(ctx context.Context, c *change) error {
 		plan := req.Plan
-		plan.Before = withFences(plan.Before, c.before)
-		plan.After = withFences(plan.After, c.before)
+		plan.Before = withCurrent(plan.Before, c.before)
+		plan.Before.UpdatedAtUnix = c.before.UpdatedAtUnix
+		plan.After = withCurrent(plan.After, c.before)
 		moves := plan.Operation == placement.PlacementOperationSplit || plan.Operation == placement.PlacementOperationRangeMove
 		if moves && samePlacement(c.before, plan.After) {
 			// The plan was applied before.
@@ -83,14 +84,22 @@ func applyResult(plan placement.PlacementPlan, beforeEpoch uint64, status string
 	}
 }
 
-// withFences returns the placement of a plan with the fences that its shards have
-// now. A plan does not change them, and one that came over gRPC lacks them.
-func withFences(cat, current placement.PlacementCatalog) placement.PlacementCatalog {
+// withCurrent returns the placement of a plan with all that no plan changes as the
+// current one has it. A plan that came over gRPC lacks the fences of the shards. And
+// until the first change, each node has a placement of its own, with the time of its
+// start and only its own capacity: the plan of another node would never fit.
+func withCurrent(cat, current placement.PlacementCatalog) placement.PlacementCatalog {
 	cat = cat.Clone()
 	for i := range cat.Shards {
 		cat.Shards[i].Fence = 0
 		if _, now, err := placement.FindShard(current, cat.Shards[i].ID); err == nil {
 			cat.Shards[i].Fence = now.Fence
+		}
+	}
+	for id, node := range cat.Nodes {
+		if now, ok := current.Nodes[id]; ok {
+			node.Capacity, node.LastSeenUnix = now.Capacity, now.LastSeenUnix
+			cat.Nodes[id] = node
 		}
 	}
 	return cat

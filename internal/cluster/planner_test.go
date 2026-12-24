@@ -713,7 +713,7 @@ func TestApplyPlacementRejectsBeforeMismatch(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	plan.Before.UpdatedAtUnix++
+	plan.Before.Shards[0].Epoch++
 	_, err = mgr.ApplyPlacement(context.Background(), placement.PlacementApplyRequest{Plan: plan})
 	if !errors.Is(err, placement.ErrInvalidPlacementPlan) {
 		t.Fatalf("error = %v, want ErrInvalidPlacementPlan", err)

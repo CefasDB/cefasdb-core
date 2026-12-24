@@ -6,7 +6,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net"
+	"reflect"
 	"slices"
 	"strings"
 	"sync"
@@ -237,6 +239,49 @@ func TestMoveOnACluster(t *testing.T) {
 				return nil
 			})
 		})
+	}
+}
+
+// TestPlanFromAnotherNode applies the first plan of a cluster, which another node than the leader
+// has made. Until then each node has a placement of its own, with the second in which it started
+// and only its own capacity.
+func TestPlanFromAnotherNode(t *testing.T) {
+	t.Parallel()
+	cfgs := raftConfigs(t, 2, 2, 2)
+	for i := range cfgs {
+		cfgs[i].NodeCapacity = placement.NodeCapacity{Weight: i + 2, Zone: cfgs[i].SelfID}
+	}
+	c := &raftNodes{cfgs: cfgs, nodes: make([]*Manager, len(cfgs))}
+	t.Cleanup(func() {
+		for _, m := range c.up() {
+			_ = m.Close()
+		}
+	})
+	c.start(t, 0)
+	time.Sleep(time.Until(time.Now().Truncate(time.Second).Add(time.Second)))
+	c.start(t, 1)
+	c.lead(t, 0, 0, 1)
+	before := c.nodes[0].Placement()
+	plan, err := c.nodes[1].PlanPlacement(placement.PlacementPlanRequest{Operation: placement.PlacementOperationSplit, ShardID: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"ok", "already_applied"} {
+		result, err := c.nodes[0].ApplyPlacement(context.Background(), placement.PlacementApplyRequest{Plan: plan, ExpectedEpoch: plan.BeforeEpoch})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := result.Steps[0].Status; got != want {
+			t.Errorf("the plan is %q, want %q", got, want)
+		}
+	}
+	after := c.nodes[0].Placement()
+	if !maps.EqualFunc(before.Nodes, after.Nodes, func(a, b placement.NodeDescriptor) bool { return reflect.DeepEqual(a, b) }) {
+		t.Errorf("the leader knew the nodes %+v, and now %+v", before.Nodes, after.Nodes)
+	}
+	c.waitEpoch(t, after.Epoch)
+	if got := c.nodes[1].Placement(); !samePlacement(got, after) {
+		t.Errorf("n1 has the placement %+v, want %+v", got, after)
 	}
 }
 
