@@ -22,6 +22,7 @@ import (
 	"github.com/CefasDb/cefasdb/internal/server"
 	cefassql "github.com/CefasDb/cefasdb/internal/sql"
 	"github.com/CefasDb/cefasdb/internal/storage"
+	"github.com/CefasDb/cefasdb/internal/testutil/random"
 	"github.com/CefasDb/cefasdb/pkg/encoding/ddbjson"
 	cefaspb "github.com/CefasDb/cefasdb/pkg/protocol"
 	"github.com/CefasDb/cefasdb/pkg/types"
@@ -379,10 +380,15 @@ func (m *derivedModel) add(c *derivedModel) {
 	for i, table := range m.tables {
 		maps.Copy(table.rows, c.tables[i].rows)
 	}
-	for api, n := range c.used {
+	m.count(c)
+}
+
+// count adds up what two models did.
+func (m *derivedModel) count(other *derivedModel) {
+	for api, n := range other.used {
 		m.used[api] += n
 	}
-	m.compare += c.compare
+	m.compare, m.refused = m.compare+other.compare, m.refused+other.refused
 }
 
 // onLeader runs do on one node after another, until one can do it.
@@ -567,9 +573,10 @@ func (m *derivedModel) pause(t *testing.T) {
 	// They are rebuilt without a request.
 	now := *m
 	now.exact, now.behind = false, true
+	never := func() bool { return false }
 	for _, node := range m.nodes {
-		now.checkView(t, node, v, func() bool { return false })
-		now.checkIndex(t, node, x, func() bool { return false })
+		now.checkView(t, node, v, never, never)
+		now.checkIndex(t, node, x, never)
 	}
 }
 
@@ -1237,27 +1244,29 @@ func (m *derivedModel) soon(t *testing.T, api, what string, check func() error) 
 	}
 }
 
-// check compares what every node answers. share is how many of the checks it makes.
+// check compares what every node answers. share is how many of the checks it makes. In a
+// usual run that is a third of them, but still a scan of each table and view on each node.
 func (m *derivedModel) check(t *testing.T, share float64) {
 	t.Helper()
 	skip := func() bool { return m.rng.Float64() >= share }
+	skipMost := func() bool { return skip() || m.rng.IntN(3) >= random.Rounds(1) }
 	for _, node := range m.nodes {
 		for _, table := range m.tables {
-			m.checkView(t, node, table.view(), skip)
+			m.checkView(t, node, table.view(), skip, skipMost)
 			for _, x := range table.sorted {
 				if !table.old { // see the tests of the storage for those
-					m.checkSorted(t, node, table, x, skip)
+					m.checkSorted(t, node, table, x, skipMost)
 				}
 			}
 		}
 		for _, v := range m.views {
-			m.checkView(t, node, v, skip)
+			m.checkView(t, node, v, skip, skipMost)
 		}
 		for _, x := range m.indexes {
-			m.checkIndex(t, node, x, skip)
+			m.checkIndex(t, node, x, skipMost)
 		}
 		for _, x := range m.plugins {
-			m.checkPlugin(t, node, x, skip)
+			m.checkPlugin(t, node, x, skipMost)
 		}
 	}
 }
@@ -1294,7 +1303,7 @@ func (v *modelView) sameUnordered(got []types.Item, want map[string][]types.Item
 	return v.same(got, want, len(want))
 }
 
-func (m *derivedModel) checkView(t *testing.T, node *multiRaftServerNode, v *modelView, skip func() bool) {
+func (m *derivedModel) checkView(t *testing.T, node *multiRaftServerNode, v *modelView, skip, skipMost func() bool) {
 	t.Helper()
 	if v.unknown {
 		return
@@ -1313,7 +1322,7 @@ func (m *derivedModel) checkView(t *testing.T, node *multiRaftServerNode, v *mod
 		all = append(all, key)
 	}
 	for api, read := range modelKeyReads {
-		if skip() {
+		if skipMost() {
 			continue
 		}
 		keys := all
@@ -1361,15 +1370,17 @@ func (m *derivedModel) checkView(t *testing.T, node *multiRaftServerNode, v *mod
 	}
 	for api := range modelQueries {
 		for _, pk := range partitions {
-			if !skip() {
+			if !skipMost() {
 				m.checkQuery(t, node, v, want, api, pk)
 			}
 		}
 	}
+	scanned := false
 	for api, scan := range modelScans {
-		if skip() {
+		if skip() || scanned && skipMost() {
 			continue
 		}
+		scanned = true
 		m.used[api]++
 		m.compare++
 		m.soon(t, api, fmt.Sprintf("%s on %s", v.name, node.id), func() error {

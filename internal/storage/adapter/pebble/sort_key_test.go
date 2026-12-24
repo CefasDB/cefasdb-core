@@ -13,6 +13,7 @@ import (
 
 	"github.com/CefasDb/cefasdb/internal/spatial"
 	"github.com/CefasDb/cefasdb/internal/storage"
+	"github.com/CefasDb/cefasdb/internal/testutil/random"
 	"github.com/CefasDb/cefasdb/pkg/types"
 )
 
@@ -231,7 +232,7 @@ func (m *orderedRows) checkKeys(t *testing.T, what string, db *DB, has func(toke
 // the table and in its indexes, and compares every read with the rows that there are.
 func TestOrderedTable(t *testing.T) {
 	for _, class := range []string{types.StorageClassDisk, types.StorageClassMemory} {
-		for seed := range uint64(4) {
+		for _, seed := range random.Seeds(4) {
 			t.Run(fmt.Sprintf("%s %d", class, seed), func(t *testing.T) {
 				t.Parallel()
 				ctx := context.Background()

@@ -159,6 +159,13 @@ make ci                 # vet + lint + test + cover + sec
 `make help` lists the full set of quality targets (`fmt`, `lint`,
 `vet`, `mut`, `sec`, `bench`).
 
+The random tests are short by default, and each CI run uses another seed, which
+its log shows. To repeat a seed, or to run them for longer:
+
+```sh
+CEFAS_TEST_SEED=7 CEFAS_TEST_ROUNDS=4 go test -race -timeout 60m ./internal/server
+```
+
 ## Community
 
 - [GitHub Discussions](https://github.com/orgs/CefasDb/discussions) —

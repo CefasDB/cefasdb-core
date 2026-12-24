@@ -22,6 +22,7 @@ import (
 // have no tokens of clients. They need one of their own to read the shards of each other, to
 // build a view and to clear a table that was dropped.
 func TestSecuredCluster(t *testing.T) {
+	t.Parallel()
 	const rows = 60
 	ctx := context.Background()
 	keys := newMockJWKS(t)

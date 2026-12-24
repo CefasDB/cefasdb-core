@@ -25,6 +25,7 @@ import (
 	"github.com/CefasDb/cefasdb/internal/plugin/builtin/haversine"
 	"github.com/CefasDb/cefasdb/internal/plugin/builtin/vectorlsh"
 	"github.com/CefasDb/cefasdb/internal/storage"
+	"github.com/CefasDb/cefasdb/internal/testutil/random"
 	"github.com/CefasDb/cefasdb/pkg/plugin"
 	cefaspb "github.com/CefasDb/cefasdb/pkg/protocol"
 	"github.com/CefasDb/cefasdb/pkg/types"
@@ -270,7 +271,7 @@ func (m *derivedModel) checkFound(t *testing.T, api, what string, want []types.I
 // newSearchModel has rows that were there before the indexes, and others that came later.
 func newSearchModel(t *testing.T, c *testCluster) *derivedModel {
 	t.Helper()
-	m := newDerivedModel(t, testSeed(), false, "", c.nodes...)
+	m := newDerivedModel(t, random.Seed(), false, "", c.nodes...)
 	m.views, m.indexes = nil, nil
 	for range 100 {
 		m.write(t)
@@ -284,6 +285,7 @@ func newSearchModel(t *testing.T, c *testCluster) *derivedModel {
 
 // TestEveryNodeSearchesAllRows has nodes with the rows of two shards each.
 func TestEveryNodeSearchesAllRows(t *testing.T) {
+	t.Parallel()
 	c := newTestCluster(t, 3, 7, 1, false)
 	m := newSearchModel(t, c)
 	m.exact = true // each shard has one replica, which is never behind
@@ -406,6 +408,7 @@ func checkSearchOfOneShard(t *testing.T, c *testCluster, x *modelPlugin) {
 
 // TestSearchAsksAnotherReplica has a node whose answers to the others break off.
 func TestSearchAsksAnotherReplica(t *testing.T) {
+	t.Parallel()
 	c := newTestCluster(t, 4, 3, 2, false)
 	m := newSearchModel(t, c)
 	for _, node := range c.nodes {
@@ -430,6 +433,7 @@ func (p hookedIndex) Query(desc index.Descriptor, q plugin.IndexQuery) (plugin.C
 // TestShardSplitsDuringASearch gives half of the rows that a query has just found to another
 // shard. They must not come twice.
 func TestShardSplitsDuringASearch(t *testing.T) {
+	t.Parallel()
 	c := newTestCluster(t, 1, 2, 1, false)
 	var splits atomic.Bool
 	registry := plugin.NewRegistry()

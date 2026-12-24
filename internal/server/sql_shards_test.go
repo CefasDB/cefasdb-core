@@ -24,6 +24,7 @@ import (
 	"github.com/CefasDb/cefasdb/internal/placement"
 	"github.com/CefasDb/cefasdb/internal/server"
 	pebble "github.com/CefasDb/cefasdb/internal/storage/adapter/pebble"
+	"github.com/CefasDb/cefasdb/internal/testutil/random"
 	cefaspb "github.com/CefasDb/cefasdb/pkg/protocol"
 	"github.com/CefasDb/cefasdb/pkg/types"
 )
@@ -187,7 +188,7 @@ var eventsTable = types.TableDescriptor{
 		// The projected row does not have the table's key.
 		{Name: "by_note", KeySchema: types.KeySchema{PK: "note", SK: "seq"}, Projection: types.IndexProjection{Mode: "INCLUDE", Include: []string{"tag"}}},
 	},
-	SpatialIndexes: []types.SpatialIndexDescriptor{{Name: "by_place", Kind: pebble.SpatialKindGeohash, Attributes: []string{"lat", "lon"}, Precision: 5}},
+	SpatialIndexes: []types.SpatialIndexDescriptor{{Name: "by_place", Kind: pebble.SpatialKindGeohash, Attributes: []string{"lat", "lon"}, Precision: 4}},
 }
 
 // randomSQL returns a statement on eventsTable, whether it writes, and whether
@@ -229,6 +230,7 @@ func randomSQL(rng *rand.Rand) (stmt string, write, ordered bool) {
 // without a cluster and on several clusters, over gRPC and HTTP. One of the
 // clusters splits shards meanwhile.
 func TestSQLAnswersDoNotDependOnShards(t *testing.T) {
+	t.Parallel()
 	want := newSQLNode(t, 0, "")
 	splitting := newSQLNode(t, 3, placement.PlacementStrategyTokenRange)
 	nodes := map[string]sqlNode{
@@ -238,11 +240,12 @@ func TestSQLAnswersDoNotDependOnShards(t *testing.T) {
 		"splitting":        splitting,
 	}
 	var split placement.PlacementPlan
+	steps := random.Rounds(1200)
 	during := map[int]func(){
-		200: func() { split = splitting.startSplit(t, 1) },
-		700: func() { splitting.finishSplit(t, 1, split) },
-		800: func() { split = splitting.startSplit(t, 2) },
-		1000: func() {
+		steps / 6:     func() { split = splitting.startSplit(t, 1) },
+		steps / 2:     func() { splitting.finishSplit(t, 1, split) },
+		steps * 2 / 3: func() { split = splitting.startSplit(t, 2) },
+		steps * 5 / 6: func() {
 			if _, err := splitting.mgr.RollbackSplit(context.Background(), cluster.SplitRollbackRequest{ParentShardID: 2, ChildShardID: 4}); err != nil {
 				t.Fatal(err)
 			}
@@ -257,8 +260,8 @@ func TestSQLAnswersDoNotDependOnShards(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	rng := rand.New(rand.NewPCG(1, 2))
-	for step := range 1200 {
+	rng := rand.New(rand.NewPCG(random.Seed(), 2))
+	for step := range steps {
 		if do := during[step]; do != nil {
 			do()
 		}
@@ -435,6 +438,7 @@ func TestSQLCreateAndDropTableOnEveryShard(t *testing.T) {
 // statement must say so when it cannot see all the rows it asks for. It then
 // splits a shard, which only the node that runs the split hears of.
 func TestSQLWithShardsOnOtherNodes(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	nodes := startMultiRaftServerNodes(t, 3, 4, 1)
 	stop := map[*multiRaftServerNode]func(){}

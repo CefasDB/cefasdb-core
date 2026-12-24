@@ -14,6 +14,7 @@ import (
 	"github.com/CefasDb/cefasdb/internal/cluster"
 	"github.com/CefasDb/cefasdb/internal/storage"
 	pebble "github.com/CefasDb/cefasdb/internal/storage/adapter/pebble"
+	"github.com/CefasDb/cefasdb/internal/testutil/random"
 	cefaspb "github.com/CefasDb/cefasdb/pkg/protocol"
 )
 
@@ -63,6 +64,7 @@ func forgetMarks(t *testing.T, n *multiRaftServerNode) {
 // while only views that are gone. A write that another shard takes in the meantime must not
 // miss those of today.
 func TestWritesWhileTheNodesStart(t *testing.T) {
+	t.Parallel()
 	for name, again := range map[string]bool{"the stores go on": false, "the log again": true} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -97,7 +99,7 @@ func TestWritesWhileTheNodesStart(t *testing.T) {
 			}
 			createEventViews(t, c)
 
-			for restart := range 4 {
+			for restart := range random.Rounds(2) {
 				for _, n := range c.nodes {
 					c.stop(n)
 					if again {

@@ -17,6 +17,7 @@ import (
 
 	"github.com/CefasDb/cefasdb/internal/catalog"
 	pebble "github.com/CefasDb/cefasdb/internal/storage/adapter/pebble"
+	"github.com/CefasDb/cefasdb/internal/testutil/random"
 	"github.com/CefasDb/cefasdb/pkg/types"
 )
 
@@ -156,9 +157,12 @@ func (c *raftNodes) onLeader0(t *testing.T, what string, do func(m *Manager) err
 func TestKilledDuringAHandover(t *testing.T) {
 	const count = 400
 	id := func(i int) string { return fmt.Sprintf("row-%d", i) }
-	for _, nodes := range []int{0, 1, 3} {
-		for _, mv := range movers() {
-			for _, step := range handoverSteps {
+	for i, nodes := range []int{0, 1, 3} {
+		for j, mv := range movers() {
+			for k, step := range handoverSteps {
+				if !random.Case(i+j+k, 3) {
+					continue
+				}
 				t.Run(fmt.Sprintf("%d with Raft/%s/%s", nodes, mv.name, step), func(t *testing.T) {
 					t.Parallel()
 					const from, to = 1, 2

@@ -157,6 +157,7 @@ func (n *multiRaftServerNode) serveGRPC(t *testing.T) (stop func()) {
 }
 
 func TestMultiRaftCreateTableReplicatesMetadataShard(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	nodes := startMultiRaftServerNodes(t, 4, 5, 2)
 	defer func() {
@@ -183,7 +184,7 @@ func TestMultiRaftCreateTableReplicatesMetadataShard(t *testing.T) {
 		if err != nil {
 			t.Fatalf("CreateTable via %s: %v", leader.id, err)
 		}
-	case <-time.After(20 * time.Second): // it waits some seconds for the shards that have no leader yet
+	case <-time.After(20 * time.Second): // nobody serves gRPC here, so it waits some seconds for the other nodes
 		t.Fatalf("CreateTable via %s timed out", leader.id)
 	}
 

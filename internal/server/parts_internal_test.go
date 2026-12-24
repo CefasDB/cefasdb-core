@@ -47,7 +47,7 @@ func TestFirstPage(t *testing.T) {
 				t.Errorf("%s: the first pages for %d rows have %d, want at most %d", name, limit, read, most)
 			}
 			rng := rand.New(rand.NewPCG(uint64(limit), 7))
-			const reads = 400
+			reads := min(400, 100_000/limit)
 			again := 0
 			for range reads {
 				got := make([]int, len(pages))

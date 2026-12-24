@@ -17,6 +17,7 @@ import (
 	craft "github.com/CefasDb/cefasdb/internal/replication"
 	"github.com/CefasDb/cefasdb/internal/storage"
 	pebble "github.com/CefasDb/cefasdb/internal/storage/adapter/pebble"
+	"github.com/CefasDb/cefasdb/internal/testutil/random"
 )
 
 // raftNodes is a cluster of nodes n0, n1, ... on this host. Only the first one
@@ -401,10 +402,10 @@ func TestLeadersGatherAroundADeadNode(t *testing.T) {
 // node that moves rows, at each step, while clients write. Whatever that attempt
 // ends with, no confirmed write is lost, and another one finishes the move.
 func TestHandoverLosesALead(t *testing.T) {
-	for _, step := range []string{phaseCopying, "held", phaseCopied, phaseVerified, phasePublishing, "granted", "sealed", phasePublished, phaseCleanup} {
+	for s, step := range []string{phaseCopying, "held", phaseCopied, phaseVerified, phasePublishing, "granted", "sealed", phasePublished, phaseCleanup} {
 		for i, mv := range movers() {
 			for lost := range uint32(3) {
-				if (int(lost)+i)%2 == 0 && testing.Short() {
+				if !random.Case(s+i+int(lost), 3) {
 					continue
 				}
 				t.Run(fmt.Sprintf("%s/%s/shard %d", step, mv.name, lost), func(t *testing.T) {

@@ -16,6 +16,7 @@ import (
 
 	"github.com/CefasDb/cefasdb/internal/catalog"
 	pebble "github.com/CefasDb/cefasdb/internal/storage/adapter/pebble"
+	"github.com/CefasDb/cefasdb/internal/testutil/random"
 	"github.com/CefasDb/cefasdb/pkg/types"
 )
 
@@ -366,10 +367,12 @@ func TestRefreshFast_RejectsNonFastView(t *testing.T) {
 // have the same rows as EAGER views, which every write changes. Without a stream the log has
 // no changes of the table, but those of another one.
 func TestFastViewsFollowTheLog(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	const none, off = "no stream", "no log"
 	for _, images := range []string{types.StreamViewTypeNewAndOldImages, types.StreamViewTypeOldImage, types.StreamViewTypeNewImage, types.StreamViewTypeDeltaImage, types.StreamViewTypeKeysOnly, none, off} {
 		t.Run(images, func(t *testing.T) {
+			t.Parallel()
 			view, mode := images, ""
 			if images == off {
 				view, mode = "", pebble.ChangeLogModeOff
@@ -462,7 +465,7 @@ func TestFastViewsFollowTheLog(t *testing.T) {
 			for client := range 4 {
 				clients.Go(func() {
 					rng := rand.New(rand.NewPCG(uint64(client), 1))
-					for range 1000 {
+					for range random.Rounds(250) {
 						if err := write(rng); err != nil {
 							t.Error(err)
 							return

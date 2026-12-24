@@ -226,6 +226,7 @@ func (c *replicatedCluster) expect(t *testing.T, owner string, want map[string]s
 // TestEveryNodeAfterASplit splits a shard on one node. The others must no longer
 // answer from what the shard gave away, nor take writes there.
 func TestEveryNodeAfterASplit(t *testing.T) {
+	t.Parallel()
 	for _, operation := range []string{"split", "range_move"} {
 		t.Run(operation, func(t *testing.T) {
 			c := newReplicatedCluster(t, 1)
@@ -285,6 +286,7 @@ func TestEveryNodeAfterASplit(t *testing.T) {
 // node. Whoever leads the two shards, one node takes the write, and it has no effect
 // when a node refuses it.
 func TestWritesBetweenApplyAndFinish(t *testing.T) {
+	t.Parallel()
 	for _, operation := range []string{"split", "range_move"} {
 		for leader := range 2 {
 			t.Run(fmt.Sprintf("%s, node %d leads", operation, leader), func(t *testing.T) {

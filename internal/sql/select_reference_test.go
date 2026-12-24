@@ -10,6 +10,7 @@ import (
 	cefassql "github.com/CefasDb/cefasdb/internal/sql"
 	"github.com/CefasDb/cefasdb/internal/storage"
 	"github.com/CefasDb/cefasdb/internal/storage/adapter/pebble"
+	"github.com/CefasDb/cefasdb/internal/testutil/random"
 	"github.com/CefasDb/cefasdb/pkg/types"
 )
 
@@ -29,7 +30,7 @@ func TestSelectMatchesReference(t *testing.T) {
 				defer storage.SetPKHashForTesting(func([]byte) uint64 { return 7 })()
 			}
 			db, cat, ex := newSQL(t)
-			rng := rand.New(rand.NewSource(1))
+			rng := rand.New(rand.NewSource(int64(random.Seed())))
 			pick := func(options ...string) string { return options[rng.Intn(len(options))] }
 			ordered := strings.HasPrefix(source, "ordered")
 			td := types.TableDescriptor{Name: "ev", KeySchema: types.KeySchema{PK: "u", SK: "ts", Ordered: ordered}}

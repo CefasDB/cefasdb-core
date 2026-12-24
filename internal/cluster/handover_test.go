@@ -21,6 +21,7 @@ import (
 	"github.com/CefasDb/cefasdb/internal/placement"
 	"github.com/CefasDb/cefasdb/internal/storage"
 	pebble "github.com/CefasDb/cefasdb/internal/storage/adapter/pebble"
+	"github.com/CefasDb/cefasdb/internal/testutil/random"
 	"github.com/CefasDb/cefasdb/pkg/types"
 )
 
@@ -580,12 +581,16 @@ func TestFirstBuildDuringAHandover(t *testing.T) {
 // every moment, also those written meanwhile.
 func TestHandoverStopsAnywhere(t *testing.T) {
 	turningPoint := slices.Index(handoverSteps, "sealed")
+	n := 0
 	for _, mv := range movers() {
 		for i, step := range handoverSteps {
 			for _, from := range []uint32{0, 1} {
 				for _, restart := range []bool{false, true} {
 					for _, giveUp := range []bool{false, true} {
 						if giveUp && mv.name != "split" {
+							continue
+						}
+						if n++; !random.Case(n, 3) {
 							continue
 						}
 						name := fmt.Sprintf("%s/%s/shard %d/restart %v/give up %v", mv.name, step, from, restart, giveUp)

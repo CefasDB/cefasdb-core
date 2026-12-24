@@ -33,6 +33,7 @@ type ddlStep struct {
 // TestEveryNodeKnowsEachChange makes one change of the catalog after another, each of them
 // on another node, and then asks every node about all that was changed so far.
 func TestEveryNodeKnowsEachChange(t *testing.T) {
+	t.Parallel()
 	c := newTestCluster(t, 3, 2, 3, false)
 	ctx := context.Background()
 	table := func(pk string, items ...string) func(s *server.GRPCServer) (any, any, error) {
@@ -239,6 +240,7 @@ func TestEveryNodeKnowsEachChange(t *testing.T) {
 // and after its upgrade. Until every node has said that it knows them, the keys of a new table
 // are not in the order of the values: the node of the earlier version would not find them.
 func TestTablesOfAnUpgrade(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	c := newTestCluster(t, 3, 2, 3, false)
 	catalogStore := func() *pebble.DB {

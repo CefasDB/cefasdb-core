@@ -12,7 +12,6 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
-	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -23,6 +22,7 @@ import (
 	hraft "github.com/hashicorp/raft"
 
 	pebble "github.com/CefasDb/cefasdb/internal/storage/adapter/pebble"
+	"github.com/CefasDb/cefasdb/internal/testutil/random"
 )
 
 // A crash takes the last writes that are not on the disk yet, and it takes them from the
@@ -306,27 +306,11 @@ func (s *testServer) takeSnapshot() {
 	}
 }
 
-func crashSeeds(t testing.TB, normal int) []uint64 {
-	t.Helper()
-	if raw := os.Getenv("CEFAS_TEST_SEED"); raw != "" {
-		seed, err := strconv.ParseUint(raw, 10, 64)
-		if err != nil {
-			t.Fatal(err)
-		}
-		return []uint64{seed}
-	}
-	seeds := make([]uint64, normal)
-	for i := range seeds {
-		seeds[i] = uint64(i)
-	}
-	return seeds
-}
-
 // TestKilledServer kills a server without other voters again and again. It must go on with
 // every write that its store or its log still has, and never show an older state, not even
 // while it starts.
 func TestKilledServer(t *testing.T) {
-	for _, seed := range crashSeeds(t, 8) {
+	for _, seed := range random.Seeds(8) {
 		t.Run(fmt.Sprint(seed), func(t *testing.T) {
 			t.Parallel()
 			rng := rand.New(rand.NewPCG(seed, 1))
@@ -642,7 +626,7 @@ func TestLongEndIsLost(t *testing.T) {
 // lost, and it may have to lead them right after that. Half of the clusters keep only the
 // end of the log after a snapshot, so a voter that was away gets the snapshot of another one.
 func TestKilledVoters(t *testing.T) {
-	for _, seed := range crashSeeds(t, 6) {
+	for _, seed := range random.Seeds(6) {
 		t.Run(fmt.Sprint(seed), func(t *testing.T) {
 			t.Parallel()
 			rng := rand.New(rand.NewPCG(seed, 3))

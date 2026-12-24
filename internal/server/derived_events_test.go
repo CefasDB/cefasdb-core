@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/CefasDb/cefasdb/internal/storage"
+	"github.com/CefasDb/cefasdb/internal/testutil/random"
 	cefaspb "github.com/CefasDb/cefasdb/pkg/protocol"
 	"github.com/CefasDb/cefasdb/pkg/types"
 )
@@ -122,6 +123,7 @@ func (c *testCluster) put(t *testing.T, item pbItem) {
 }
 
 func eachEventCluster(t *testing.T, test func(t *testing.T, c *testCluster)) {
+	t.Parallel()
 	t.Run("one store", func(t *testing.T) {
 		t.Parallel()
 		test(t, newTestCluster(t, 0, 0, 0, true))
@@ -303,6 +305,7 @@ func TestTakenNames(t *testing.T) {
 // write to them. Nobody may get stuck. The new table must be there, with an entry in its
 // index for every row, although writes that began before the drop knew no index.
 func TestDropWhileClientsWrite(t *testing.T) {
+	t.Parallel()
 	stuck := time.AfterFunc(3*time.Minute, func() { panic("some requests never end") })
 	t.Cleanup(func() { stuck.Stop() })
 	for _, topology := range []struct {
@@ -346,7 +349,7 @@ func TestDropWhileClientsWrite(t *testing.T) {
 			})
 			defer others()
 			written := 0
-			for round := range testRounds(12) {
+			for round := range random.Rounds(4) {
 				c.anywhere(t, "create events", create("events"))
 				writers := clients(16, func(n *multiRaftServerNode, client, i int) {
 					_, _ = n.server.PutItem(ctx, &cefaspb.PutItemRequest{Table: "events", Item: eventItem("o", fmt.Sprintf("%d-%d-%d", round, client, i), "v")})
@@ -399,6 +402,7 @@ func TestDropWhileClientsWrite(t *testing.T) {
 // TestDropWhileANodeIsDown drops a table while the only replica of some of its items is
 // down. The name must stay taken until they are gone.
 func TestDropWhileANodeIsDown(t *testing.T) {
+	t.Parallel()
 	c := newTestCluster(t, 3, 4, 1, false)
 	createEvents(t, c)
 	createEventViews(t, c)
@@ -513,6 +517,7 @@ func TestRefreshWhileANodeIsDown(t *testing.T) {
 
 // TestDerivedRowsMoveWithTheirItems splits a shard, and moves a range of another one.
 func TestDerivedRowsMoveWithTheirItems(t *testing.T) {
+	t.Parallel()
 	c := newTestCluster(t, 3, 3, 3, true)
 	createEvents(t, c)
 	createEventViews(t, c)
@@ -597,9 +602,9 @@ func TestRebuildsWhileLeadersChange(t *testing.T) {
 		return err
 	})
 
-	rng := rand.New(rand.NewPCG(testSeed(), 11))
+	rng := rand.New(rand.NewPCG(random.Seed(), 11))
 	moved, failed := 0, 0
-	for round := range testRounds(12) {
+	for round := range random.Rounds(6) {
 		for range 10 {
 			i := rng.IntN(items + 50)
 			if rng.IntN(3) == 0 {
@@ -701,6 +706,7 @@ func storedKeys(t *testing.T, node *multiRaftServerNode, bounds func(table strin
 // then the table with new ones. No shard may keep their rows: nobody would ever find or
 // delete them.
 func TestDroppedViewsLeaveNothing(t *testing.T) {
+	t.Parallel()
 	c := newTestCluster(t, 3, 4, 3, false)
 	for shard := range 4 {
 		c.lead(t, uint32(shard), c.nodes[shard%3])

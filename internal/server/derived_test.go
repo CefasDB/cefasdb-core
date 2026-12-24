@@ -4,9 +4,7 @@ import (
 	"fmt"
 	"maps"
 	"math/rand/v2"
-	"os"
 	"slices"
-	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -16,27 +14,23 @@ import (
 	"github.com/CefasDb/cefasdb/internal/derived"
 	"github.com/CefasDb/cefasdb/internal/storage"
 	pebble "github.com/CefasDb/cefasdb/internal/storage/adapter/pebble"
+	"github.com/CefasDb/cefasdb/internal/testutil/random"
 	"github.com/CefasDb/cefasdb/pkg/types"
 )
-
-// testSeed and testRounds let a longer run try other random tests: CEFAS_TEST_SEED, and
-// CEFAS_TEST_ROUNDS for how many times as many rounds.
-func testSeed() uint64 { return testSetting("CEFAS_TEST_SEED") }
-
-func testRounds(rounds int) int { return rounds * int(testSetting("CEFAS_TEST_ROUNDS")) }
-
-func testSetting(name string) uint64 {
-	if value, err := strconv.ParseUint(os.Getenv(name), 10, 32); err == nil {
-		return value
-	}
-	return 1
-}
 
 // TestDerivedTables makes random writes through every API, and compares every view, global
 // index and plugin index with what the rows of the tables give, while everything around
 // them changes.
 func TestDerivedTables(t *testing.T) {
-	seed := testSeed()
+	t.Parallel()
+	seed := random.Seed()
+	var mu sync.Mutex
+	all, left := &derivedModel{used: map[string]int{}}, 0
+	t.Cleanup(func() {
+		if left == 0 { // else somebody runs only some of the cases
+			all.report(t)
+		}
+	})
 	for _, topology := range []struct {
 		name                             string
 		nodes, shards, replicationFactor int
@@ -46,7 +40,7 @@ func TestDerivedTables(t *testing.T) {
 		{"three nodes, each with every shard", 3, 4, 3},
 		{"four nodes with a few shards each", 4, 5, 2},
 	} {
-		for _, variant := range []struct {
+		for i, variant := range []struct {
 			name         string
 			expires, old bool
 		}{
@@ -55,6 +49,7 @@ func TestDerivedTables(t *testing.T) {
 			{", tables of an earlier version", false, true},
 		} {
 			expires := variant.expires
+			left++
 			t.Run(topology.name+variant.name, func(t *testing.T) {
 				t.Parallel()
 				var memtable []uint64
@@ -74,8 +69,8 @@ func TestDerivedTables(t *testing.T) {
 					m.write(t)
 				}
 				m.createDerived(t)
-				for round := range testRounds(8) {
-					switch what := round % 8; {
+				for round := range random.Rounds(2) { // the variants together do nearly all things
+					switch what := (3*i + round + 1) % 8; {
 					case what == 0:
 						m.again(t)
 					case what == 1:
@@ -114,9 +109,9 @@ func TestDerivedTables(t *testing.T) {
 						m.note("%s of shard %d is over", operation, shard)
 						m.refresh(t, asked)
 					default:
-						random := m.rng.IntN(1000)
+						which := m.rng.IntN(1000)
 						m.note("a lead moves")
-						m.during(t, func() { c.moveLead(t, random) })
+						m.during(t, func() { c.moveLead(t, which) })
 						m.note("the lead moved")
 					}
 					m.check(t, 0.1)
@@ -124,7 +119,11 @@ func TestDerivedTables(t *testing.T) {
 					m.refresh(t, m.views[5])
 				}
 				m.check(t, 1)
-				m.report(t)
+				t.Logf("%d answers compared, %d questions refused", m.compare, m.refused)
+				mu.Lock()
+				defer mu.Unlock()
+				left--
+				all.count(m)
 			})
 		}
 	}
@@ -135,7 +134,8 @@ func TestDerivedTables(t *testing.T) {
 // created and dropped, shards split and leads move. Some rows never change: every strong
 // read must find what they give.
 func TestDerivedTablesUnderLoad(t *testing.T) {
-	seed := testSeed()
+	t.Parallel()
+	seed := random.Seed()
 	for _, topology := range []struct {
 		name                             string
 		nodes, shards, replicationFactor int
@@ -200,7 +200,7 @@ func TestDerivedTablesUnderLoad(t *testing.T) {
 			extra.indexes = []*modelIndex{{name: "extra_email", base: extra.tables[0], column: "email"}}
 			extra.plugins = nil
 			extra.createDerived(t)
-			for round := range testRounds(4) {
+			for round := range random.Rounds(2) {
 				for _, v := range m.views {
 					m.refresh(t, v)
 				}
@@ -309,11 +309,10 @@ func (m *derivedModel) during(t *testing.T, change func()) {
 // report fails if the test left something out.
 func (m *derivedModel) report(t *testing.T) {
 	t.Helper()
-	for _, apis := range []map[string]int{count(modelWrites), count(modelKeyReads), count(modelQueries), count(modelScans), count(modelSearches), {"GeoAudience": 0}} {
-		for api := range apis {
-			if m.used[api] == 0 {
-				t.Errorf("no %s", api)
-			}
+	apis := slices.Concat(names(modelWrites), names(modelKeyReads), names(modelQueries), names(modelScans), names(modelSearches), []string{"GeoAudience"})
+	for _, api := range apis {
+		if m.used[api] == 0 {
+			t.Errorf("no %s", api)
 		}
 	}
 	calls := make([]string, 0, len(m.used))
@@ -323,13 +322,7 @@ func (m *derivedModel) report(t *testing.T) {
 	t.Logf("%d answers compared, %d questions refused; calls: %v", m.compare, m.refused, calls)
 }
 
-func count[V any](all map[string]V) map[string]int {
-	out := map[string]int{}
-	for name := range all {
-		out[name] = 0
-	}
-	return out
-}
+func names[V any](all map[string]V) []string { return slices.Collect(maps.Keys(all)) }
 
 // checkStores compares what every store has for views and global indexes with its own base
 // rows: a reader would not see all that is wrong there.

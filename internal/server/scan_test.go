@@ -15,6 +15,7 @@ import (
 // TestScansTellRowsApart scans rows that differ only in a key, which can be a binary value: no
 // node may take two of them for one that it got from two shards.
 func TestScansTellRowsApart(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	for name, topology := range map[string]struct{ nodes, shards, replicationFactor int }{
 		"one store": {0, 0, 0}, "one node": {1, 4, 0}, "four nodes with a shard or two": {4, 5, 2},
