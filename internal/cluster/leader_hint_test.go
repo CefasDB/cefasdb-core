@@ -1,16 +1,19 @@
 package cluster
 
 import (
+	"errors"
 	"fmt"
 	"slices"
 	"testing"
 	"time"
 
+	craft "github.com/CefasDb/cefasdb/internal/replication"
 	"github.com/CefasDb/cefasdb/pkg/types"
 )
 
 // TestHintedLeaderIsDown starts a node while the hinted leader of a shard is down. The
-// node leads that shard meanwhile, and wants to give the lead to the other one.
+// node leads that shard meanwhile, and wants to give the lead to the other one. It must not
+// try: Raft refuses writes for as long as the other one has the time to take the lead.
 func TestHintedLeaderIsDown(t *testing.T) {
 	t.Parallel()
 	c := openRaftNodes(t, 3, 3, 3)
@@ -22,7 +25,7 @@ func TestHintedLeaderIsDown(t *testing.T) {
 		t.Fatal("no shard has the hinted leader")
 	}
 	shard, pk := shards[i].ID, pkOf(t, shards[i].Ranges[0], 0)
-	written := 0
+	written, refused := 0, 0 // by a node that leads before and after that
 	put := func() error {
 		leader := c.leader(shard)
 		if leader < 0 {
@@ -30,9 +33,14 @@ func TestHintedLeaderIsDown(t *testing.T) {
 		}
 		written++
 		sh, _ := c.nodes[leader].Shard(shard)
-		return sh.Storage.PutItem("events", types.KeySchema{PK: "id", SK: "n"}, types.Item{
+		term := sh.Raft.Term()
+		err := sh.Storage.PutItem("events", types.KeySchema{PK: "id", SK: "n"}, types.Item{
 			"id": {T: types.AttrS, S: string(pk)}, "n": {T: types.AttrN, N: fmt.Sprint(written)},
 		})
+		if errors.Is(err, craft.ErrNotLeader) && sh.Raft.IsLeader() && sh.Raft.Term() == term {
+			refused++
+		}
+		return err
 	}
 	eventually(t, "a write", put)
 
@@ -40,18 +48,12 @@ func TestHintedLeaderIsDown(t *testing.T) {
 	c.stop(t, node)
 	c.start(t, node) // it looks after the leads for some time now
 	c.lead(t, node, shard)
-	started := time.Now()
-	slowest := time.Duration(0)
-	for time.Since(started) < 5*time.Second {
-		start := time.Now()
-		eventually(t, "a write without the hinted leader", put)
-		slowest = max(slowest, time.Since(start))
-		time.Sleep(time.Millisecond)
+	refused = 0
+	for started := time.Now(); time.Since(started) < 8*leaderHintReconcileInterval; time.Sleep(time.Millisecond) {
+		if eventually(t, "a write without the hinted leader", put); refused > 0 {
+			t.Fatalf("%v after the node has begun to lead, it wants to give the lead away, and takes no write", time.Since(started))
+		}
 	}
-	if limit := time.Second; slowest > limit {
-		t.Errorf("a write took %v, want at most %v", slowest, limit)
-	}
-	t.Logf("%d writes, the slowest took %v", written, slowest)
 
 	c.start(t, down)
 	eventually(t, "the hinted leader leads again", func() error {
@@ -79,10 +81,36 @@ func TestStoppingNodeGetsNoLead(t *testing.T) {
 	shard := shards[i].ID
 	c.stop(t, node)
 	c.start(t, node)
-	c.lead(t, node, shard)
-	for start := time.Now(); time.Since(start) < 5*leaderHintReconcileInterval; time.Sleep(5 * time.Millisecond) {
-		if now := c.leader(shard); now != node {
-			t.Fatalf("%v after n%d handed over its lead, the leader is n%d", time.Since(start), stopping, now)
+	raftOf := func(node int) *craft.DB {
+		sh, _ := c.nodes[node].Shard(shard)
+		return sh.Raft
+	}
+	// keepsIt hands the lead over, and says whether the other node keeps it. An election can end that lead
+	// too, if the computer is slow. Then it says nothing.
+	keepsIt := func() bool {
+		c.lead(t, stopping, shard)
+		c.lead(t, node, shard)
+		term := raftOf(node).Term()
+		for start := time.Now(); time.Since(start) < 5*leaderHintReconcileInterval; time.Sleep(5 * time.Millisecond) {
+			if raftOf(node).IsLeader() && raftOf(node).Term() == term {
+				continue
+			}
+			eventually(t, "the next leader", func() error {
+				if c.leader(shard) < 0 {
+					return errors.New("the shard has none")
+				}
+				return nil
+			})
+			if next := raftOf(stopping); next.IsLeader() && next.Term() == term+1 && next.GaveLead(c.cfgs[node].SelfID) {
+				t.Fatalf("%v after n%d handed over its lead, it has it again", time.Since(start), stopping)
+			}
+			return false
+		}
+		return true
+	}
+	for try := 1; !keepsIt(); try++ {
+		if try == 10 {
+			t.Fatal("there were elections all the time")
 		}
 	}
 	c.stop(t, stopping)
