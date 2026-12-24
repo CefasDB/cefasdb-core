@@ -225,7 +225,7 @@ func (d *DB) fillUp(entries uint64) error {
 	for range entries {
 		last = d.raft.Apply(nil, d.cfg.applyTimeout())
 	}
-	return applyResult(last)
+	return applyResult(asked{last, d})
 }
 
 // untilClosed is a source that fails once the node stops.
@@ -237,7 +237,7 @@ type untilClosed struct {
 func (r untilClosed) Read(p []byte) (int, error) {
 	select {
 	case <-r.closed:
-		return 0, errors.New("raft: db closing")
+		return 0, errClosing
 	default:
 		return r.Reader.Read(p)
 	}
@@ -280,7 +280,7 @@ func (d *DB) giveUpLead() error {
 	}
 	err = d.fsm.keepRows(term, d.raft.CommitIndex())
 	if errors.Is(err, errHalf) && len(needy) > 0 {
-		return d.raft.LeadershipTransferToServer(needy[0].ID, needy[0].Address).Error()
+		return d.ask(d.raft.LeadershipTransferToServer(needy[0].ID, needy[0].Address).Error)
 	}
 	return err
 }
@@ -461,7 +461,7 @@ func (d *DB) newBase() error {
 		if err := d.canPropose(); err != nil {
 			return err
 		}
-		return applyResult(d.raft.Apply(nil, d.cfg.applyTimeout()))
+		return applyResult(d.apply(nil, d.cfg.applyTimeout()))
 	}
 	return d.fsm.newBase(command, func() error { return d.raft.Snapshot().Error() })
 }

@@ -169,11 +169,11 @@ type DB struct {
 	leaderCh chan bool
 	opened   chan struct{} // closed once raft is there
 	stopCh   chan struct{}
+	stopped  chan struct{} // closed once Raft has stopped
 
-	settling sync.WaitGroup // settleLoop, which must end before Raft
-	basing   sync.WaitGroup // baseLoop, which can wait for Raft
-	settled  chan struct{}  // see baseLoop
-	sent     rowsSent
+	loops   sync.WaitGroup // settleLoop and baseLoop
+	settled chan struct{}  // see baseLoop
+	sent    rowsSent
 
 	// Apply coalescer: Replicate submits to applyCh; one loop pops
 	// requests, merges concurrent ones into a single pebble.Batch,
@@ -244,6 +244,7 @@ func Open(ctx context.Context, cfg Config, pdb *pebbledb.DB, raftStores ...*pebb
 		leaderCh:       make(chan bool, 8),
 		opened:         make(chan struct{}),
 		stopCh:         make(chan struct{}),
+		stopped:        make(chan struct{}),
 		settled:        make(chan struct{}, 1),
 		applyCh:        make(chan *applyReq, raftApplyChanBuf),
 		applyStopped:   make(chan struct{}),
@@ -301,6 +302,7 @@ func Open(ctx context.Context, cfg Config, pdb *pebbledb.DB, raftStores ...*pebb
 	rcfg.CommitTimeout = cfg.commitTimeout()
 	rcfg.SnapshotInterval = cfg.snapshotInterval()
 	rcfg.SnapshotThreshold = cfg.snapshotThreshold()
+	rcfg.ShutdownOnRemove = false // a leader that leaves the group goes on as a follower: only Close stops Raft
 	rcfg.LogOutput = asWriter(logOutput)
 
 	if cfg.Bootstrap {
@@ -339,8 +341,8 @@ func Open(ctx context.Context, cfg Config, pdb *pebbledb.DB, raftStores ...*pebb
 
 	go d.forwardLeaderChanges()
 	go d.applyLoop()
-	d.settling.Go(d.settleLoop)
-	d.basing.Go(d.baseLoop)
+	d.loops.Go(d.settleLoop)
+	d.loops.Go(d.baseLoop)
 
 	_ = ctx
 	return d, nil
@@ -422,18 +424,50 @@ func (d *DB) Close() error {
 	default:
 		close(d.stopCh)
 	}
-	d.settling.Wait()
 	if d.raft != nil {
 		if err := d.raft.Shutdown().Error(); err != nil {
 			return fmt.Errorf("raft shutdown: %w", err)
 		}
 	}
-	d.basing.Wait()
+	select {
+	case <-d.stopped:
+	default:
+		close(d.stopped)
+	}
+	d.loops.Wait()
 	if closer := d.trans; closer != nil {
 		_ = closer.Close()
 	}
 	<-d.applyStopped
 	return nil
+}
+
+var errClosing = errors.New("raft: db closing")
+
+// ask waits for an answer of Raft, but not longer than Raft runs. When that stops, it leaves some
+// requests without one, such as those for entries that the state machine has not got yet. Nobody knows
+// then whether the group has the entry.
+func (d *DB) ask(answer func() error) error {
+	answered := make(chan error, 1)
+	go func() { answered <- answer() }()
+	select {
+	case err := <-answered:
+		return err
+	case <-d.stopped:
+		return errClosing
+	}
+}
+
+// asked is an ApplyFuture that ends when Raft stops: see ask.
+type asked struct {
+	hraft.ApplyFuture
+	d *DB
+}
+
+func (a asked) Error() error { return a.d.ask(a.ApplyFuture.Error) }
+
+func (d *DB) apply(data []byte, timeout time.Duration) hraft.ApplyFuture {
+	return asked{d.raft.Apply(data, timeout), d}
 }
 
 // LocalAddr returns the bound address of the raft transport (useful in
@@ -597,8 +631,7 @@ func (d *DB) AddVoter(id, addr string, timeout time.Duration) error {
 	if err := d.waitForBase(timeout); err != nil {
 		return err
 	}
-	f := d.raft.AddVoter(hraft.ServerID(id), hraft.ServerAddress(addr), 0, timeout)
-	return f.Error()
+	return d.ask(d.raft.AddVoter(hraft.ServerID(id), hraft.ServerAddress(addr), 0, timeout).Error)
 }
 
 // RemoveServer asks the leader to remove `id` from the cluster.
@@ -606,8 +639,7 @@ func (d *DB) RemoveServer(id string, timeout time.Duration) error {
 	if !d.IsLeader() {
 		return ErrNotLeader
 	}
-	f := d.raft.RemoveServer(hraft.ServerID(id), 0, timeout)
-	return f.Error()
+	return d.ask(d.raft.RemoveServer(hraft.ServerID(id), 0, timeout).Error)
 }
 
 // ErrFollowerBehind means that a node cannot take over the lead now. The leader goes
@@ -703,14 +735,17 @@ func (d *DB) TransferLeadership(id, addr string, timeout time.Duration) error {
 		}
 		done <- err
 	}()
-	if timeout <= 0 {
-		return <-done
+	var late <-chan time.Time
+	if timeout > 0 {
+		late = time.After(time.Until(until))
 	}
 	select {
 	case err := <-done:
 		return err
-	case <-time.After(time.Until(until)):
+	case <-late:
 		return fmt.Errorf("%w: %s, after %s", ErrTransferFailed, id, timeout)
+	case <-d.stopCh: // Close does not wait for the other node, so there may be no answer
+		return errClosing
 	}
 }
 
@@ -728,13 +763,13 @@ func (d *DB) Barrier(timeout time.Duration) error {
 		}
 		// The store may have to change even if no command follows. A barrier does not reach it.
 		d.fsm.lead(d.raft.LastIndex())
-		err := applyResult(d.raft.Apply(nil, timeout))
+		err := applyResult(d.apply(nil, timeout))
 		if errors.Is(err, errNeedsRows) {
 			return fmt.Errorf("%w: %w", ErrNotLeader, err) // soon: see giveUpLead
 		}
 		return err
 	}
-	return mapApplyError(d.raft.Barrier(timeout).Error())
+	return mapApplyError(d.ask(d.raft.Barrier(timeout).Error))
 }
 
 // outgrow makes the log of this leader as long as what Raft has applied here. If the other
@@ -792,7 +827,7 @@ func (d *DB) Replicate(repr []byte) error {
 	select {
 	case d.applyCh <- req:
 	case <-d.stopCh:
-		return fmt.Errorf("raft: db closing")
+		return errClosing
 	}
 	// A send can win the select concurrently with the final stop drain.
 	// Only a fully stopped resolver guarantees no remaining access to repr.
@@ -829,17 +864,16 @@ func (d *DB) ReplicateInTerm(repr []byte, term uint64) error {
 	if err != nil {
 		return fmt.Errorf("raft apply: encode payload: %w", err)
 	}
-	return applyResult(d.raft.ApplyLog(hraft.Log{Data: data, Extensions: inTerm(term)}, d.cfg.applyTimeout()))
+	return applyResult(asked{d.raft.ApplyLog(hraft.Log{Data: data, Extensions: inTerm(term)}, d.cfg.applyTimeout()), d})
 }
 
 // Reject queued requests before closing applyStopped. A racing sender that
 // misses this drain still observes applyStopped in Replicate.
 func (d *DB) rejectQueuedApplies() {
-	err := errors.New("raft: db closing")
 	for {
 		select {
 		case req := <-d.applyCh:
-			req.done <- err
+			req.done <- errClosing
 		default:
 			return
 		}
@@ -894,7 +928,7 @@ func (d *DB) applyLoop() {
 		}
 		stats.Since(writestats.Merge, start)
 		start = stats.Start()
-		future := d.raft.Apply(cp, d.cfg.applyTimeout())
+		future := d.apply(cp, d.cfg.applyTimeout())
 		stats.Since(writestats.Submit, start)
 		window.track(future, reqs)
 	}
