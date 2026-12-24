@@ -29,7 +29,10 @@ type transport struct {
 	heard     map[hraft.ServerID]heard
 	given     uint64 // the last term that this node was asked to lead
 
-	heartbeats sync.RWMutex // held for reading while Raft handles one
+	handle     func(hraft.RPC) // see becomes
+	switching  sync.Mutex
+	follows    atomic.Bool  // written with switching
+	heartbeats sync.RWMutex // held for reading by handle
 	closed     bool         // guarded by heartbeats
 }
 
@@ -111,7 +114,8 @@ func (t *transport) answered(id hraft.ServerID, req *hraft.AppendEntriesRequest,
 }
 
 // SetHeartbeatHandler lets Close know which heartbeats Raft still handles. It does so on the
-// goroutine of their connection, for which its shutdown does not wait.
+// goroutine of their connection, for which its shutdown does not wait. It begins with that only
+// when this node follows: see becomes.
 //
 // If this node needs something, it says so in the answers: see need.
 //
@@ -120,10 +124,14 @@ func (t *transport) SetHeartbeatHandler(handle func(hraft.RPC)) {
 	if t.begins != nil {
 		t.begins()
 	}
-	t.NetworkTransport.SetHeartbeatHandler(func(rpc hraft.RPC) {
+	t.handle = func(rpc hraft.RPC) {
 		t.heartbeats.RLock()
 		defer t.heartbeats.RUnlock()
 		if t.closed {
+			return
+		}
+		if !t.follows.Load() {
+			rpc.Respond(nil, errNoFollower) // the leader sends another one soon, which the main loop of Raft gets
 			return
 		}
 		needs := noNeed
@@ -145,7 +153,37 @@ func (t *transport) SetHeartbeatHandler(handle func(hraft.RPC)) {
 			answer <- r
 		default: // Raft has shut down
 		}
-	})
+	}
+}
+
+var errNoFollower = errors.New("raft: this node has just begun to ask for votes")
+
+// becomes is called with each new state of Raft, on the goroutine that has changed it. now returns the state
+// as it is.
+//
+// A follower handles heartbeats while its main loop waits for the disk, so that it does not take its leader for
+// dead. But a heartbeat can also change the term and the state, and the main loop of a leader or a candidate does not
+// notice that at once. The leader would write its next command with the term of the leader that comes after it, and
+// nobody could tell it from an entry of that one. The candidate would take a late vote for one in the
+// new term, and lead in it together with the right leader. So their main loops get the heartbeats themselves.
+func (t *transport) becomes(state hraft.RaftState, now func() hraft.RaftState) {
+	if t.switches(now); state == hraft.Follower {
+		return // this can be the goroutine of a heartbeat, which must not wait for itself
+	}
+	t.heartbeats.Lock() // waits for those that have begun before. One can have made this node a follower again
+	defer t.heartbeats.Unlock()
+	t.switches(now)
+}
+
+func (t *transport) switches(now func() hraft.RaftState) {
+	t.switching.Lock()
+	defer t.switching.Unlock()
+	follows := now() == hraft.Follower
+	if t.follows.Store(follows); follows {
+		t.NetworkTransport.SetHeartbeatHandler(t.handle)
+	} else {
+		t.NetworkTransport.SetHeartbeatHandler(nil)
+	}
 }
 
 // isHeartbeat says whether a request is only there to say that the leader still leads.

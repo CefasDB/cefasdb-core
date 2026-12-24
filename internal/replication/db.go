@@ -347,7 +347,13 @@ func Open(ctx context.Context, cfg Config, pdb *pebbledb.DB, raftStores ...*pebb
 	if err != nil {
 		return nil, fmt.Errorf("NewRaft: %w", err)
 	}
-	r.RegisterObserver(hraft.NewObserver(nil, false, votes.hears))
+	r.RegisterObserver(hraft.NewObserver(nil, false, func(o *hraft.Observation) bool {
+		if state, ok := o.Data.(hraft.RaftState); ok {
+			t.becomes(state, r.State)
+		}
+		return votes.hears(o)
+	}))
+	t.becomes(hraft.Candidate, r.State) // it can be one since NewRaft
 	d.raft = r
 	close(d.opened)
 

@@ -26,13 +26,19 @@ func openTCP(t *testing.T) *hraft.NetworkTransport {
 	return tcp
 }
 
+// followsWith lets a transport without Raft handle heartbeats, as a follower does.
+func (t *transport) followsWith(handle func(hraft.RPC)) {
+	t.SetHeartbeatHandler(handle)
+	t.becomes(hraft.Follower, func() hraft.RaftState { return hraft.Follower })
+}
+
 // TestCloseWaitsForAHeartbeat closes a node while Raft handles a heartbeat. The stores of the
 // node are closed right after that, and Raft may still want to write a new term to one.
 func TestCloseWaitsForAHeartbeat(t *testing.T) {
 	leader, follower := openTCP(t), &transport{NetworkTransport: openTCP(t)}
 	begun := make(chan struct{})
 	var handled atomic.Bool
-	follower.SetHeartbeatHandler(func(rpc hraft.RPC) {
+	follower.followsWith(func(rpc hraft.RPC) {
 		close(begun)
 		time.Sleep(100 * time.Millisecond)
 		handled.Store(true)
@@ -56,7 +62,7 @@ func TestHeartbeatAfterClose(t *testing.T) {
 		asked.Add(1)
 		return noNeed
 	}}
-	follower.SetHeartbeatHandler(func(rpc hraft.RPC) {
+	follower.followsWith(func(rpc hraft.RPC) {
 		handled.Add(1)
 		rpc.Respond(new(hraft.AppendEntriesResponse), nil)
 	})
@@ -87,7 +93,7 @@ func TestFollowerAsksForRows(t *testing.T) {
 	events := make(chan string, 20)
 	var terms, sent []uint64
 	follower := &transport{NetworkTransport: openTCP(t), needs: func(term uint64) need { terms = append(terms, term); return needs }, begins: func() { events <- "begins" }}
-	follower.SetHeartbeatHandler(func(rpc hraft.RPC) {
+	follower.followsWith(func(rpc hraft.RPC) {
 		defer func() { events <- "heartbeat" }()
 		if answers.Term == 0 { // Raft has shut down
 			return
@@ -310,8 +316,11 @@ func TestPipelineWithoutAReader(t *testing.T) {
 			rpc.Respond(&hraft.AppendEntriesResponse{Success: false}, nil)
 		}
 	}()
-	p, err := (&transport{NetworkTransport: leader, corrects: asItIs}).AppendEntriesPipeline("follower", follower.LocalAddr())
-	if err != nil {
+	var p hraft.AppendPipeline
+	if err := waitUntil(func() (err error) { // the system can lack a free port for a moment
+		p, err = (&transport{NetworkTransport: leader, corrects: asItIs}).AppendEntriesPipeline("follower", follower.LocalAddr())
+		return err
+	}); err != nil {
 		t.Fatal(err)
 	}
 	const n = 20
