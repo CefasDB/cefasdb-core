@@ -31,6 +31,7 @@ import (
 	craft "github.com/CefasDb/cefasdb/internal/replication"
 	backuphttp "github.com/CefasDb/cefasdb/internal/server/http/backup"
 	clusterhttp "github.com/CefasDb/cefasdb/internal/server/http/cluster"
+	"github.com/CefasDb/cefasdb/internal/server/http/httpx"
 	itemhttp "github.com/CefasDb/cefasdb/internal/server/http/item"
 	queryhttp "github.com/CefasDb/cefasdb/internal/server/http/query"
 	streamhttp "github.com/CefasDb/cefasdb/internal/server/http/stream"
@@ -185,6 +186,9 @@ var publicPaths = map[string]bool{
 func (s *Server) Routes(mux *http.ServeMux) {
 	register := func(path string, handler http.HandlerFunc) {
 		var h http.Handler = handler
+		if !publicPaths[path] && !withoutCatalog[path] {
+			h = s.waitForCatalog(h)
+		}
 		if s.metrics != nil {
 			h = s.instrument(path, h)
 		}
@@ -274,7 +278,7 @@ func (s *Server) Routes(mux *http.ServeMux) {
 	}
 	mux.HandleFunc("/v1/Stream", streamHandlers.HandleStream)
 	mux.HandleFunc("/v1/admin/snapshots", backupHandlers.HandleListSnapshots)
-	mux.HandleFunc("/v1/admin/compact", backupHandlers.HandleCompact)
+	mux.Handle("/v1/admin/compact", s.waitForCatalog(http.HandlerFunc(backupHandlers.HandleCompact)))
 }
 
 func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
@@ -408,9 +412,7 @@ func writeJSON(w http.ResponseWriter, status int, body any) {
 	_ = json.NewEncoder(w).Encode(body)
 }
 
-func writeErr(w http.ResponseWriter, status int, err error) {
-	writeJSON(w, status, map[string]string{"error": err.Error()})
-}
+func writeErr(w http.ResponseWriter, status int, err error) { httpx.WriteErr(w, status, err) }
 
 func mapWriteErr(err error) int {
 	if errors.Is(err, types.ErrMissingKey) || errors.Is(err, types.ErrInvalidKeyType) ||

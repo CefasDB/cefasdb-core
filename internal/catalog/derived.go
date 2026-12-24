@@ -23,6 +23,7 @@ type derivedTables struct {
 	live   map[string][]*derived.Table // those that follow its writes
 	tables map[string]*types.TableDescriptor
 	clock  uint64 // these are all, up to here
+	whole  bool   // or there can be older ones, too: see Catalog.Whole
 }
 
 // derivedTables is cheap unless a descriptor changed: every write of a row asks for it.
@@ -35,7 +36,10 @@ func (c *Catalog) derivedTables() *derivedTables {
 	if known := c.derived.Load(); known != nil {
 		return known
 	}
-	all := &derivedTables{map[string]*derived.Table{}, map[string][]*derived.Table{}, map[string][]*derived.Table{}, map[string]*types.TableDescriptor{}, c.clock}
+	all := &derivedTables{byName: map[string]*derived.Table{}, from: map[string][]*derived.Table{}, live: map[string][]*derived.Table{}, tables: map[string]*types.TableDescriptor{}}
+	if all.whole = c.whole.Load(); all.whole {
+		all.clock = c.clock
+	}
 	for name, td := range c.tables {
 		all.tables[name] = &td
 	}
@@ -75,7 +79,7 @@ func (c *Catalog) derivedTables() *derivedTables {
 // for a change of the catalog that is in progress.
 func (c *Catalog) InUse(name string) bool {
 	all := c.asked.Load()
-	return all != nil && (all.tables[name] != nil || all.byName[name] != nil || rangeShared(all.tables, name))
+	return all != nil && (!all.whole || all.tables[name] != nil || all.byName[name] != nil || rangeShared(all.tables, name))
 }
 
 // DerivedTable returns a materialized view or a global index.
@@ -96,6 +100,9 @@ func (c *Catalog) DerivedTables() (all []*derived.Table) {
 // DerivedFrom makes the catalog the pebble.DerivedTables of the stores.
 func (c *Catalog) DerivedFrom(table string, keys types.KeySchema) (*types.TableDescriptor, []*derived.Table, uint64, error) {
 	all := c.derivedTables()
+	if !all.whole {
+		return nil, nil, all.clock, fmt.Errorf("%w: %w", pebble.ErrCatalogBehind, pebble.ErrLoading)
+	}
 	if t, ok := all.byName[table]; ok {
 		return nil, nil, all.clock, fmt.Errorf("%s: %w", t, types.ErrDerivedTable)
 	}
@@ -145,7 +152,7 @@ func (c *Catalog) tellDerivedCreated(name string) {
 
 // Clock returns a number that grows with every change of a table, a view or a global
 // index. The catalog knows all changes up to it, and maybe later ones. If the store goes
-// back, so does the clock.
+// back, so does the clock. It is 0 before the catalog has all: see Whole.
 func (c *Catalog) Clock() uint64 { return c.derivedTables().clock }
 
 // derivation returns that of a new view or index. One that is not readable is like those

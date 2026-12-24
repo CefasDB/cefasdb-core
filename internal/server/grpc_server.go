@@ -417,7 +417,7 @@ func (s *GRPCServer) UpdateItem(ctx context.Context, req *cefaspb.UpdateItemRequ
 	}
 	plan, err := cefassql.PlanStmt(stmt, s.cat)
 	if err != nil {
-		return nil, status.Error(codes.InvalidArgument, fmt.Sprintf("plan: %v", err))
+		return nil, invalid("plan: ", err)
 	}
 	res, err := s.executeSQL(ctx, &cefassql.Executor{}, plan)
 	if err != nil {
@@ -752,7 +752,7 @@ func (s *GRPCServer) Sql(ctx context.Context, req *cefaspb.SqlRequest) (*cefaspb
 	}
 	plan, err := cefassql.PlanStmt(stmt, s.cat)
 	if err != nil {
-		return nil, status.Error(codes.InvalidArgument, err.Error())
+		return nil, invalid("", err)
 	}
 	res, err := s.executeSQL(ctx, &cefassql.Executor{
 		DistanceResolver:     s.sqlDistanceResolver,
@@ -1681,6 +1681,14 @@ func mapWriteMutationErr(err error) error {
 		return err
 	}
 	return mapStorageErr(err)
+}
+
+// invalid says that a request does not fit what the node has, unless the node cannot look now.
+func invalid(what string, err error) error {
+	if errors.Is(err, pebble.ErrLoading) {
+		return mapStorageErr(err)
+	}
+	return status.Error(codes.InvalidArgument, what+err.Error())
 }
 
 // mapStorageErr translates internal sentinels to gRPC status codes

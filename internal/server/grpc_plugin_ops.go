@@ -94,7 +94,7 @@ func (s *GRPCServer) CreateIndex(ctx context.Context, req *cefaspb.CreateIndexRe
 		_, refused := ix.taken()
 		return refused
 	}); err != nil {
-		return nil, status.Errorf(codes.Internal, "plugin build: %v", err)
+		return nil, mapStorageErr(fmt.Errorf("plugin build: %w", err))
 	}
 	if err := s.db.PutPluginIndexDescriptor(stored); err != nil {
 		return nil, mapStorageErr(err)
@@ -145,7 +145,7 @@ func (s *GRPCServer) RebuildIndex(ctx context.Context, req *cefaspb.RebuildIndex
 		indexed.Add(rows)
 		return nil
 	}); err != nil {
-		return nil, status.Errorf(codes.Internal, "rebuild: %v", err)
+		return nil, mapStorageErr(fmt.Errorf("rebuild: %w", err))
 	}
 	return &cefaspb.RebuildIndexResponse{ItemsIndexed: indexed.Load()}, nil
 }
@@ -439,7 +439,7 @@ func (s *GRPCServer) GeoAudience(req *cefaspb.GeoAudienceRequest, stream cefaspb
 	}
 	d, ok, err := s.db.GetPluginIndexDescriptor(req.GetTable(), idxName)
 	if err != nil {
-		return status.Errorf(codes.Internal, "index lookup: %v", err)
+		return mapStorageErr(fmt.Errorf("index lookup: %w", err))
 	}
 	if !ok || !strings.EqualFold(d.PluginName, "geohash") {
 		return status.Errorf(codes.FailedPrecondition,

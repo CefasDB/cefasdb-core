@@ -450,6 +450,9 @@ func TestViewsDuringAnUpgrade(t *testing.T) {
 	if took := time.Since(begin); took > 4*time.Second {
 		t.Errorf("the changes take %s: they wait for the leader of shard 1, but it is of an earlier version", took)
 	}
+	for until := time.Now().Add(10 * time.Second); c.nodes[1].cat.Clock() < c.nodes[0].cat.Clock() && time.Now().Before(until); {
+		time.Sleep(time.Millisecond) // nobody waits for the catalog of an earlier version
+	}
 	put(20, 40)
 	for _, node := range c.nodes {
 		reads := map[string]func() error{

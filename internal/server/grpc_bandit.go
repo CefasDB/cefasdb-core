@@ -203,6 +203,8 @@ func mapBanditErr(err error) error {
 		return status.Error(codes.FailedPrecondition, err.Error())
 	case errors.Is(err, bandit.ErrTooManyRetries):
 		return status.Error(codes.Aborted, err.Error())
+	case errors.Is(err, pebble.ErrLoading):
+		return mapStorageErr(err)
 	}
 	return status.Errorf(codes.Internal, "bandit: %v", err)
 }

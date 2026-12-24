@@ -88,7 +88,7 @@ func (n *multiRaftServerNode) open() error {
 		_ = mgr.Close()
 		return fmt.Errorf("%s missing shard 0", n.id)
 	}
-	cat, err := catalog.New(shard0.Storage)
+	cat, err := catalog.Open(shard0.Storage)
 	if err != nil {
 		_ = mgr.Close()
 		return fmt.Errorf("%s catalog: %w", n.id, err)
@@ -142,7 +142,7 @@ func (n *multiRaftServerNode) serveGRPC(t *testing.T) (stop func()) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	srv := grpc.NewServer(append(slices.Clone(n.guards), grpc.StreamInterceptor(func(srv any, stream grpc.ServerStream, _ *grpc.StreamServerInfo, handler grpc.StreamHandler) error {
+	srv := grpc.NewServer(append(append(slices.Clone(n.guards), server.WaitForCatalog(n.cat)...), grpc.StreamInterceptor(func(srv any, stream grpc.ServerStream, _ *grpc.StreamServerInfo, handler grpc.StreamHandler) error {
 		return handler(srv, &peerStream{ServerStream: stream, node: n})
 	}), grpc.UnaryInterceptor(func(ctx context.Context, req any, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {
 		if n.older.Load() && info.FullMethod == cefaspb.Replica_ChangePart_FullMethodName {

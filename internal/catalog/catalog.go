@@ -38,8 +38,9 @@ type Catalog struct {
 	views         map[string]types.MaterializedViewDescriptor
 	serviceLevels map[string]types.ServiceLevelDescriptor
 	globalIndexes map[string]types.GlobalIndexDescriptor
-	clock         uint64 // the catalog has every change up to here
-	term          uint64 // in which this node leads, for the change in progress
+	clock         uint64      // the catalog has every change up to here
+	term          uint64      // in which this node leads, for the change in progress
+	whole         atomic.Bool // it has read a store with all its rows: see Whole
 
 	stale          stale
 	derived        atomic.Pointer[derivedTables] // nil after a change of a descriptor
@@ -71,6 +72,8 @@ func (c *Catalog) notifyServiceLevelChanged(name string) {
 	}
 }
 
+// New returns the catalog that a store has now. It fails with pebble.ErrLoading if the
+// store does not have all its rows.
 func New(db *pebble.DB) (*Catalog, error) {
 	c := &Catalog{db: db}
 	if err := c.loadEverything(); err != nil {
@@ -79,10 +82,27 @@ func New(db *pebble.DB) (*Catalog, error) {
 	return c, nil
 }
 
+// Open returns the catalog of a server, which follows its store: see Follow and Whole. Raft
+// must be open, since it knows whether the store has all its rows.
+func Open(db *pebble.DB) (*Catalog, error) {
+	c, err := New(db)
+	if errors.Is(err, pebble.ErrLoading) {
+		c, err = &Catalog{db: db}, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	c.Follow()
+	return c, nil
+}
+
 // loadEverything reads all the descriptors. If it fails, those that the catalog has
 // stay.
 func (c *Catalog) loadEverything() error {
-	now := c.storeNow()
+	now, err := c.storeNow()
+	if err != nil {
+		return err
+	}
 	defer now.Close()
 	clock, err := readClock(now)
 	if err != nil {
@@ -106,6 +126,7 @@ func (c *Catalog) loadEverything() error {
 	}
 	c.tables, c.views, c.serviceLevels, c.globalIndexes, c.clock = tables, views, levels, indexes, clock
 	c.derived.Store(nil)
+	c.whole.Store(true)
 	return nil
 }
 
@@ -251,6 +272,9 @@ func (c *Catalog) Describe(name string) (types.TableDescriptor, error) {
 			c.remember(storage.KeyMaterializedView(name))
 			return mvToTableDescriptor(mv), nil
 		}
+		if !errors.Is(mvErr, pebble.ErrNotFound) {
+			return types.TableDescriptor{}, mvErr
+		}
 		return types.TableDescriptor{}, types.ErrTableNotFound
 	}
 	if err != nil {
@@ -294,9 +318,12 @@ func (c *Catalog) KeySchema(name string) (types.KeySchema, error) {
 
 // List returns descriptors of every known table.
 func (c *Catalog) List() []types.TableDescriptor {
-	now := c.storeNow()
-	defer now.Close()
-	tables, err := loadAll(now, storage.PrefixCatalog, decodeTable)
+	var tables map[string]types.TableDescriptor
+	now, err := c.storeNow()
+	if err == nil {
+		defer now.Close()
+		tables, err = loadAll(now, storage.PrefixCatalog, decodeTable)
+	}
 	if err != nil {
 		c.rlock()
 		defer c.mu.RUnlock()
@@ -757,8 +784,11 @@ func (c *Catalog) DescribeView(name string) (types.MaterializedViewDescriptor, e
 		return mv, nil
 	}
 	raw, err := c.db.Get(storage.KeyMaterializedView(name))
-	if err != nil {
+	if errors.Is(err, pebble.ErrNotFound) {
 		return types.MaterializedViewDescriptor{}, types.ErrMVNotFound
+	}
+	if err != nil {
+		return types.MaterializedViewDescriptor{}, err
 	}
 	_, out, err := decodeView(raw)
 	if err != nil {

@@ -16,6 +16,8 @@ import (
 	"testing"
 	"time"
 
+	pebbledb "github.com/cockroachdb/pebble"
+
 	"github.com/CefasDb/cefasdb/internal/catalog"
 	pebble "github.com/CefasDb/cefasdb/internal/storage/adapter/pebble"
 	"github.com/CefasDb/cefasdb/internal/testutil/random"
@@ -117,14 +119,28 @@ func (n *replica) install(t *testing.T, from *replica) {
 	n.of.mu.Lock()
 	defer n.of.mu.Unlock()
 	n.db.StoreReplacing()
-	raw := n.db.Raw()
-	b := raw.NewBatch()
+	b := n.db.Raw().NewBatch()
 	defer b.Close()
+	n.copy(t, from, b, func() {})
+	if err := b.Commit(nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := n.db.StoreReplaced(); err != nil {
+		t.Fatal(err)
+	}
+	n.applied = from.applied
+}
+
+// copy puts the store of another node into a batch, in place of this one, and calls each
+// after each key.
+func (n *replica) copy(t *testing.T, from *replica, b *pebbledb.Batch, each func()) {
+	t.Helper()
 	all := []byte("cefas/")
 	if err := b.DeleteRange(all, []byte("cefas0"), nil); err != nil {
 		t.Fatal(err)
 	}
-	it, err := from.db.Iter(all, []byte("cefas0"))
+	each()
+	it, err := from.db.Raw().NewIter(&pebbledb.IterOptions{LowerBound: all, UpperBound: []byte("cefas0")})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -133,14 +149,8 @@ func (n *replica) install(t *testing.T, from *replica) {
 		if err := b.Set(it.Key(), it.Value(), nil); err != nil {
 			t.Fatal(err)
 		}
+		each()
 	}
-	if err := b.Commit(nil); err != nil {
-		t.Fatal(err)
-	}
-	if err := n.db.StoreReplaced(); err != nil {
-		t.Fatal(err)
-	}
-	n.applied = from.applied
 }
 
 // Views and indexes have the first names too, which sometimes clash with a table's.
@@ -392,6 +402,115 @@ func reread(t *testing.T, db *pebble.DB) *catalog.Catalog {
 		t.Fatal(err)
 	}
 	return c
+}
+
+// TestCatalogWhileTheStoreIsReplaced reads the catalogs of a node while a snapshot replaces
+// its store, one key after the other. The clock of the catalog comes before the views and the
+// indexes, so a store can have it without them. A catalog that knew the tables before stays as
+// it was. One that opens in between, as after a crash, must not say that something does not
+// exist, nor let anybody write rows without those of a view that it does not know.
+func TestCatalogWhileTheStoreIsReplaced(t *testing.T) {
+	r := openReplicas(t, 2)
+	leader, node := r.nodes[0], r.nodes[1]
+	change := func(kind, name string, n int) {
+		t.Helper()
+		if err := ddl[kind](leader.cat, name, "a", n); err != nil {
+			t.Fatalf("%s %s: %v", kind, name, err)
+		}
+	}
+	change("create table", "a", 1)
+	change("create view", "v", 1)
+	change("create global index", "w", 1)
+	change("create service level", "b", 1)
+	if err := node.catchUp(); err != nil {
+		t.Fatal(err)
+	}
+	keys, err := node.cat.KeySchema("a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	before, clock := strings.Split(everything(t, node.cat), "\n"), node.cat.Clock()
+	change("change view", "v", 2)
+	change("change global index", "w", 2)
+	change("create table", "c", 1)
+	if err := node.catchUp(); err != nil { // the catalog has not read these changes yet
+		t.Fatal(err)
+	}
+
+	node.db.StoreReplacing()
+	b := node.db.Raw().NewBatch()
+	defer b.Close()
+	var open []*catalog.Catalog
+	node.copy(t, leader, b, func() {
+		if err := b.Commit(nil); err != nil {
+			t.Fatal(err)
+		}
+		b.Reset()
+
+		for i, now := range strings.Split(everything(t, node.cat), "\n") {
+			what, _, _ := strings.Cut(before[i], "{")
+			if now != before[i] && !(strings.HasSuffix(before[i], "not found") && strings.HasSuffix(now, pebble.ErrLoading.Error())) {
+				t.Errorf("%s now %s, and before %s", what, now, before[i])
+			}
+		}
+		if _, all, at, err := node.cat.DerivedFrom("a", keys); err != nil || len(all) != 2 || at != clock {
+			t.Errorf("table a has %d derived tables at %d (%v), want 2 at %d", len(all), at, err, clock)
+		}
+		if c, err := catalog.New(node.db); !errors.Is(err, pebble.ErrLoading) {
+			t.Errorf("New returns %v, %v", c, err)
+		}
+		c, err := catalog.Open(node.db)
+		if err != nil {
+			t.Fatal(err)
+		}
+		open = append(open, c)
+	})
+	for _, c := range open {
+		if err := c.Whole(t.Context(), 0); !errors.Is(err, pebble.ErrLoading) {
+			t.Errorf("Whole returns %v", err)
+		}
+		for _, name := range append(ddlNames, "a"+types.CDCTableSuffix) {
+			_, tableErr := c.Describe(name)
+			_, keysErr := c.KeySchema(name)
+			_, viewErr := c.DescribeView(name)
+			_, indexErr := c.DescribeGlobalIndex(name)
+			for what, err := range map[string]error{"table": tableErr, "keys": keysErr, "view": viewErr, "index": indexErr} {
+				if !errors.Is(err, pebble.ErrLoading) {
+					t.Errorf("%s %s: error %v", what, name, err)
+				}
+			}
+			if _, _, at, err := c.DerivedFrom(name, keys); !errors.Is(err, pebble.ErrCatalogBehind) || at != 0 {
+				t.Errorf("a write to %s gets clock %d and error %v", name, at, err)
+			}
+			if !c.InUse(name) {
+				t.Errorf("%s is not in use", name)
+			}
+		}
+	}
+
+	var waiting sync.WaitGroup
+	var over atomic.Bool
+	for _, c := range open {
+		for range 3 {
+			waiting.Go(func() {
+				if err := c.Whole(t.Context(), time.Minute); err != nil || !over.Load() {
+					t.Errorf("Whole returns %v, and the store has all its rows: %v", err, over.Load())
+				}
+			})
+		}
+	}
+	time.Sleep(10 * time.Millisecond)
+	over.Store(true)
+	if err := node.db.StoreReplaced(); err != nil {
+		t.Fatal(err)
+	}
+	waiting.Wait()
+	want := everything(t, leader.cat)
+	for _, c := range append(open, node.cat) {
+		if got := everything(t, c); got != want {
+			t.Errorf("then a catalog says\n%s\nand the leader\n%s", got, want)
+		}
+	}
 }
 
 // TestClockIsNotAhead reads two tables while their node applies changes: new ones, or those

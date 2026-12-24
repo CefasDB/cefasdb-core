@@ -266,11 +266,13 @@ func TestKilledAfterAChangeOfTheCatalog(t *testing.T) {
 			var first *catalog.Catalog
 			for _, m := range c.nodes {
 				shard0, _ := m.Shard(0)
-				cat, err := catalog.New(shard0.Storage)
+				cat, err := catalog.Open(shard0.Storage)
+				if err == nil && nodes > 0 { // without Raft, it would not see the table that another one creates
+					err = cat.Whole(t.Context(), 20*time.Second)
+				}
 				if err != nil {
 					t.Fatal(err)
 				}
-				cat.Follow()
 				m.OnOpen(func(sh *Shard) { sh.Storage.SetDerivedTables(cat) })
 				if first == nil {
 					first = cat

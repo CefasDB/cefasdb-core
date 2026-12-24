@@ -342,7 +342,6 @@ func main() {
 
 	var (
 		db     *pebble.DB
-		cat    *catalog.Catalog
 		mgr    *cluster.Manager
 		raftDB *craft.DB
 	)
@@ -402,11 +401,6 @@ func main() {
 		// and gets fanned out to other shards by the API layer.
 		shard0, _ := mgr.Shard(0)
 		db = shard0.Storage
-		cat, err = catalog.New(db)
-		if err != nil {
-			logger.Error("load catalog (shard 0)", "err", err)
-			os.Exit(1)
-		}
 		logger.Info("multi-Raft enabled", "shards", cfg.Cluster.Shards, "mux", cfg.Cluster.MuxAddr, "peers", cfg.Cluster.Peers)
 		for id := range cfg.Cluster.Peers {
 			if id != cfg.Cluster.SelfID && cfg.Cluster.GRPCPeers[id] == "" {
@@ -424,30 +418,6 @@ func main() {
 			os.Exit(1)
 		}
 		defer db.Close()
-		cat, err = catalog.New(db)
-		if err != nil {
-			logger.Error("load catalog", "err", err)
-			os.Exit(1)
-		}
-	}
-
-	// Per-table CDC retention (#521): catalog supplies the override
-	// for any stream-enabled table that declares
-	// StreamSpecification.RetentionSeconds. Zero means "inherit
-	// cluster default".
-	streamRetentionResolver := func(table string) int64 {
-		if cat == nil {
-			return 0
-		}
-		td, err := cat.Describe(table)
-		if err != nil || td.StreamSpecification == nil {
-			return 0
-		}
-		return td.StreamSpecification.RetentionSeconds
-	}
-	db.AttachStreamRetentionResolver(streamRetentionResolver)
-	if mgr != nil {
-		mgr.OnOpen(func(sh *cluster.Shard) { sh.Storage.AttachStreamRetentionResolver(streamRetentionResolver) })
 	}
 
 	var raftStore *pebble.DB
@@ -507,6 +477,28 @@ func main() {
 		defer raftDB.Close()
 		db.AttachReplicator(raftDB)
 		logger.Info("raft attached", "id", cfg.Cluster.SelfID, "bind", cfg.Raft.Bind, "bootstrap", cfg.Cluster.Bootstrap, "peers", cfg.Cluster.Peers, "raftStore", storePath)
+	}
+
+	cat, err := catalog.Open(db)
+	if err != nil {
+		logger.Error("load catalog", "err", err)
+		os.Exit(1)
+	}
+
+	// Per-table CDC retention (#521): catalog supplies the override
+	// for any stream-enabled table that declares
+	// StreamSpecification.RetentionSeconds. Zero means "inherit
+	// cluster default".
+	streamRetentionResolver := func(table string) int64 {
+		td, err := cat.Describe(table)
+		if err != nil || td.StreamSpecification == nil {
+			return 0
+		}
+		return td.StreamSpecification.RetentionSeconds
+	}
+	db.AttachStreamRetentionResolver(streamRetentionResolver)
+	if mgr != nil {
+		mgr.OnOpen(func(sh *cluster.Shard) { sh.Storage.AttachStreamRetentionResolver(streamRetentionResolver) })
 	}
 
 	var validator *auth.Validator
@@ -639,7 +631,7 @@ func main() {
 			logger.Error("grpc opts", "err", err)
 			os.Exit(1)
 		}
-		gsrv = grpc.NewServer(opts...)
+		gsrv = grpc.NewServer(append(opts, server.WaitForCatalog(cat)...)...)
 		var clu server.Cluster
 		if raftDB != nil {
 			clu = raftDB

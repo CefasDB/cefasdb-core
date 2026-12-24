@@ -2,6 +2,7 @@ package catalog
 
 import (
 	"bytes"
+	"context"
 	"encoding/binary"
 	"encoding/json"
 	"errors"
@@ -41,8 +42,27 @@ func (c *Catalog) Follow() {
 	c.stale.follow.Do(func() {
 		c.db.OnApply(c.stale.add, prefix(storage.PrefixCatalog()), prefix(storage.PrefixMaterializedViews()),
 			prefix(storage.PrefixGlobalIndexes()), prefix(storage.PrefixServiceLevels()), storage.KeyCatalogClock())
-		c.stale.add(nil) // there may be changes since New
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		c.whole.Store(false)
+		c.stale.add(nil) // there may be changes since New, or it did not know that the store lacks rows
 	})
+}
+
+// Whole waits, but not longer than wait, until the catalog has all that is in its store. A
+// node can start with a store that lacks rows, because it crashed while a snapshot replaced
+// them. Without some descriptors, it must not answer that there is no such table, nor write
+// rows without those of a view. Later, the catalog keeps what it has while a snapshot
+// replaces the store.
+func (c *Catalog) Whole(ctx context.Context, wait time.Duration) error {
+	if c.whole.Load() {
+		return nil
+	}
+	if err := c.db.Whole(ctx, wait); err != nil {
+		return err
+	}
+	defer c.mu.Unlock()
+	return c.lock()
 }
 
 // add does not wait for the lock of the catalog, which waits for the log entry of the
@@ -93,47 +113,56 @@ func (c *Catalog) lockToChange() error {
 	if err != nil {
 		return err
 	}
-	c.lock()
+	if err := c.lock(); err != nil {
+		c.mu.Unlock()
+		return err
+	}
 	c.term = term
 	return nil
 }
 
-func (c *Catalog) lock() {
+// lock locks the catalog, also if it fails: then the catalog does not have all changes.
+func (c *Catalog) lock() error {
 	c.mu.Lock()
 	c.derived.Store(nil)
-	c.catchUp()
+	return c.catchUp()
 }
 
 func (c *Catalog) rlock() {
 	if c.stale.some.Load() {
-		c.lock()
+		_ = c.lock()
 		c.mu.Unlock()
 	}
 	c.mu.RLock()
 }
 
 // catchUp reads what changed. The caller holds the lock.
-func (c *Catalog) catchUp() {
+func (c *Catalog) catchUp() error {
 	if !c.stale.some.Load() {
-		return
+		return nil
 	}
 	keys, clock, all := c.stale.take()
 	if all {
 		old := c.serviceLevels
 		if err := c.loadEverything(); err != nil {
 			c.stale.add(nil)
-			return
+			return err
 		}
 		for _, levels := range []map[string]types.ServiceLevelDescriptor{old, c.serviceLevels} {
 			for name := range levels {
 				c.notifyServiceLevelChanged(name)
 			}
 		}
-		return
+		return nil
 	}
-	now := c.storeNow()
+	now, err := c.storeNow()
+	if err != nil {
+		c.stale.again(keys, clock)
+		return err
+	}
 	defer now.Close()
 	var failed [][]byte
+	var failure error
 	for _, key := range keys {
 		var err error
 		switch {
@@ -150,13 +179,13 @@ func (c *Catalog) catchUp() {
 			}
 		}
 		if err != nil {
-			failed = append(failed, key)
+			failed, failure = append(failed, key), err
 		}
 	}
 	at, err := readClock(now)
-	if err != nil || len(failed) > 0 {
+	if err := errors.Join(failure, err); err != nil {
 		c.stale.again(failed, clock)
-		return
+		return err
 	}
 	if clock > 0 {
 		// The store can already have a later change, whose keys come next time. Or it went
@@ -164,12 +193,14 @@ func (c *Catalog) catchUp() {
 		// that the cluster has lost.
 		c.clock = min(clock, at)
 	}
+	return nil
 }
 
 // storeNow returns the store as it is now, which the caller must close. Whoever reads
-// several descriptors, or the clock with them, needs them as of one moment. It does not
-// use the lane for reads, where a read can wait for the lock of the catalog.
-func (c *Catalog) storeNow() *pebbledb.Snapshot { return c.db.Raw().NewSnapshot() }
+// several descriptors, or the clock with them, needs them as of one moment, and not one at
+// which a snapshot of Raft has replaced a part of them. It does not use the lane for reads,
+// where a read can wait for the lock of the catalog.
+func (c *Catalog) storeNow() (*pebbledb.Snapshot, error) { return c.db.Snapshot() }
 
 func readClock(from *pebbledb.Snapshot) (clock uint64, err error) {
 	raw, closer, err := from.Get(storage.KeyCatalogClock())

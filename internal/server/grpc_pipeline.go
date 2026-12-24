@@ -404,7 +404,7 @@ func (s *GRPCServer) RecordReward(ctx context.Context, req *cefaspb.RecordReward
 	if req.GetDecisionId() != "" {
 		rec, found, err := s.loadDecision(req.GetDecisionId())
 		if err != nil {
-			return nil, status.Errorf(codes.Internal, "decision log: %v", err)
+			return nil, mapStorageErr(fmt.Errorf("decision log: %w", err))
 		}
 		if !found {
 			return nil, status.Error(codes.NotFound, "decision not found")
@@ -434,7 +434,7 @@ func (s *GRPCServer) GetDecision(ctx context.Context, req *cefaspb.GetDecisionRe
 	}
 	rec, found, err := s.loadDecision(req.GetDecisionId())
 	if err != nil {
-		return nil, status.Errorf(codes.Internal, "decision log: %v", err)
+		return nil, mapStorageErr(fmt.Errorf("decision log: %w", err))
 	}
 	return &cefaspb.GetDecisionResponse{Found: found, Decision: rec}, nil
 }

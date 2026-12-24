@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/CefasDb/cefasdb/internal/storage"
+	"github.com/CefasDb/cefasdb/internal/storage/adapter/pebble"
 	"github.com/CefasDb/cefasdb/pkg/types"
 )
 
@@ -117,8 +118,11 @@ func (c *Catalog) DescribeGlobalIndex(name string) (types.GlobalIndexDescriptor,
 		return gi, nil
 	}
 	raw, err := c.db.Get(storage.KeyGlobalIndex(name))
-	if err != nil {
+	if errors.Is(err, pebble.ErrNotFound) {
 		return types.GlobalIndexDescriptor{}, types.ErrGlobalIndexNotFound
+	}
+	if err != nil {
+		return types.GlobalIndexDescriptor{}, err
 	}
 	var out types.GlobalIndexDescriptor
 	if err := json.Unmarshal(raw, &out); err != nil {
