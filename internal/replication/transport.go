@@ -23,7 +23,6 @@ type transport struct {
 	corrects      func(*hraft.AppendEntriesRequest) *hraft.AppendEntriesRequest // see history.corrects
 	overlooked    func() (*place, error)                                        // see history.overlooked
 	term          func() uint64                                                 // that Raft is in
-	former        func()                                                        // see isOver
 
 	mu        sync.Mutex
 	followers map[hraft.ServerID]follower
@@ -170,14 +169,8 @@ var errLeadOver = errors.New("raft: this node does not lead any more")
 // isOver says whether Raft makes a request for a lead that is over. That can be long after the end: if a follower does
 // not answer, Raft waits for up to 10 seconds, and then reads the next entries for it, whatever has happened meanwhile. The
 // log can have entries of the next leader by then, and a follower that has not heard of that one would mix them with its
-// own. Or an entry is not there any more, which looks as if this node needed a snapshot: former says that it does not.
-func (t *transport) isOver(term uint64) bool {
-	if t.term == nil || term >= t.term() {
-		return false
-	}
-	t.former()
-	return true
-}
+// own.
+func (t *transport) isOver(term uint64) bool { return t.term != nil && term < t.term() }
 
 func (t *transport) AppendEntries(id hraft.ServerID, target hraft.ServerAddress, req *hraft.AppendEntriesRequest, resp *hraft.AppendEntriesResponse) error {
 	if !isHeartbeat(req) && t.isOver(req.Term) {

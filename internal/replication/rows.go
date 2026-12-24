@@ -436,6 +436,9 @@ type offeredSnapshots struct {
 
 func (s offeredSnapshots) List() ([]*hraft.SnapshotMeta, error) {
 	if s.fsm.history.begun.Load() {
+		// Raft did not find an entry that it wanted to send. If this node follows another one by now, that looked as if
+		// it could not go on: see raftLogs.GetLog. But the request is for a lead that is over.
+		s.fsm.isNotStuck()
 		return s.fsm.history.offered()
 	}
 	return s.fsm.history.begin, nil

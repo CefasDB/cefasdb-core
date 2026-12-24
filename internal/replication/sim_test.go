@@ -1208,11 +1208,19 @@ func (n *simNode) late(f *simNode) {
 	next := lead.next[f.id]
 	lead.next[f.id] = 0
 	prev, entries, found := n.reads(next, min(next+63, lead.last))
-	if (&transport{term: func() uint64 { return n.term }, former: n.fsm.isNotStuck}).isOver(lead.term) {
-		n.stats["requests for a lead that is over"]++
-		if n.fsm.stuck.Load() > 0 {
+	var snapshots []*hraft.SnapshotMeta
+	if !found {
+		var err error
+		hooked := n.inHook
+		n.inHook = true // the leader of now does not send anything meanwhile that this node cannot take
+		snapshots, err = n.offered.List()
+		n.inHook = hooked
+		if must(err); n.fsm.stuck.Load() > 0 {
 			n.fail("%s asks for a snapshot, because it does not have what it wanted to send when it led", n.name())
 		}
+	}
+	if (&transport{term: func() uint64 { return n.term }}).isOver(lead.term) {
+		n.stats["requests for a lead that is over"]++
 		return
 	}
 	if !n.reaches(f) || f.blocked || f.term > lead.term {
@@ -1224,8 +1232,8 @@ func (n *simNode) late(f *simNode) {
 	}
 	if found {
 		f.takes(n.fsm.history.corrects(&hraft.AppendEntriesRequest{Term: lead.term, PrevLogEntry: prev.index, PrevLogTerm: prev.term, Entries: entries, LeaderCommitIndex: max(n.commit, 1)}))
-	} else if all, err := n.offered.List(); err == nil && len(all) > 0 {
-		n.install(f, all[0], nil, lead.term)
+	} else if len(snapshots) > 0 {
+		n.install(f, snapshots[0], nil, lead.term)
 	}
 }
 

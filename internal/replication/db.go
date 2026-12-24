@@ -289,7 +289,7 @@ func Open(ctx context.Context, cfg Config, pdb *pebbledb.DB, raftStores ...*pebb
 	logs.cut = func() { d.fsm.lost(d.fsm.applied()) } // on the goroutine that passes on the entries
 
 	t := &transport{logs: logs, commitTimeout: cfg.commitTimeout(), needs: d.fsm.asks, asked: d.askedForRows, corrects: d.fsm.history.corrects, overlooked: d.fsm.history.overlooked,
-		begins: func() { d.fsm.history.begun.Store(true) }, term: d.fsm.term, former: d.fsm.isNotStuck}
+		begins: func() { d.fsm.history.begun.Store(true) }, term: d.fsm.term}
 	if cfg.StreamLayer != nil {
 		// Multi-Raft: a shared MuxAcceptor provided this shard's
 		// StreamLayer. NewNetworkTransport drives raft's wire

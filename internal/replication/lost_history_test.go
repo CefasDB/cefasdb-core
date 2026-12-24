@@ -2734,8 +2734,10 @@ func TestAsks(t *testing.T) {
 
 	r.said.Reset()
 	r.term = 5
-	r.fsm.isStuck() // Raft did not find an entry, but only for a request of a former lead: see transport.isOver
-	r.fsm.isNotStuck()
+	r.fsm.isStuck() // Raft did not find an entry. But it wanted to send it, for a lead that is over: then it looks for a snapshot
+	if _, err := (offeredSnapshots{r.fsm.history.snaps, r.fsm}).List(); err != nil {
+		t.Fatal(err)
+	}
 	wants("an entry was not there, but nobody needs it", 5, noNeed)
 	r.wantSaid("")
 	for range 2 {

@@ -745,21 +745,21 @@ func TestAfterTheLead(t *testing.T) {
 		t.Fatalf("the log begins with entry %d (%v): there is nothing to test", first, err)
 	}
 	time.Sleep(2 * time.Second) // so that the pause is much longer than the change of the leader takes
-	var said sync.Map
-	f := former.raft.fsm
-	f.mu.Lock()
-	f.out = lineWriter(func(line string) { said.Store(line, nil) })
-	f.mu.Unlock()
 	g.transfer(next)
+	gets := func() bool {
+		next.raft.sent.mu.Lock()
+		defer next.raft.sent.mu.Unlock()
+		_, gets := next.raft.sent.to[hraft.ServerID(former.id)]
+		return gets
+	}
 	for until := time.Now().Add(time.Since(since) + time.Second); time.Now().Before(until); time.Sleep(20 * time.Millisecond) { // no pause is longer
-		if heard := next.raft.trans.lastHeard(hraft.ServerID(former.id)); heard.needs != noNeed {
-			t.Fatalf("the former leader has told %s that it needs a snapshot: %+v", next.id, heard)
+		if gets() { // it has asked for it twice in a row
+			t.Fatalf("%s sends the former leader a snapshot", next.id)
 		}
 	}
-	said.Range(func(line, _ any) bool {
-		t.Errorf("the former leader says: %s", line)
-		return true
-	})
+	if heard := next.raft.trans.lastHeard(hraft.ServerID(former.id)); heard.needs != noNeed {
+		t.Errorf("the former leader still tells %s that it needs a snapshot: %+v", next.id, heard)
+	}
 	away.start(nil)
 	g.write(1, g.all...)
 	g.same("in the end")

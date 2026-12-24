@@ -237,9 +237,9 @@ func TestRefusedEntries(t *testing.T) {
 }
 
 // TestRequestsOfAFormerLead: Raft can still make requests for a lead that is over, from a log that has changed since. Nobody
-// gets them. If Raft did not find an entry, this node does not need a snapshot for that.
+// gets them.
 func TestRequestsOfAFormerLead(t *testing.T) {
-	follower, term, former := openTCP(t), uint64(3), 0
+	follower, term := openTCP(t), uint64(3)
 	var got atomic.Int64
 	follower.SetHeartbeatHandler(func(rpc hraft.RPC) { rpc.Respond(&hraft.AppendEntriesResponse{Term: 3, Success: true}, nil) })
 	go func() {
@@ -253,7 +253,7 @@ func TestRequestsOfAFormerLead(t *testing.T) {
 			}
 		}
 	}()
-	leader := &transport{NetworkTransport: openTCP(t), logs: hraft.NewInmemStore(), corrects: asItIs, term: func() uint64 { return term }, former: func() { former++ }}
+	leader := &transport{NetworkTransport: openTCP(t), logs: hraft.NewInmemStore(), corrects: asItIs, term: func() uint64 { return term }}
 	p, err := leader.AppendEntriesPipeline("n2", follower.LocalAddr())
 	if err != nil {
 		t.Fatal(err)
@@ -283,16 +283,16 @@ func TestRequestsOfAFormerLead(t *testing.T) {
 		}
 	}
 	for what, send := range requests {
-		term, former = 3, 0
+		term = 3
 		got.Store(0)
-		if err := send(); err != nil || got.Load() != 1 || former > 0 {
+		if err := send(); err != nil || got.Load() != 1 {
 			t.Errorf("%s: %v, the follower gets %d", what, err, got.Load())
 		}
 		heartbeat()
 		term = 4
 		was := leader.follower("n2")
-		if err := send(); !errors.Is(err, errLeadOver) || got.Load() != 1 || former != 1 {
-			t.Errorf("%s after the lead: %v, the follower gets %d, and this node knows better %d times", what, err, got.Load()-1, former)
+		if err := send(); !errors.Is(err, errLeadOver) || got.Load() != 1 {
+			t.Errorf("%s after the lead: %v, the follower gets %d", what, err, got.Load()-1)
 		}
 		if is := leader.follower("n2"); is != was {
 			t.Errorf("%s after the lead: the follower is %+v, and was %+v", what, is, was)
