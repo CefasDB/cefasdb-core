@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"regexp"
 	"strings"
 	"sync"
@@ -385,4 +386,46 @@ func TestKilledAfterAChangeOfTheCatalog(t *testing.T) {
 			})
 		}
 	}
+}
+
+// TestReplicaStartsFromNothing: what docs/upgrading.md tells an operator to do if a node cannot go on.
+// The replicas of one shard after the other are deleted, also of shard 0, which has the placement, and
+// of one that came from a split.
+func TestReplicaStartsFromNothing(t *testing.T) {
+	t.Parallel()
+	c := openRaftNodes(t, 3, 2, 0)
+	c.waitHints(t)
+	rows := newTestRows(t, "events", c.nodes...)
+	rows.change(t, 1)
+	mv := movers()[0]
+	var child uint32
+	c.onLeader(t, "start", func(m *Manager) (err error) {
+		_, child, err = mv.tryStart(m, 1)
+		return err
+	})
+	c.onLeader(t, "finalize", func(m *Manager) error {
+		_, err := mv.finalize(m, 1, child, 0)
+		return err
+	})
+	for version, shard := range []uint32{child, 1, 0} {
+		c.stop(t, 2)
+		rows.nodes = c.nodes[:2]
+		rows.change(t, version+2)
+		if err := os.RemoveAll(filepath.Join(c.cfgs[2].Root, "shards", fmt.Sprint(shard))); err != nil {
+			t.Fatal(err)
+		}
+		c.start(t, 2)
+		rows.nodes = c.nodes
+		eventually(t, fmt.Sprintf("n2 has shard %d", shard), func() error {
+			sh, ok := c.nodes[2].Shard(shard)
+			if !ok || !sh.HasReplica() {
+				return errors.New("no replica")
+			}
+			return nil
+		})
+		rows.checkStores(t, fmt.Sprintf("without shard %d", shard))
+	}
+	c.lead(t, 2, 0, 1, child)
+	rows.change(t, 5)
+	rows.check(t, "in the end")
 }
