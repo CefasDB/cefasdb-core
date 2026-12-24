@@ -248,7 +248,11 @@ func TestTablesOfAnUpgrade(t *testing.T) {
 	learns := func(what string) {
 		t.Helper()
 		for deadline := time.Now().Add(15 * time.Second); time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
-			if known, err := catalogStore().Has(storage.KeyUpgraded()); known && err == nil {
+			db := catalogStore()
+			if db.ReadBarrierCtx(ctx, time.Second) != nil { // a new leader can still have what forget took
+				continue
+			}
+			if known, err := db.Has(storage.KeyUpgraded()); known && err == nil {
 				return
 			}
 		}
@@ -647,6 +651,36 @@ func TestTTLWhileAShardElects(t *testing.T) {
 	known, err := next.Storage.Get(storage.KeyCatalogKnown())
 	if want := c.nodes[0].cat.Clock(); err != nil || binary.BigEndian.Uint64(known) < want {
 		t.Errorf("shard 1 requires the catalog as of %x (%v), but the TTL came with change %d", known, err, want)
+	}
+}
+
+// TestChangesWaitForTheCatalog asks a node for its part of a change that it does not know of
+// yet. It must not build a view as that was before, or delete the rows of a newer table.
+func TestChangesWaitForTheCatalog(t *testing.T) {
+	t.Parallel()
+	c := newTestCluster(t, 1, 2, 0, false)
+	createEvents(t, c)
+	createEventViews(t, c)
+	node := c.nodes[0]
+	for _, req := range []*cefaspb.ChangePartRequest{
+		{Change: cefaspb.ChangePartRequest_CHANGE_UNSPECIFIED},
+		{Change: cefaspb.ChangePartRequest_CHANGE_BUILD, Table: eventsView},
+		{Change: cefaspb.ChangePartRequest_CHANGE_FORGET, Table: "dropped"},
+		{Change: cefaspb.ChangePartRequest_CHANGE_CLEAR, Table: "dropped"},
+	} {
+		req.ShardId, req.Clock = 1, node.cat.Clock()+uint64(time.Hour) // the views still change now
+		ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+		if _, err := node.server.ChangePart(ctx, req); err == nil {
+			t.Errorf("a node whose catalog is at %d does %v", node.cat.Clock(), req)
+		}
+		cancel()
+		if req.Clock = node.cat.Clock(); req.GetChange() == cefaspb.ChangePartRequest_CHANGE_BUILD {
+			view, _ := node.cat.DerivedTable(req.GetTable())
+			req.Clock = view.Generation
+		}
+		if _, err := node.server.ChangePart(context.Background(), req); err != nil {
+			t.Errorf("%v: %v", req, err)
+		}
 	}
 }
 
