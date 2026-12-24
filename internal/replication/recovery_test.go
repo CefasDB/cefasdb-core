@@ -2,6 +2,7 @@ package replication
 
 import (
 	"bytes"
+	"cmp"
 	"errors"
 	"fmt"
 	"io"
@@ -31,7 +32,9 @@ type group struct {
 	all []*testServer
 	n   uint64 // the last write
 
-	losesToo func(leader *testServer) // see loseEnd
+	// See loseEnd.
+	losesToo func(leader *testServer)
+	onlyLog  bool
 }
 
 func startGroup(t testing.TB, trailing uint64, strict bool) *group {
@@ -115,14 +118,16 @@ func (g *group) transfer(to *testServer) {
 		if to.raft.IsLeader() {
 			return nil
 		}
-		return g.leader(g.all...).raft.raft.LeadershipTransferToServer(hraft.ServerID(to.id), hraft.ServerAddress(to.addrs[to.id])).Error()
+		err := g.leader(g.all...).raft.raft.LeadershipTransferToServer(hraft.ServerID(to.id), hraft.ServerAddress(to.addrs[to.id])).Error()
+		return cmp.Or(err, ErrNotLeader) // it leads a moment later
 	}); err != nil {
 		g.t.Fatalf("%s does not get the lead: %v", to.id, err)
 	}
 }
 
 // loseEnd lets the leader and one more crash, which lose the last writes. The third has a snapshot
-// with these. It returns the two, which are down, and the third, which hears of nobody.
+// with these, or with onlyLog just its log. It returns the two, which are down, and the third, which
+// hears of nobody.
 func (g *group) loseEnd(before, lost int) (two []*testServer, third *testServer) {
 	g.t.Helper()
 	g.write(before, g.all...)
@@ -139,7 +144,9 @@ func (g *group) loseEnd(before, lost int) (two []*testServer, third *testServer)
 		g.losesToo(leader)
 	}
 	g.write(lost, g.all...)
-	third.takeSnapshot()
+	if !g.onlyLog {
+		third.takeSnapshot()
+	}
 	third.line.cut(true)
 	for _, s := range two {
 		s.crash(dirs[s])
@@ -258,6 +265,14 @@ func TestLeaderWithoutRows(t *testing.T) {
 	}); err != nil {
 		t.Error(err)
 	}
+	if err := waitUntil(func() error {
+		if said := leader.raft.trans.lastHeard(hraft.ServerID(third.id)); said.needs != noNeed {
+			return fmt.Errorf("%s has not said yet that it needs no rows any more", third.id)
+		}
+		return nil
+	}); err != nil {
+		t.Error(err)
+	}
 	installs := third.raft.fsm.installs.Load()
 	if err := leader.raft.sendRows(leader.rowsRequest(third)); !errors.Is(err, errNoNeed) {
 		t.Errorf("%s gets rows that it does not need: %v", third.id, err)
@@ -281,7 +296,7 @@ func TestNobodyHasTheRows(t *testing.T) {
 			hears := func(from *testServer, needs bool) {
 				t.Helper()
 				if err := waitUntil(func() error {
-					if said := leader.raft.trans.lastHeard(hraft.ServerID(from.id)); said.term != leader.raft.Term() || said.needsRows != needs {
+					if said := leader.raft.trans.lastHeard(hraft.ServerID(from.id)); said.term != leader.raft.Term() || (said.needs == needRows) != needs {
 						return fmt.Errorf("%s has said %+v in term %d", from.id, said, leader.raft.Term())
 					}
 					return nil
@@ -296,18 +311,15 @@ func TestNobodyHasTheRows(t *testing.T) {
 				leader, second = second, leader
 			}
 			var waits, keeps atomic.Bool
-			loses := func(s *testServer) { // as if nothing on its disk led to its rows
+			loses := func(s *testServer) {
 				f := s.raft.fsm
 				f.mu.Lock()
-				defer f.mu.Unlock()
 				f.out = lineWriter(func(line string) {
 					waits.Store(waits.Load() || strings.Contains(line, "It waits for ["+silent.id+"]"))
 					keeps.Store(keeps.Load() || strings.Contains(line, "no voter has better rows"))
 				})
-				f.lost(f.seen.index)
-				f.replacing()
-				f.last.lacks = true
-				f.helpless.Store(f.cuts.Load())
+				f.mu.Unlock()
+				s.raft.LosesRowsForTest()
 			}
 			loses(silent)
 			loses(second)
@@ -367,38 +379,36 @@ func TestMembersChange(t *testing.T) {
 	if err := change.Error(); err != nil {
 		t.Fatal(err)
 	}
-	members := func(when string) {
-		t.Helper()
+	members := func(when string) error {
 		if got := third.raft.raft.GetConfiguration().Configuration().Servers; len(got) != 4 {
-			t.Errorf("%s: %s knows of the members %v", when, third.id, got)
-		}
-	}
-	if err := waitUntil(func() error {
-		if last := third.raft.raft.LastIndex(); last < change.Index() {
-			return fmt.Errorf("the log of %s ends with entry %d, not %d", third.id, last, change.Index())
+			return fmt.Errorf("%s: %s knows of the members %v", when, third.id, got)
 		}
 		return nil
-	}); err != nil {
+	}
+	if err := waitUntil(func() error { return members("before") }); err != nil {
 		t.Fatal(err)
 	}
-	members("before")
 	if err := leader.raft.send(leader.rowsRequest(third), before, rows); err == nil {
 		t.Errorf("%s takes a snapshot from before the change", third.id)
 	}
-	members("after the snapshot") // its file is there now, so it can help the store
+	if err := members("after the snapshot"); err != nil { // its file is there now, so it can help the store
+		t.Error(err)
+	}
 	for _, s := range two {
 		s.raft.sent.end(hraft.ServerID(third.id), nil)
 	}
 	g.same("in the end")
-	members("in the end")
+	if err := members("in the end"); err != nil {
+		t.Error(err)
+	}
 }
 
 // TestLostChangeOfTheMembers: two voters crash, and lose that the group got a new member. Raft on the
-// third still goes by that, even when it has lost the entry, too. It must not write that into a
-// snapshot, from where it would never go away again, and get the members from the others.
+// third still goes by that, even when it has lost the entry, too. It must not write that into its
+// snapshot, but the members that its log has, and get those of the others.
 func TestLostChangeOfTheMembers(t *testing.T) {
-	for _, leads := range []bool{false, true} {
-		t.Run(fmt.Sprintf("it leads: %v", leads), func(t *testing.T) {
+	for _, leads := range []string{"never", "before it finds out", "after that"} {
+		t.Run("it leads "+leads, func(t *testing.T) {
 			t.Parallel()
 			g := startGroup(t, 0, false)
 			g.losesToo = func(leader *testServer) {
@@ -409,6 +419,9 @@ func TestLostChangeOfTheMembers(t *testing.T) {
 			two, third := g.loseEnd(10, 5)
 			for _, s := range two {
 				s.start(nil)
+				if leads == "after that" && !s.raft.sent.begin(rowsRequest{from: hraft.ServerID(third.id), sent: time.Now()}) {
+					t.Fatal("somebody asked for rows already") // the third gets none for now
+				}
 			}
 			g.write(5, two...)
 			third.line.cut(false)
@@ -417,11 +430,27 @@ func TestLostChangeOfTheMembers(t *testing.T) {
 			if got := members(third); got != 4 {
 				t.Fatalf("%s goes by %d members, so there is nothing to test", third.id, got)
 			}
-			if leads {
+			if leads == "before it finds out" {
 				g.transfer(third)
 			}
-			if err := third.raft.raft.Snapshot().Error(); err == nil || !strings.Contains(err.Error(), errMisled.Error()) {
-				t.Errorf("%s writes a snapshot: %v", third.id, err)
+			taken := third.raft.raft.Snapshot()
+			if err := taken.Error(); err != nil {
+				t.Fatalf("snapshot on %s: %v", third.id, err)
+			}
+			meta, rows, err := taken.Open()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := meta.Configuration.Servers; len(got) != 3 {
+				t.Errorf("the snapshot of %s has the members %v", third.id, got)
+			}
+			_ = rows.Close()
+			if leads == "after that" {
+				g.transfer(third)
+				g.leader(two...)
+				for _, s := range two {
+					s.raft.sent.end(hraft.ServerID(third.id), nil)
+				}
 			}
 			if err := waitUntil(func() error {
 				if got := members(third); got != 3 {
@@ -562,11 +591,11 @@ func TestCrashAfterAnUpgrade(t *testing.T) {
 	g.same("in the end")
 }
 
-// TestLeaderWithAGap: the third voter has a snapshot with writes that the two others lost. The first
+// TestLeaderWithAShortLog: the third voter has a snapshot with writes that the two others lost. The first
 // entry of their new leader takes the place of one of these. They crash again, before that is on
 // their disks. Now the third leads. For Raft, its log ends where the snapshot ends, so it goes on
-// after that, and the entries in between are missing.
-func TestLeaderWithAGap(t *testing.T) {
+// after that. The others need the entries in between.
+func TestLeaderWithAShortLog(t *testing.T) {
 	t.Parallel()
 	g := startGroup(t, 0, true)
 	two, third := g.all[:2], g.all[2]
@@ -610,8 +639,11 @@ func TestLeaderWithAGap(t *testing.T) {
 	two[0].start(nil)
 	g.leader(third)
 	two[1].start(nil)
-	if first, err := newLogStore(third.log.Raw(), nil).hasAll(end+1, end+1); err != nil || first {
-		t.Fatalf("the log of %s has no gap (%v)", third.id, err)
+	logs := newLogStore(third.log.Raw(), nil)
+	last, err1 := logs.LastIndex()
+	whole, err2 := logs.hasAll(end, last)
+	if err := errors.Join(err1, err2); err != nil || !whole || last < end+9 {
+		t.Errorf("the log of %s, which ended with entry %d, goes on up to %d, and has a gap: %v (%v)", third.id, end, last, !whole, err)
 	}
 	g.write(3, g.all...)
 	g.same("after the crash")

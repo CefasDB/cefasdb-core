@@ -10,6 +10,7 @@ import (
 	"github.com/cockroachdb/pebble/vfs"
 
 	craft "github.com/CefasDb/cefasdb/internal/replication"
+	"github.com/CefasDb/cefasdb/internal/storage"
 	"github.com/CefasDb/cefasdb/internal/testutil/wait"
 )
 
@@ -38,6 +39,7 @@ func TestPublisherDeliversEvents(t *testing.T) {
 
 	db := openMemDB(t)
 	batch := db.NewBatch()
+	_ = batch.Delete(storage.AppliedKey, nil) // the first command of a node has this
 	_ = batch.Set([]byte("cefas/k1"), []byte("v1"), nil)
 	_ = batch.Set([]byte("cefas/k2"), []byte("v2"), nil)
 	_ = batch.Delete([]byte("cefas/k3"), nil)

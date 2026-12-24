@@ -1,6 +1,7 @@
 package replication
 
 import (
+	"bytes"
 	"context"
 	"sync"
 
@@ -136,7 +137,7 @@ func applyAndPublish(db *pebbledb.DB, repr, applied []byte, raftIndex uint64, pu
 			break
 		}
 		// Filter raft state-keeping keys; only emit cefas/ user data.
-		if len(k) >= 5 && string(k[:5]) == "raft/" {
+		if len(k) >= 5 && string(k[:5]) == "raft/" || bytes.Equal(k, storage.AppliedKey) {
 			continue
 		}
 		switch kind {

@@ -10,7 +10,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"math"
 	"sync"
 	"sync/atomic"
 
@@ -38,7 +37,12 @@ type fsm struct {
 	// stamps. The raft engine hands us the log via Apply(*Log) so we
 	// pull it from there.
 
-	history  *history
+	history *history
+	// Up to where Raft on this node has taken the log for certain, up to where it has passed that on, and the
+	// term that it is in.
+	committed, applied, term func() uint64
+	members                  func() hraft.Configuration // those that Raft goes by
+
 	out      io.Writer     // see say
 	group    string        // what say calls the group
 	cuts     atomic.Uint64 // how often the log has lost its end, or may have
@@ -46,18 +50,20 @@ type fsm struct {
 	settled  atomic.Uint64 // up to which of the cuts the store agrees with the log
 	partial  atomic.Bool   // the store lacks rows, and refuses reads: see mark.lacks
 	helpless atomic.Uint64 // see needsRows
-	strayed  atomic.Pointer[straying]
 	installs atomic.Uint64 // how often the leader sent a snapshot
-	stuck    atomic.Bool   // see asksForRows
-	misled   atomic.Bool   // see history.agrees
+	stuck    atomic.Uint64 // the term in which Raft could not go on: see asks
+	saysSo   sync.Mutex    // guards saidSo
+	saidSo   bool          // that it is stuck
+	misled   atomic.Bool   // see membersFor
 	doubt    chan struct{} // see wake
+	markless atomic.Bool   // the log is known to have an entry for earlier versions: see takesMark
 
 	mu   sync.Mutex // Raft calls one after the other, but settleNow comes from elsewhere
 	last mark       // the last entry that the store has
 	has  place      // up to where it has the log, unless in doubt: entries after last can be without effect
 	seen place      // the last entry from Raft, or the end of its snapshot: before last after a start
 	told place      // the last entry that subscribers got: a store that begins again does not repeat them
-	led  uint64     // see lead
+	led  place      // see lead
 }
 
 // inTerm is the Extensions of a log entry that takes effect only in one term.
@@ -69,7 +75,8 @@ func (f *fsm) say(format string, args ...any) {
 }
 
 func newFSM(pebble *pebbledb.DB, applier CommittedBatchApplier) *fsm {
-	return &fsm{pebble: pebble, applier: applier, history: new(history), out: io.Discard, doubt: make(chan struct{}, 1), led: math.MaxUint64}
+	none, nobody := func() uint64 { return 0 }, func() hraft.Configuration { return hraft.Configuration{} }
+	return &fsm{pebble: pebble, applier: applier, history: new(history), committed: none, applied: none, term: none, members: nobody, out: io.Discard, doubt: make(chan struct{}, 1)}
 }
 
 // AttachPublisher wires a Publisher onto the FSM. After this call
@@ -92,9 +99,6 @@ func (f *fsm) Apply(log *hraft.Log) any {
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	if f.strays() != nil { // Raft thinks that the leader has it, too
-		return fmt.Errorf("fsm apply: %w", errStrays)
-	}
 	f.seen = placeOf(log)
 	if f.inDoubt() {
 		if apply, err := f.settle(log); err != nil {
@@ -176,7 +180,7 @@ func (f *fsm) apply(log *hraft.Log) any {
 func (f *fsm) Snapshot() (hraft.FSMSnapshot, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	if f.inDoubt() || f.strays() != nil || f.seen.index < f.last.index {
+	if f.inDoubt() || f.seen.index < f.last.index {
 		return nil, hraft.ErrNothingNewToSnapshot
 	}
 	return &fsmSnapshot{snap: f.pebble.NewSnapshot(), fsm: f, cuts: f.cuts.Load(), installs: f.installs.Load()}, nil
@@ -193,7 +197,7 @@ func (f *fsm) Restore(rc io.ReadCloser) error {
 		as = mark{log: f.history.log, place: place{snapshot.Index, snapshot.Term}}
 	}
 	if f.history.begun.Load() {
-		err := f.history.takes(snapshot.Index) // a new snapshot of this node can have shortened the log
+		err := f.history.takes(as.place) // a new snapshot of this node can have shortened the log
 		if err == nil {
 			err = f.history.keepsMembers(as.place)
 		}
@@ -222,10 +226,17 @@ func (f *fsm) Restore(rc io.ReadCloser) error {
 	f.history.latest.Store(&place{as.index, as.term})
 	f.helpless.Store(0)
 	f.misled.Store(false)
-	if f.strays() != nil {
+	if last := f.history.remembered(); last > 0 && last == as.index {
+		// Raft compares the entry before the next ones with the last one that the log had, and not with this.
 		f.isStuck()
 	} else {
 		f.isNotStuck()
+	}
+	if f.history.begun.Load() && f.committed() > as.index {
+		// While this node follows, Raft passes on the entries after the snapshot only once the group is
+		// further than that again. If the others have lost entries, this can be long. So the store gets
+		// them from the log: see settleNow.
+		f.cuts.Add(1)
 	}
 	f.wake()
 	return f.loaded()
@@ -234,25 +245,15 @@ func (f *fsm) Restore(rc io.ReadCloser) error {
 // installed is called when the store has a snapshot of the leader, but before readers see it: if
 // a crash comes before the log has changed, it is as if the snapshot had never come.
 func (f *fsm) installed(snapshot hraft.SnapshotMeta) error {
-	var entry hraft.Log
 	last, err1 := f.history.logs.LastIndex()
-	found, err2 := f.history.get(snapshot.Index, &entry)
-	if err := errors.Join(err1, err2); err != nil {
+	follows, err2 := f.history.follows(place{snapshot.Index, snapshot.Term})
+	if err := errors.Join(err1, err2); err != nil || follows && last >= snapshot.Index {
 		return err
 	}
-	cuts := f.cuts.Load()
-	f.strayed.Store(nil)
-	switch {
-	case last < snapshot.Index:
-		if err := f.history.replacedBy(snapshot); err != nil {
-			return err
-		}
-	case found && entry.Term != snapshot.Term:
-		f.strayed.Store(&straying{cuts, snapshot})
-	default:
-		return nil
+	if err := f.history.replacedBy(place{snapshot.Index, snapshot.Term}); err != nil {
+		return err
 	}
-	f.settled.Store(cuts) // there is nothing to compare the store with
+	f.settled.Store(f.cuts.Load()) // there is nothing to compare the store with
 	return nil
 }
 
@@ -323,14 +324,17 @@ var errOutdated = errors.New("the log has lost the last entry of the snapshot, o
 // The log can also have lost it before. Raft does not pass on the entry that took its place, and
 // goes on to use the old one until another command or barrier comes.
 func (s *fsmSnapshot) Persist(sink hraft.SnapshotSink) error {
-	to := sink.(endingSink)
+	to := sink.(*endingSink)
 	end := to.end
 	fits, err := s.fsm.history.fits(hraft.SnapshotMeta{Index: end.index, Term: end.term})
 	if err == nil && !fits {
 		err = errOutdated
 	}
 	if err == nil {
-		err = s.fsm.isLedBy(to.members)
+		var right members
+		if right, err = s.fsm.membersFor(s, end, to.members); err == nil {
+			err = to.with(right)
+		}
 	}
 	if err == nil {
 		err = writeSnapshot(sink, s.snap)

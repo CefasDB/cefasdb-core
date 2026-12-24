@@ -57,6 +57,7 @@ type testServer struct {
 	line     *line
 	voted    string // see crash
 	midway   func() // see steps
+	gets     func(repr []byte)
 	stopRead func() // see read
 }
 
@@ -73,10 +74,11 @@ func (s said) Write(line []byte) (int, error) {
 }
 
 // steps is the store of a server as Raft uses it. midway runs again and again while the store
-// lacks rows.
+// lacks rows, and gets before each batch from the log.
 type steps struct {
 	*pebble.DB
 	midway func()
+	gets   func(repr []byte)
 }
 
 func (s steps) StoreReplacing() {
@@ -85,6 +87,9 @@ func (s steps) StoreReplacing() {
 }
 
 func (s steps) ApplyCommittedBatch(repr, applied []byte) error {
+	if s.gets != nil {
+		s.gets(repr)
+	}
 	err := s.DB.ApplyCommittedBatch(repr, applied)
 	if s.DB.Whole(context.Background(), 0) != nil {
 		s.midway()
@@ -189,7 +194,7 @@ func (s *testServer) start(between func()) {
 	}
 	raft, err := Open(context.Background(), Config{
 		Path: filepath.Join(s.dir, "raft"), SelfID: s.id, BindAddr: s.addrs[s.id], StreamLayer: s.line, PeerAddrs: s.addrs, Bootstrap: !s.joins,
-		CommittedApplier: steps{s.store, midway}, HeartbeatMS: 200, ElectionMS: 200, LeaderLeaseMS: 150, CommitMS: 5, LogOutput: said{s},
+		CommittedApplier: steps{s.store, midway, s.gets}, HeartbeatMS: 200, ElectionMS: 200, LeaderLeaseMS: 150, CommitMS: 5, LogOutput: said{s},
 	}, s.store.Raw(), s.log.Raw())
 	if err != nil {
 		s.t.Fatal(err)

@@ -12,10 +12,14 @@ const MaxApplyWindow = 4
 type pendingApply struct {
 	future hraft.ApplyFuture
 	reqs   []*applyReq
+	done   func() // called if it had no error, if not nil
 }
 
 func (p pendingApply) finish() {
 	err := applyResult(p.future)
+	if err == nil && p.done != nil {
+		p.done()
+	}
 	for _, r := range p.reqs {
 		r.done <- err
 	}
@@ -45,8 +49,7 @@ func newApplyWindow(width int) *applyWindow {
 	return w
 }
 
-func (w *applyWindow) track(f hraft.ApplyFuture, reqs []*applyReq) {
-	p := pendingApply{future: f, reqs: reqs}
+func (w *applyWindow) track(p pendingApply) {
 	if w == nil {
 		p.finish()
 		return

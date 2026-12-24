@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"maps"
+	"math"
 	"math/rand/v2"
 	"os"
 	"runtime/debug"
@@ -36,11 +37,13 @@ import (
 //   - A reader sees the rows after some entry, never a mixture, and never goes back behind
 //     what the group still has.
 //   - A store that is not in doubt has what its log says.
+//   - A follower applies only those entries of its log that the leader has, too.
 //   - A leader has the right rows after its first barrier.
 //   - In the end all are the same.
 //   - Raft never forgets a change of the members of the group. It can go by one that a crash took
 //     from the others, until it starts again.
-//   - With Config.QuorumSync, the group keeps each entry that a majority once had.
+//   - The group keeps each certain entry as long as a majority has it. A crash can take it from
+//     a voter, but not with Config.QuorumSync.
 
 type simEntry struct {
 	parent  place
@@ -62,7 +65,7 @@ type simulation struct {
 	nodes      []*simNode
 	trailing   uint64
 	quorumSync bool
-	safe       []place // with quorumSync, what a majority has
+	safe       []simSafe // the certain entries that a majority still has
 
 	tree   map[place]simEntry
 	byN    map[uint64]place
@@ -76,11 +79,103 @@ type simulation struct {
 	restarted bool   // all nodes, after the last crash
 	snapshots int
 	inHook    bool
+	lazy      bool // no write waits for the disk
 
 	trace  []string
 	failed string
 	limit  string // the run met a limit of the library
 	stats  map[string]int
+}
+
+// simSafe is an entry, and who has it. For a node that is down, that is what it had before.
+type simSafe struct {
+	place
+	has map[int]bool
+}
+
+func (e simSafe) lost(voters int) bool {
+	left := 0
+	for _, has := range e.has {
+		if has {
+			left++
+		}
+	}
+	return 2*left <= voters
+}
+
+// own returns the last entry that a node has, in its log or in its last snapshot. Raft can take another one
+// for that: see end.
+func (n *simNode) own() place {
+	if n.fsm.history.remembered() > 0 || n.snapshot.after(n.last) {
+		return n.snapshot
+	}
+	return n.last
+}
+
+// waits says whether Raft had passed on more entries than the node has now. Then the store is in doubt until the
+// group has as many again.
+func (n *simNode) waits() bool {
+	end := n.last.index
+	if n.fsm.history.remembered() > 0 {
+		end = n.snapshot.index
+	}
+	return end < max(n.commit, n.applied)
+}
+
+// history returns all entries that a node has.
+func (n *simNode) history() map[place]bool {
+	all := map[place]bool{}
+	for p := n.at(n.own()); p != (place{}); p = n.tree[p].parent {
+		all[p] = true
+	}
+	return all
+}
+
+// lacks says that the leader has another entry in place of this one, or none.
+func (n *simNode) lacks(e place) bool {
+	p := n.at(n.last)
+	if p.index < e.index {
+		return true
+	}
+	for p.index > e.index {
+		p = n.tree[p].parent
+	}
+	return p != e && p.index == e.index // otherwise its rows begin after that one: see keep
+}
+
+// certain notes on a leader that an entry is certain. A crash can have taken it from a node that has
+// confirmed it.
+func (n *simNode) certain(p place) {
+	e := simSafe{p, map[int]bool{}}
+	for _, x := range n.nodes {
+		e.has[x.id] = n.match[x.id] >= p.index && (n.quorumSync || x.up && x.history()[p])
+	}
+	if !e.lost(len(n.nodes)) {
+		n.safe = append(n.safe, e)
+	}
+}
+
+// forgets is called when a node is there again. What it has lost can be gone for the group, too.
+func (n *simNode) forgets() {
+	if n.quorumSync || len(n.safe) == 0 {
+		return
+	}
+	have := map[int]map[place]bool{}
+	for _, x := range n.nodes {
+		if x.up {
+			have[x.id] = x.history()
+		}
+	}
+	n.safe = slices.DeleteFunc(n.safe, func(e simSafe) bool {
+		for id, all := range have {
+			e.has[id] = all[e.place]
+		}
+		if e.lost(len(n.nodes)) {
+			n.stats["certain entries that a crash took from a majority"]++
+			return true
+		}
+		return false
+	})
 }
 
 func (s *simulation) logf(format string, args ...any) {
@@ -154,6 +249,15 @@ func (s *simulation) at(p place) place {
 
 // keep makes rows those after an entry, because no voter had the right ones.
 func (s *simulation) keep(p place, rows map[string]uint64) {
+	for _, e := range s.safe {
+		for key, n := range s.state(e.place) {
+			if strings.HasPrefix(key, "only/") && rows[key] != n {
+				s.fail("no voter has %s of entry %v, which was certain, and which a majority had all the time", key, e.place)
+				return
+			}
+		}
+	}
+	s.safe = nil // they do not lead to p any more, but to its rows
 	base := place{index: 1<<40 + uint64(len(s.kept))}
 	s.tree[p], s.tree[base], s.kept[p] = simEntry{parent: base}, simEntry{}, base
 	states := map[place]map[string]uint64{base: rows}
@@ -174,38 +278,46 @@ type simDisk struct {
 	durable int      // how many of them waited for the disk
 }
 
-// simFS knows how much of the write-ahead log is on the disk.
+// simFS knows how much of the write-ahead log is on the disk. Pebble begins another file when a memtable
+// is full, and removes those that it no longer needs.
 type simFS struct {
 	*vfs.MemFS
-	wal *simWAL
+	wals []*simWAL
 }
-
-const simWALName = "store/000002.log"
 
 func (fs *simFS) Create(name string) (vfs.File, error) {
 	file, err := fs.MemFS.Create(name)
-	if name == simWALName {
-		fs.wal = &simWAL{File: file}
-		return fs.wal, err
+	if !strings.HasSuffix(name, ".log") {
+		return file, err
 	}
-	return file, err
+	wal := &simWAL{File: file}
+	_, err2 := fmt.Sscanf(fs.PathBase(name), "%d.log", &wal.number)
+	must(err2)
+	fs.wals = append(fs.wals, wal)
+	return wal, err
+}
+
+func (fs *simFS) ReuseForWrite(old, name string) (vfs.File, error) {
+	must(fs.Remove(old))
+	return fs.Create(name)
 }
 
 type simWAL struct {
 	vfs.File
-	size, durable int64
-	closing       atomic.Bool
+	number  pebbledb.FileNum
+	data    bytes.Buffer
+	durable int
+	closing atomic.Bool
 }
 
 func (f *simWAL) Write(p []byte) (int, error) {
-	n, err := f.File.Write(p)
-	f.size += int64(n)
-	return n, err
+	f.data.Write(p)
+	return f.File.Write(p)
 }
 
 func (f *simWAL) Sync() error {
 	if !f.closing.Load() {
-		f.durable = f.size
+		f.durable = f.data.Len()
 	}
 	return f.File.Sync()
 }
@@ -234,25 +346,22 @@ func (simQuiet) Errorf(string, ...any)          {}
 func (simQuiet) Fatalf(format string, a ...any) { panic(fmt.Sprintf(format, a...)) }
 
 func (d *simDisk) close() {
-	d.fs.wal.closing.Store(true)
+	wals := d.fs.wals
+	wals[len(wals)-1].closing.Store(true) // the others are on the disk
 	must(d.db.Close())
-	if _, err := d.fs.Stat("store/000004.log"); err == nil {
-		panic("the store has a second WAL")
-	}
-	file, err := d.fs.Open(simWALName)
-	must(err)
-	defer file.Close()
 	d.db, d.batches, d.durable = nil, nil, 0
-	for from := record.NewReader(file, 2); ; {
-		next, err := from.Next()
-		if errors.Is(err, io.EOF) {
-			return
-		}
-		must(err)
-		repr, err := io.ReadAll(next)
-		must(err)
-		if d.batches = append(d.batches, repr); from.Offset() <= d.fs.wal.durable {
-			d.durable++
+	for _, wal := range wals {
+		for from := record.NewReader(&wal.data, wal.number); ; {
+			next, err := from.Next()
+			if errors.Is(err, io.EOF) {
+				break
+			}
+			must(err)
+			repr, err := io.ReadAll(next)
+			must(err)
+			if d.batches = append(d.batches, repr); from.Offset() <= int64(wal.durable) {
+				d.durable++
+			}
 		}
 	}
 }
@@ -288,6 +397,7 @@ type simNode struct {
 	*simulation
 	id   int
 	up   bool
+	away bool // it runs, but the others do not reach it
 	data simDisk
 	log  simDisk
 
@@ -297,9 +407,11 @@ type simNode struct {
 
 	fsm    *fsm
 	logs   *logStore
-	stable *stableStore
+	votes  *raftVotes
+	done   map[uint64]func() // see DB.forEarlier
 	said   bytes.Buffer
 	oldest bool // the next start is that of a new version after an old one
+	fresh  bool // its disk is new, and it has got no snapshot since
 
 	// Raft
 	term, commit, applied uint64
@@ -313,6 +425,7 @@ type simNode struct {
 	// Raft, on a leader
 	leader      bool
 	begin       uint64 // the first entry of its term
+	counted     uint64 // the last entry of its term that a majority has
 	next, match []uint64
 	inflight    []uint64
 	heard       map[int]heard
@@ -320,15 +433,19 @@ type simNode struct {
 	helps       *simHelp
 	gave        *rowsGiven
 	ends        uint64 // see base
+	former      simLead
 
-	// DB.settleLoop
-	settles, hasRead bool
-	raftHas          uint64
-
+	settles bool // see DB.settleLoop
 	loading bool
 	needed  bool
 	visible []simSeen   // what readers saw
 	earlier [][]simSeen // in the lives before
+}
+
+// simLead is the last lead of a node that is over. Raft can still be about to send something to the others.
+type simLead struct {
+	term, last uint64 // and where the log ended
+	next       []uint64
 }
 
 // simItem waits for the state machine: an entry, or a snapshot.
@@ -372,6 +489,11 @@ type simHelp struct {
 // simSeen is what a reader saw, and up to where the store had the log then.
 type simSeen struct{ place, claim place }
 
+// reaches says whether two nodes run and hear each other.
+func (n *simNode) reaches(other *simNode) bool {
+	return n != other && n.up && other.up && !n.away && !other.away
+}
+
 func (n *simNode) name() hraft.ServerID { return hraft.ServerID(fmt.Sprintf("n%d", n.id+1)) }
 
 func (n *simNode) logf(format string, args ...any) {
@@ -395,7 +517,7 @@ func (n *simNode) learns(entries ...*hraft.Log) {
 	}
 }
 
-func (n *simNode) certain() {
+func (n *simNode) membersCertain() {
 	if n.members.index <= n.commit {
 		n.committed = n.members
 	}
@@ -403,7 +525,7 @@ func (n *simNode) certain() {
 
 // change is one of the members of the group. There is only one at a time.
 func (n *simNode) change() {
-	if n.members.index != n.committed.index || n.commit < n.begin {
+	if n.members.index != n.committed.index || n.counted < n.begin { // see DB.changeMembers
 		return
 	}
 	n.changes++
@@ -411,6 +533,9 @@ func (n *simNode) change() {
 	next.Servers[0].Address = hraft.ServerAddress(fmt.Sprintf("change %d", n.changes))
 	n.append(hraft.LogConfiguration, hraft.EncodeConfiguration(next), nil, 0)
 	n.members = members{next, n.last.index}
+	if len(n.nodes) == 1 { // Raft looks at that only now
+		n.membersCertain()
+	}
 	n.stats["changes of the members"]++
 }
 
@@ -480,7 +605,20 @@ func (n *simNode) check(when string) {
 	if latest := *n.fsm.history.latest.Load(); !n.blocked && latest != n.snapshot {
 		n.fail("%s %s: the last snapshot is %v, but the store thinks %v", n.name(), when, n.snapshot, latest)
 	}
+	end := n.fsm.history.gone.Load()
+	if end == 0 {
+		var err error
+		end, err = n.logs.LastIndex()
+		must(err)
+	}
+	if end != n.last.index {
+		n.fail("%s %s: Raft thinks that the log ends with %v, but the store thinks %d", n.name(), when, n.last, end)
+	}
 	if n.fsm.inDoubt() || n.over() {
+		return
+	}
+	if n.commit > max(n.applied, n.fsm.has.index) && !n.blocked && !n.leader {
+		n.fail("%s %s: Raft passes on nothing between %d and %d, but the store does not know, and has %v", n.name(), when, n.applied, n.commit, n.fsm.has)
 		return
 	}
 	if _, ok := n.tree[n.fsm.has]; !ok {
@@ -512,9 +650,34 @@ func (l simLogs) FirstIndex() (uint64, error) {
 	return l.logStore.FirstIndex()
 }
 
+func (l simLogs) next(from uint64) (uint64, error) {
+	l.n.hook()
+	return l.logStore.next(from)
+}
+
+func (l simLogs) previous(to uint64) (uint64, error) {
+	l.n.hook()
+	return l.logStore.previous(to)
+}
+
+func (l simLogs) discard(upTo uint64, fill func(*pebbledb.Batch) error) error {
+	if upTo < math.MaxUint64 {
+		l.n.stats["entries before a snapshot go"]++
+	}
+	return l.logStore.discard(upTo, fill)
+}
+
 func (l simLogs) hasAll(from, to uint64) (bool, error) {
 	l.n.hook()
 	return l.logStore.hasAll(from, to)
+}
+
+// alone lets the goroutine of Raft itself do something. The others, and the other nodes, wait for it.
+func (s *simulation) alone(do func()) {
+	hooked := s.inHook
+	s.inHook = true
+	defer func() { s.inHook = hooked }()
+	do()
 }
 
 // hook does what the other goroutines of a node can do while its state machine works.
@@ -525,30 +688,47 @@ func (n *simNode) hook() {
 	n.inHook = true
 	defer func() { n.inHook = false }()
 	for range 1 + n.rng.IntN(3) {
-		if l := n.someLeader(); l != nil && l != n {
+		if x := n.nodes[n.rng.IntN(len(n.nodes))]; x != n && n.rng.IntN(20) == 0 {
+			x.elect(func(*simNode) bool { return n.rng.IntN(4) != 0 })
+		}
+		if l := n.someLeader(); l != nil {
 			l.replicate(n, 4)
 		}
 	}
 	if n.rng.IntN(4) == 0 {
 		n.trim()
 	}
+	if n.rng.IntN(4) == 0 {
+		n.late(n.nodes[n.rng.IntN(len(n.nodes))])
+	}
 }
 
-func (n *simNode) store(entries ...*hraft.Log) {
-	must(n.raftLogs.StoreLogs(entries))
-	n.last = placeOf(entries[len(entries)-1])
+func (n *simNode) store(entries ...*hraft.Log) (err error) {
+	n.alone(func() { err = n.raftLogs.StoreLogs(entries) })
+	if err == nil {
+		n.last = placeOf(entries[len(entries)-1])
+	}
+	return err
 }
 
 func (n *simNode) setTerm(term uint64) {
-	must(n.stable.SetUint64([]byte("CurrentTerm"), term))
+	must(n.votes.SetUint64([]byte("CurrentTerm"), term))
+	if n.leader {
+		n.former = simLead{n.term, n.last.index, n.next}
+	}
 	n.term, n.leader, n.helps, n.ends, n.terms = term, false, nil, 0, max(n.terms, term)
 }
 
-func (n *simNode) vote(candidate *simNode) {
-	must(n.stable.SetUint64([]byte("LastVoteTerm"), n.term), n.stable.Set([]byte("LastVoteCand"), []byte(candidate.name())))
+func (n *simNode) vote(candidate *simNode) (err error) {
+	n.alone(func() {
+		if err = n.votes.SetUint64([]byte("LastVoteTerm"), n.term); err == nil {
+			err = n.votes.Set([]byte("LastVoteCand"), []byte(candidate.name()))
+		}
+	})
+	return err
 }
 
-// end is what a voter compares with the log of a candidate.
+// end is what Raft takes for the last entry of a node.
 func (n *simNode) end() place {
 	if n.last.index >= n.snapshot.index {
 		return n.last
@@ -564,7 +744,7 @@ func (n *simNode) compact(snapshot uint64) {
 	}
 	if last := min(snapshot, n.last.index-n.trailing); first <= last {
 		n.logf("compacts its log: %d..%d", first, last)
-		must(n.logs.DeleteRange(first, last))
+		must(n.raftLogs.DeleteRange(first, last))
 	}
 }
 
@@ -577,7 +757,7 @@ func (n *simNode) start() {
 		n.stats["upgrades"]++
 	}
 	lost := n.leastOnDisk()
-	*n = simNode{simulation: n.simulation, id: n.id, up: true, data: n.data, log: n.log, snaps: n.snaps, settles: true, earlier: append(n.earlier, n.visible)}
+	*n = simNode{simulation: n.simulation, id: n.id, up: true, data: n.data, log: n.log, snaps: n.snaps, settles: true, fresh: n.fresh, earlier: append(n.earlier, n.visible)}
 	if lost != (place{}) {
 		n.visible = []simSeen{{lost, lost}} // the store on the disk was there
 	}
@@ -585,21 +765,25 @@ func (n *simNode) start() {
 	n.inHook = true
 	defer func() { n.inHook = hooked }()
 
-	n.logs, n.stable = newRaftStores(n.log.db, n.quorumSync)
+	logs, stable := newRaftStores(n.log.db, n.quorumSync)
+	n.logs, n.done = logs, map[uint64]func(){}
 	n.fsm = newFSM(n.data.db, n)
 	n.fsm.out = &n.said
+	n.fsm.committed, n.fsm.applied, n.fsm.term = func() uint64 { return n.commit }, func() uint64 { return n.applied }, func() uint64 { return n.term }
+	n.fsm.members = func() hraft.Configuration { return n.members.Configuration }
 	mark, err1 := readMark(n.data.db)
 	var err2, err3 error
-	n.fsm.history, err2 = openHistory(simLogs{n.logs, n}, n.stable, snapshotStore{n.snaps}, n.data.db)
+	n.fsm.history, err2 = openHistory(simLogs{n.logs, n}, stable, snapshotStore{n.snaps}, n.data.db)
+	n.votes = &raftVotes{stableStore: stable, overlooked: n.fsm.history.overlooked}
 	n.logs.begins = func(b *pebbledb.Batch, upTo uint64) (bool, error) {
 		hooked := n.inHook
 		n.inHook = true // the others wait for the log
 		defer func() { n.inHook = hooked }()
-		return n.fsm.losesBeginning(b, upTo)
+		return n.fsm.history.losesBeginning(b, upTo)
 	}
 	n.logs.cut = func() { n.fsm.lost(n.applied) }
 	goesOn, err := n.fsm.resume(n.name())
-	n.term, err3 = n.stable.GetUint64([]byte("CurrentTerm"))
+	n.term, err3 = n.votes.GetUint64([]byte("CurrentTerm"))
 	must(err1, err2, err, err3)
 	var last hraft.Log
 	index, err := n.logs.LastIndex()
@@ -637,7 +821,7 @@ func (n *simNode) start() {
 		n.stats["the newest snapshot is of no use"]++
 	}
 	n.fsm.history.begun.Store(true)
-	n.raftLogs = raftLogs{n.logs, n.fsm, func() bool { return !n.leader }}
+	n.raftLogs = raftLogs{n.logs, n.fsm, func(state hraft.RaftState) bool { return n.leader == (state == hraft.Leader) }}
 	n.committed = n.members
 	for i := n.snapshot.index + 1; i <= n.last.index; i++ {
 		var e hraft.Log
@@ -647,6 +831,7 @@ func (n *simNode) start() {
 		}
 		n.learns(&e)
 	}
+	n.forgets()
 	n.check("after the start")
 }
 
@@ -659,7 +844,11 @@ func (n *simNode) leastOnDisk() (last place) {
 			if !ok {
 				break
 			}
-			if kind != pebbledb.InternalKeyKindSet || !bytes.Equal(key, storage.AppliedKey) {
+			if !bytes.Equal(key, storage.AppliedKey) {
+				continue
+			}
+			if kind == pebbledb.InternalKeyKindDelete {
+				last = place{} // an earlier version has it now, or this one is at the entry that says so
 				continue
 			}
 			if m, err := decodeMark(value); err != nil {
@@ -703,7 +892,7 @@ func (n *simNode) crash(store, log int) {
 // have voted in before: Raft would not stand that.
 func (n *simNode) replaceDisk() {
 	n.logf("gets a new disk")
-	n.visible, n.earlier = nil, nil
+	n.visible, n.earlier, n.fresh = nil, nil, true
 	n.snaps = &testSnapshots{raw: map[string][]byte{}}
 	n.data.batches = nil
 	n.bootstrap()
@@ -712,6 +901,52 @@ func (n *simNode) replaceDisk() {
 	must(stable.SetUint64([]byte("CurrentTerm"), n.terms), stable.SetUint64([]byte("LastVoteTerm"), n.terms))
 	n.log.close()
 	n.stats["new disks"]++
+}
+
+// goesBack lets an earlier version use the stores of a node for a while. It begins with the last
+// snapshot, or else with the first entry of the log, and goes on to one that the leader has. It leaves
+// no mark, and does not look at the one that is there. The snapshot can have writes that are lost. So
+// the node must have had the time to make the stores of an earlier version its own.
+func (n *simNode) goesBack(leader *simNode) {
+	if n.oldest {
+		return
+	}
+	n.data.open()
+	n.log.open()
+	defer func() {
+		n.data.close()
+		n.log.close()
+	}()
+	logs, stable := newRaftStores(n.log.db, false)
+	id, err1 := stable.Get(logIDKey)
+	first, err2 := logs.FirstIndex()
+	if must(err1, err2); len(id) == 0 || first == 1 && binary.BigEndian.Uint64(id[len(id)-8:]) > 0 {
+		return
+	}
+	from := uint64(0)
+	if len(n.snaps.metas) > 0 {
+		newest := n.snaps.metas[0]
+		must(readSnapshot(bytes.NewReader(n.snaps.raw[newest.ID]), n.data.db, mark{}.encode()), n.data.db.Delete(storage.AppliedKey, pebbledb.NoSync))
+		from = newest.Index
+	}
+	last, err := logs.LastIndex()
+	must(err)
+	has := leader.history()
+	for i := from + 1; i <= min(last, leader.commit); i++ {
+		var e hraft.Log
+		if err := logs.GetLog(i, &e); err != nil || !has[placeOf(&e)] {
+			break
+		}
+		if n.tree[placeOf(&e)].n != 0 {
+			b := n.data.db.NewBatch()
+			must(b.SetRepr(bytes.Clone(e.Data)), b.Commit(pebbledb.NoSync), b.Close())
+		}
+		if n.rng.IntN(20) == 0 {
+			break // it stops
+		}
+	}
+	n.logf("was in an earlier version")
+	n.stats["was in an earlier version"]++
 }
 
 // bootstrap leaves only the first entry in the log, which says who the voters are.
@@ -743,28 +978,42 @@ func (n *simNode) elect(reach func(*simNode) bool) bool {
 		return false
 	}
 	n.setTerm(n.term + 1)
-	n.vote(n)
+	must(n.vote(n))
 	end, votes := n.end(), 1
+	req := hraft.RequestVoteRequest{Term: n.term, LastLogIndex: end.index, LastLogTerm: end.term}
+	n.alone(func() {
+		must((&transport{overlooked: n.fsm.history.overlooked}).lastEntry(&req.LastLogIndex, &req.LastLogTerm))
+	})
+	last := place{req.LastLogIndex, req.LastLogTerm}
 	for _, v := range n.nodes {
-		if v == n || !v.up || v.blocked || !reach(v) || n.term < v.term {
+		if !n.reaches(v) || v.blocked || !reach(v) || n.term < v.term {
 			continue
 		}
+		v.votes.hears(&hraft.Observation{Data: req})
 		if n.term > v.term {
 			v.setTerm(n.term)
 		}
-		voted, err := v.stable.GetUint64([]byte("LastVoteTerm"))
+		voted, err := v.votes.GetUint64([]byte("LastVoteTerm"))
 		must(err)
-		if voted == n.term || v.end().after(end) {
+		if voted == n.term || v.end().after(last) {
 			continue
 		}
-		v.vote(n)
+		if err := v.vote(n); err != nil {
+			v.logf("does not vote for %s: %v", n.name(), err)
+			v.stats["votes that Raft would have given"]++
+			continue
+		}
 		votes++
 	}
 	if 2*votes <= len(n.nodes) {
 		n.logf("gets %d votes in term %d", votes, n.term)
 		return false
 	}
-	n.logf("leads in term %d after %v", n.term, end)
+	n.logf("leads in term %d after %v", n.term, last)
+	if last != end {
+		n.stats["leaders whose last snapshot has lost writes"]++
+	}
+	n.counted = 0
 	n.leader, n.begin, n.inflight, n.heard, n.refused, n.gave = true, end.index+1, nil, map[int]heard{}, map[int]uint64{}, new(rowsGiven)
 	n.next, n.match = make([]uint64, len(n.nodes)), make([]uint64, len(n.nodes))
 	for i := range n.next {
@@ -772,11 +1021,33 @@ func (n *simNode) elect(reach func(*simNode) bool) bool {
 	}
 	n.append(hraft.LogNoop, nil, nil, 0)
 	n.stats["leaders"]++
+	if all := n.history(); !n.over() {
+		for _, e := range n.safe {
+			if !all[e.place] {
+				n.fail("%s leads without entry %v, which was certain, and which a majority still has: %v", n.name(), e.place, e.has)
+				break
+			}
+		}
+	}
 	return true
 }
 
 func (n *simNode) append(kind hraft.LogType, data, extensions []byte, value uint64) {
+	if !n.leader {
+		return // another node leads since this one has decided to
+	}
 	parent := n.end()
+	n.alone(func() {
+		last, err := n.fsm.history.overlooked()
+		if must(err); last == nil {
+			return
+		}
+		for before := *last; last.index < parent.index; before = *last { // see raftLogs.fill
+			*last = place{last.index + 1, n.term}
+			n.tree[*last] = simEntry{parent: n.at(before)}
+		}
+		parent = *last
+	})
 	n.clock++
 	e := &hraft.Log{Index: parent.index + 1, Term: n.term, Type: kind, Data: data, Extensions: extensions, AppendedAt: time.Unix(0, int64(n.clock))}
 	if _, ok := n.tree[placeOf(e)]; ok {
@@ -790,19 +1061,25 @@ func (n *simNode) append(kind hraft.LogType, data, extensions []byte, value uint
 	if value != 0 {
 		n.byN[value] = placeOf(e)
 	}
-	n.store(e)
+	must(n.store(e))
 	n.inflight = append(n.inflight, e.Index)
 	n.logf("appends %v type %d value %d", placeOf(e), kind, value)
 	n.matched(n, e.Index)
 }
 
+// command returns one of a client, which writes a new number. The first ones of a node do more.
 func (n *simNode) command() ([]byte, uint64) {
 	n.n++
 	b := n.data.db.NewBatch()
 	defer b.Close()
 	raw := binary.BigEndian.AppendUint64(nil, n.n)
 	must(b.Set(fmt.Appendf(nil, "%srow/%d", testRows, (n.end().index+1)%4), raw, nil), b.Set(fmt.Appendf(nil, "%sonly/%d", testRows, n.n), raw, nil))
-	return bytes.Clone(b.Repr()), n.n
+	repr, done, err := (&DB{fsm: n.fsm}).forEarlier(b.Repr())
+	must(err)
+	if done != nil {
+		n.done[n.n] = done
+	}
+	return bytes.Clone(repr), n.n
 }
 
 // barrier does one step of DB.Barrier.
@@ -812,7 +1089,7 @@ func (n *simNode) barrier() {
 		return
 	}
 	if last := n.end().index; last >= n.applied {
-		n.fsm.lead(last)
+		n.fsm.lead(last, n.term)
 		if n.rng.IntN(20) == 0 {
 			return // it does not lead any more when it wants to append
 		}
@@ -827,7 +1104,11 @@ func (n *simNode) write() {
 		return
 	}
 	data, value := n.command()
-	switch n.rng.IntN(12) {
+	kind := n.rng.IntN(12)
+	if n.lazy && kind < 3 {
+		kind = 0
+	}
+	switch kind {
 	case 0:
 		n.barrier()
 	case 1:
@@ -848,14 +1129,18 @@ func (n *simNode) matched(f *simNode, index uint64) {
 	}
 	n.match[f.id] = index
 	quorum := slices.Sorted(slices.Values(n.match))[(len(n.match)-1)/2]
-	if quorum <= n.commit || quorum < n.begin {
+	if quorum <= n.counted || quorum < n.begin {
 		return
 	}
-	n.commit = quorum
-	if n.quorumSync {
-		n.safe = append(n.safe, place{quorum, n.term})
+	was := n.commit
+	n.counted, n.commit = quorum, quorum // this can be less than before, if the group has lost entries since
+	n.certain(place{quorum, n.term})
+	if quorum < was {
+		n.stats["a leader takes less for certain than before"]++
 	}
-	n.certain()
+	if n.members.index > was {
+		n.membersCertain()
+	}
 	last := uint64(0)
 	for len(n.inflight) > 0 && n.inflight[0] <= quorum {
 		last, n.inflight = n.inflight[0], n.inflight[1:]
@@ -867,7 +1152,7 @@ func (n *simNode) matched(f *simNode, index uint64) {
 func (n *simNode) passOn(to uint64) {
 	for n.applied < to {
 		e := new(hraft.Log)
-		if err := n.logs.GetLog(n.applied+1, e); err != nil {
+		if err := n.raftLogs.GetLog(n.applied+1, e); err != nil {
 			n.fail("Raft panics on %s: entry %d: %v", n.name(), n.applied+1, err)
 			return
 		}
@@ -878,56 +1163,98 @@ func (n *simNode) passOn(to uint64) {
 	}
 }
 
-// meets compares the terms of a leader and another node, and says whether it still leads.
-func (n *simNode) meets(f *simNode) bool {
+// meets compares the term of what a leader sends with that of another node, and says whether this one takes
+// it. The leader can have lost the lead since it began to do so.
+func (n *simNode) meets(f *simNode, term uint64) bool {
 	if n.term < f.term {
 		n.logf("leads no more: %s is in term %d", f.name(), f.term)
 		n.setTerm(f.term)
-		return false
 	}
-	if n.term > f.term {
-		f.setTerm(n.term)
+	if term > f.term {
+		f.setTerm(term)
 	}
-	return true
+	return term == f.term
 }
 
-// replicate sends some entries, or a snapshot.
-func (n *simNode) replicate(f *simNode, most uint64) {
-	if !n.up || !n.leader || n.blocked || !f.up || f.blocked || n == f {
-		return
-	}
-	next, missing := n.next[f.id], false
-	var prev place
+// reads gets the entry before the next one for a follower, and some from that on, as far as the log has them all.
+func (n *simNode) reads(next, to uint64) (prev place, entries []*hraft.Log, found bool) {
 	switch {
 	case next == 1:
 	case next-1 == n.snapshot.index:
 		prev = n.snapshot
 	default:
 		var e hraft.Log
-		missing = n.logs.GetLog(next-1, &e) != nil
+		if n.raftLogs.GetLog(next-1, &e) != nil {
+			return place{}, nil, false
+		}
 		prev = placeOf(&e)
 	}
-	var entries []*hraft.Log
-	to := min(next+most-1, n.last.index)
-	for i := next; i <= to && !missing; i++ {
+	for i := next; i <= to; i++ {
 		e := new(hraft.Log)
-		missing = n.logs.GetLog(i, e) != nil
+		if n.raftLogs.GetLog(i, e) != nil {
+			return place{}, nil, false
+		}
 		entries = append(entries, e)
 	}
-	if missing {
+	return prev, entries, true
+}
+
+// late makes a request for a lead that is over, from what the log has now.
+func (n *simNode) late(f *simNode) {
+	lead := n.former
+	if !n.up || f == n || lead.next == nil || lead.next[f.id] == 0 {
+		return
+	}
+	next := lead.next[f.id]
+	lead.next[f.id] = 0
+	prev, entries, found := n.reads(next, min(next+63, lead.last))
+	if (&transport{term: func() uint64 { return n.term }, former: n.fsm.isNotStuck}).isOver(lead.term) {
+		n.stats["requests for a lead that is over"]++
+		if n.fsm.stuck.Load() > 0 {
+			n.fail("%s asks for a snapshot, because it does not have what it wanted to send when it led", n.name())
+		}
+		return
+	}
+	if !n.reaches(f) || f.blocked || f.term > lead.term {
+		return
+	}
+	n.logf("sends %s something for its lead in term %d", f.name(), lead.term)
+	if f.term < lead.term {
+		f.setTerm(lead.term)
+	}
+	if found {
+		f.takes(n.fsm.history.corrects(&hraft.AppendEntriesRequest{Term: lead.term, PrevLogEntry: prev.index, PrevLogTerm: prev.term, Entries: entries, LeaderCommitIndex: max(n.commit, 1)}))
+	} else if all, err := n.offered.List(); err == nil && len(all) > 0 {
+		n.install(f, all[0], nil, lead.term)
+	}
+}
+
+// replicate sends some entries, or a snapshot.
+func (n *simNode) replicate(f *simNode, most uint64) {
+	if !n.leader || n.blocked || f.blocked || !n.reaches(f) {
+		return
+	}
+	term, next := n.term, n.next[f.id]
+	to := min(next+most-1, n.last.index)
+	prev, entries, found := n.reads(next, to)
+	if !found {
 		all, err := n.offered.List()
 		must(err)
 		if len(all) == 0 {
 			n.stats["no snapshot to send"]++
-		} else if n.meets(f) {
-			n.install(f, all[0], n)
+		} else if n.reaches(f) && !f.blocked && n.meets(f, term) {
+			n.install(f, all[0], n, term)
 		}
 		return
 	}
-	if !n.meets(f) {
+	if !n.meets(f, term) {
 		return
 	}
-	if len(entries) > 0 && next > n.begin && n.rng.IntN(50) == 0 { // they came after Raft had looked how many there are
+	rare := 50
+	if next == n.begin {
+		rare = 5
+	}
+	if len(entries) > 0 && n.rng.IntN(rare) == 0 { // they came after Raft had looked how many there are
 		entries, to = nil, next-1
 	}
 	req := n.fsm.history.corrects(&hraft.AppendEntriesRequest{Term: n.term, PrevLogEntry: prev.index, PrevLogTerm: prev.term, Entries: entries, LeaderCommitIndex: max(n.commit, 1)})
@@ -937,13 +1264,30 @@ func (n *simNode) replicate(f *simNode, most uint64) {
 	if req = n.gave.after(f.name(), req); req.PrevLogEntry != prev.index {
 		n.stats["a follower gets only what its rows do not have"]++
 	}
-	if !f.takes(req) {
+	if req.Term < f.term {
+		return
+	}
+	before := f.applied
+	if taken := f.takes(req); !n.leader || n.term != req.Term {
+		return
+	} else if !taken {
 		n.gave.refused(f.name(), req)
 		n.refused[f.id] = req.PrevLogEntry
 		n.next[f.id] = max(min(next-1, f.end().index+1), 1)
 		return
 	}
 	delete(n.refused, f.id)
+	if f.fresh && len(entries) > 0 && prev.index < n.fsm.history.least.Load() {
+		// The leader has rows from writes that all logs have lost, and has not finished its first snapshot since.
+		n.limit = "a node with a new disk gets a log that does not lead to all rows"
+		return
+	}
+	if f.applied > before {
+		var e hraft.Log
+		if f.logs.GetLog(f.applied, &e) == nil && n.lacks(placeOf(&e)) {
+			n.fail("%s applies its entry %v, which %s does not have", f.name(), placeOf(&e), n.name())
+		}
+	}
 	if to >= next {
 		n.next[f.id] = to + 1
 		n.matched(f, to)
@@ -977,7 +1321,7 @@ func (f *simNode) takes(req *hraft.AppendEntriesRequest) bool {
 		}
 		if own.Term != entries[0].Term {
 			f.logf("cuts its log: %d..%d", own.Index, f.last.index)
-			if f.fsm.strays() != nil {
+			if f.fsm.history.remembered() > 0 {
 				f.stats["goes on after the snapshot of the leader, without its log"]++
 			}
 			must(f.raftLogs.DeleteRange(own.Index, f.last.index))
@@ -990,12 +1334,17 @@ func (f *simNode) takes(req *hraft.AppendEntriesRequest) bool {
 		entries = entries[1:]
 	}
 	if len(entries) > 0 {
-		f.store(entries...)
+		if err := f.store(entries...); errors.Is(err, errGoneLog) {
+			f.stats["the leader has the end of a log that is gone"]++
+			return refuse("its log is gone")
+		} else {
+			must(err)
+		}
 		f.learns(entries...)
 	}
 	if req.LeaderCommitIndex > f.commit {
 		f.commit = min(req.LeaderCommitIndex, f.end().index)
-		f.certain()
+		f.membersCertain()
 		f.passOn(f.commit)
 	}
 	f.logf("has the log up to %v, commit %d, applied %d", f.end(), f.commit, f.applied)
@@ -1003,17 +1352,21 @@ func (f *simNode) takes(req *hraft.AppendEntriesRequest) bool {
 }
 
 // install sends a snapshot. raft is the leader if that is what its Raft does.
-func (n *simNode) install(f *simNode, meta *hraft.SnapshotMeta, raft *simNode) bool {
+func (n *simNode) install(f *simNode, meta *hraft.SnapshotMeta, raft *simNode, term uint64) bool {
 	f.blocked = true // it takes nothing else meanwhile
-	if _, err := f.offered.Create(meta.Version, meta.Index, meta.Term, meta.Configuration, 1, nil); err != nil {
+	sink, err := f.offered.Create(meta.Version, meta.Index, meta.Term, meta.Configuration, 1, nil)
+	if err != nil {
 		f.blocked = false
 		f.logf("refuses the snapshot {%d %d} of %s: %v", meta.Index, meta.Term, n.name(), err)
 		f.stats["a follower refuses a snapshot"]++
 		return false
 	}
 	f.logf("gets the snapshot {%d %d} of %s", meta.Index, meta.Term, n.name())
-	id := f.keepSnapshot(place{meta.Index, meta.Term}, members{meta.Configuration, meta.ConfigurationIndex}, n.snaps.raw[meta.ID]).ID
-	f.queue = append(f.queue, simItem{restore: id, from: raft, term: n.term})
+	file := &simSink{node: f, label: place{meta.Index, meta.Term}, members: members{meta.Configuration, meta.ConfigurationIndex}}
+	_, _ = file.Write(n.snaps.raw[meta.ID])
+	sink.(*endingSink).SnapshotSink = file
+	must(sink.Close())
+	f.queue = append(f.queue, simItem{restore: file.meta.ID, from: raft, term: term})
 	f.stats["installed snapshots"]++
 	return true
 }
@@ -1026,6 +1379,9 @@ func (n *simNode) keepSnapshot(label place, members members, raw []byte) *hraft.
 	all := append([]*hraft.SnapshotMeta{meta}, n.snaps.metas...)
 	slices.SortFunc(all, func(a, b *hraft.SnapshotMeta) int { return strings.Compare(b.ID, a.ID) })
 	n.snaps.metas = all[:min(3, len(all))]
+	if want, got := n.changesUpTo(label), changeOf(members.Configuration); len(want) > 0 && got != want[0] {
+		n.fail("%s: the snapshot %v has the members %q of entry %d, want %q", n.name(), label, got, members.index, want[0])
+	}
 	return meta
 }
 
@@ -1050,13 +1406,17 @@ func (n *simNode) step() bool {
 		if err == nil {
 			err = n.fsm.Restore(source)
 		}
-		if n.fsm.strays() != nil {
-			n.stats["the log strays after a snapshot"]++
+		if n.fsm.history.remembered() > 0 {
+			n.stats["a snapshot replaces a longer log"]++
 		}
 		n.blocked = false
 		if err != nil {
 			n.logf("does not get the snapshot: %v", err)
 			return true
+		}
+		n.fresh = false
+		if meta.Index < n.commit {
+			n.stats["a snapshot ends before what Raft had passed on"]++
 		}
 		n.label = place{meta.Index, meta.Term}
 		n.applied, n.snapshot = meta.Index, n.label
@@ -1078,6 +1438,9 @@ func (n *simNode) step() bool {
 	if err != nil && !errors.Is(err, ErrTermChanged) {
 		n.logf("does not apply %v: %v", e, err)
 		n.stats["entries refused"]++
+	}
+	if value := n.tree[e].n; err == nil && n.done[value] != nil {
+		n.done[value]()
 	}
 	n.check(fmt.Sprintf("after entry %v", e))
 	if n.leader && e.term == n.term && len(item.log.Data) == 0 && err == nil && !n.over() {
@@ -1109,21 +1472,17 @@ func (n *simNode) loop() {
 		}
 		return
 	}
-	if !n.hasRead {
-		if n.settles = n.fsm.inDoubt() || n.fsm.misled.Load() && n.leader; n.settles {
-			n.raftHas, n.hasRead = max(n.commit, n.applied), true
-		}
+	if n.settles = n.fsm.inDoubt() || n.fsm.misled.Load() && n.leader; !n.settles {
 		return
 	}
-	n.hasRead = false
-	err := n.fsm.settleNow(n.raftHas)
+	err := n.fsm.settleNow()
 	if n.fsm.mustNotLead() && n.leader && !n.blocked {
 		err = n.giveUpLead()
 	}
 	if err != nil {
 		n.logf("settles: %v", err)
 	}
-	n.check(fmt.Sprintf("after settleNow(%d)", n.raftHas))
+	n.check("after settleNow")
 }
 
 // noteNeed counts how often a store begins to need the rows of another node.
@@ -1140,7 +1499,7 @@ func (n *simNode) giveUpLead() error {
 	node := func(id hraft.ServerID) *simNode {
 		return n.nodes[slices.IndexFunc(n.nodes, func(v *simNode) bool { return v.name() == id })]
 	}
-	better, needy, silent, err := n.fsm.history.nextLeaders(n.configuration().Servers, n.name(), n.term, func(id hraft.ServerID) heard { return n.lastHeard(node(id)) })
+	better, needy, silent, err := n.fsm.history.nextLeaders(n.configuration().Servers, n.name(), n.term, n.fsm.needs(), func(id hraft.ServerID) heard { return n.lastHeard(node(id)) })
 	must(err)
 	if len(better)+len(needy)+len(silent)+1 < len(n.nodes) {
 		n.stats["a node with a new disk is no better"]++
@@ -1152,23 +1511,42 @@ func (n *simNode) giveUpLead() error {
 		return nil
 	}
 	if !n.fsm.needsRows() {
+		if _, err := n.fsm.history.membersAt(n.end().index); errors.Is(err, errMisled) && len(silent) == 0 && len(needy) > 0 {
+			n.keepMembers()
+			return nil
+		}
+		if n.members.index >= n.begin && n.members.index <= n.commit {
+			n.fsm.misled.Store(false) // see DB.keepMembers
+		}
 		return errMisled
 	}
 	if len(silent) > 0 {
 		return fmt.Errorf("%v do not answer", silent)
 	}
-	to := n.commit
-	err = n.fsm.keepRows(n.term, to)
-	if errors.Is(err, errHalf) && len(needy) > 0 {
-		n.stats["gives the lead to a node that needs rows"]++
-		n.transfer(node(needy[0].ID))
-		return nil
+	to, term := n.commit, n.term
+	err = n.fsm.keepRows(term, to)
+	if errors.Is(err, errHalf) {
+		if i := slices.IndexFunc(needy, func(v hraft.Server) bool { return n.match[node(v.ID).id] >= n.begin }); i >= 0 {
+			n.stats["gives the lead to a node that needs rows"]++
+			n.transfer(node(needy[i].ID))
+			return nil
+		}
 	}
 	if err == nil {
 		n.logf("keeps its rows at %d", to)
-		n.keep(place{to, n.term}, simContents(n.data.db))
+		n.keep(place{to, term}, simContents(n.data.db))
 	}
 	return err
+}
+
+// keepMembers does what DB.keepMembers does, up to when the group must confirm it.
+func (n *simNode) keepMembers() {
+	if n.members.index != n.committed.index || n.counted < n.begin {
+		return
+	}
+	n.append(hraft.LogConfiguration, hraft.EncodeConfiguration(n.members.Configuration), nil, 0)
+	n.members.index = n.last.index
+	n.stats["a leader repeats the last change of the members"]++
 }
 
 func (n *simNode) lastHeard(f *simNode) heard {
@@ -1179,12 +1557,12 @@ func (n *simNode) lastHeard(f *simNode) heard {
 
 func (n *simNode) transfer(to *simNode) {
 	for range 100 {
-		if !n.leader || !to.up || to.blocked || n.match[to.id] >= n.last.index {
+		if !n.leader || !n.reaches(to) || to.blocked || n.match[to.id] >= n.last.index {
 			break
 		}
 		n.replicate(to, 4)
 	}
-	if n.leader && n.next[to.id] <= n.last.index {
+	if n.leader && n.next[to.id] <= n.last.index || !n.reaches(to) {
 		n.logf("cannot give the lead to %s", to.name())
 		return
 	}
@@ -1193,18 +1571,18 @@ func (n *simNode) transfer(to *simNode) {
 
 // beat sends a heartbeat, and answers a follower that needs rows.
 func (n *simNode) beat(f *simNode) {
-	if !n.up || !n.leader || n == f || !f.up || !n.meets(f) {
+	if !n.leader || !n.reaches(f) || !n.meets(f, n.term) {
 		return
 	}
-	before, now := n.heard[f.id], heard{term: n.term, needsRows: f.fsm.asksForRows(), lastLog: f.end().index}
-	if n.heard[f.id] = now; now.needsRows && before.needsRows && n.helps == nil {
+	before, now := n.heard[f.id], heard{term: n.term, needs: f.fsm.asks(n.term), lastLog: f.end().index}
+	if n.heard[f.id] = now; now.needs.helps() && before.needs.helps() && n.helps == nil {
 		n.helps = &simHelp{to: f}
 	}
 }
 
 // help does one step of DB.sendRows.
 func (n *simNode) help() {
-	h, last := n.helps, n.last.index
+	h, last := n.helps, n.end().index
 	switch {
 	case h == nil:
 	case !n.up || !n.leader || n.blocked:
@@ -1212,9 +1590,9 @@ func (n *simNode) help() {
 	case h.barrier == 0:
 		if n.barrier(); n.last.index == last {
 			n.helps = nil // it leads no more, as far as the barrier knows
-			return
+		} else if last >= n.applied { // before that it was only DB.outgrow
+			h.barrier = n.last.index
 		}
-		h.barrier = n.last.index
 	case n.label.index < h.barrier:
 	case n.fsm.inDoubt():
 		n.helps = nil // the barrier failed
@@ -1233,9 +1611,9 @@ func (n *simNode) help() {
 			n.helps = nil
 		}
 	default:
-		if n.helps = nil; !n.heard[h.to.id].needsRows {
+		if n.helps = nil; !n.heard[h.to.id].needs.helps() {
 			n.stats["no rows are needed any more"]++
-		} else if h.to.up && !h.to.blocked && n.meets(h.to) && n.install(h.to, h.snapshot, nil) {
+		} else if n.reaches(h.to) && !h.to.blocked && n.meets(h.to, n.term) && n.install(h.to, h.snapshot, nil, n.term) {
 			n.gave.note(h.to.name(), rowsAt{n.term, place{h.snapshot.Index, h.snapshot.Term}})
 			n.stats["sends rows"]++
 		}
@@ -1278,7 +1656,12 @@ func (n *simNode) snapshotNow(leader *simNode) {
 }
 
 func (n *simNode) persist(p *simSnapshot) *hraft.SnapshotMeta {
-	sink := &simSink{node: n, label: p.label, members: n.committed}
+	var sink *simSink
+	create := func(m members) (hraft.SnapshotSink, error) {
+		sink = &simSink{node: n, label: p.label, members: m}
+		return sink, nil
+	}
+	_, _ = create(n.committed)
 	defer p.rows.Release()
 	if n.committed.index > p.label.index {
 		n.stats["a snapshot must wait for the members"]++
@@ -1289,7 +1672,7 @@ func (n *simNode) persist(p *simSnapshot) *hraft.SnapshotMeta {
 		n.stats["outdated snapshots"]++
 		return nil
 	}
-	if err := p.rows.Persist(endingSink{sink, p.label, sink.members}); errors.Is(err, errOutdated) || errors.Is(err, errMisled) {
+	if err := p.rows.Persist(&endingSink{sink, p.label, n.committed, create, n.fsm.history.sync}); errors.Is(err, errOutdated) || errors.Is(err, errMisled) {
 		n.logf("does not keep the snapshot %v: %v", p.label, err)
 		n.stats[err.Error()]++
 		return nil
@@ -1336,7 +1719,7 @@ func (n *simNode) base() {
 func (n *simNode) trim() {
 	h := n.fsm.history
 	if offered, err := h.offered(); err == nil && len(offered) > 0 {
-		_ = h.trim()
+		_ = n.fsm.trim()
 	}
 }
 
@@ -1369,8 +1752,11 @@ func (s *simulation) run(events int, upgrade bool) {
 	}()
 	s.nodes[s.rng.IntN(len(s.nodes))].elect(func(*simNode) bool { return true })
 	// Some runs crash a lot, others let the group work for a while in between.
-	crashes, writes := 1+s.rng.IntN(6), 4+s.rng.IntN(20)
+	crashes, writes, story := 1+s.rng.IntN(6), 4+s.rng.IntN(20), s.rng.IntN(2*events)
 	for e := 0; e < events && !s.over(); e++ {
+		if e == story {
+			s.lostEnd()
+		}
 		if upgrade && e == events/3 {
 			s.heal("before an upgrade")
 			if s.over() {
@@ -1383,6 +1769,9 @@ func (s *simulation) run(events int, upgrade bool) {
 			s.logf("---- the upgrade")
 		}
 		n, l := s.nodes[s.rng.IntN(len(s.nodes))], s.someLeader()
+		if s.rng.IntN(10) == 0 {
+			n.late(s.nodes[s.rng.IntN(len(s.nodes))])
+		}
 		switch r := s.rng.IntN(75 + writes); {
 		case r < crashes:
 			which := s.rng.IntN(5) // all, all but one, or one
@@ -1399,7 +1788,7 @@ func (s *simulation) run(events int, upgrade bool) {
 				}
 			}
 			if which > 0 && which < 3 && n.up && len(s.nodes) > 2 && s.rng.IntN(2) == 0 {
-				s.goOnWithout(n)
+				s.goOnWithout(n, 12)
 			}
 			if len(s.nodes) > 1 && !s.quorumSync && s.rng.IntN(4) == 0 && !slices.ContainsFunc(s.nodes, func(x *simNode) bool { return x.up == (x == n) }) {
 				n.replaceDisk() // the others still run
@@ -1407,8 +1796,17 @@ func (s *simulation) run(events int, upgrade bool) {
 		case r < 10:
 			for _, n := range s.nodes {
 				if !n.up && s.rng.IntN(2) == 0 && !s.over() {
+					if l != nil && s.rng.IntN(8) == 0 {
+						n.goesBack(l)
+					}
 					n.start()
 				}
+			}
+		case r < 11 && s.rng.IntN(4) == 0:
+			s.oneAfterTheOther()
+		case r < 11:
+			if n.away = !n.away && s.rng.IntN(3) == 0; n.away {
+				n.logf("does not reach the others")
 			}
 		case r < 14:
 			if l == nil || s.rng.IntN(6) == 0 {
@@ -1440,17 +1838,7 @@ func (s *simulation) run(events int, upgrade bool) {
 		case s.rng.IntN(3) == 0:
 			l.write()
 		default: // the group works for a while
-			for range 1 + s.rng.IntN(6) {
-				if l.up && l.leader && !l.blocked {
-					l.write()
-				}
-				for _, n := range s.nodes {
-					l.replicate(n, 4)
-					if s.rng.IntN(4) > 0 {
-						n.step()
-					}
-				}
-			}
+			s.work(l, 1+s.rng.IntN(6))
 		}
 	}
 	if s.over() {
@@ -1471,16 +1859,21 @@ func (s *simulation) run(events int, upgrade bool) {
 
 // goOnWithout lets the other nodes work for a while. Before that, a crash took from them what
 // only this one still has.
-func (s *simulation) goOnWithout(n *simNode) {
-	n.crash(keepsAll, keepsAll)
+func (s *simulation) goOnWithout(n *simNode, most int) {
+	if n.away = s.rng.IntN(2) == 0; n.away {
+		n.logf("does not reach the others")
+		defer func() { n.away = false }()
+	} else {
+		n.crash(keepsAll, keepsAll)
+	}
 	for _, x := range s.nodes {
 		if x != n && !x.up && !s.over() {
 			x.start()
 		}
 	}
-	for range 1 + s.rng.IntN(12) {
+	for range 1 + s.rng.IntN(most) {
 		l := s.someLeader()
-		if l == nil {
+		if l == nil || l == n {
 			if x := s.nodes[s.rng.IntN(len(s.nodes))]; x != n {
 				x.elect(func(*simNode) bool { return true })
 			}
@@ -1500,6 +1893,92 @@ func (s *simulation) goOnWithout(n *simNode) {
 	s.stats["two go on without the third"]++
 }
 
+// work lets the leader write some times, and the others follow.
+func (s *simulation) work(leader *simNode, writes int) {
+	for range writes {
+		if leader.up && leader.leader && !leader.blocked && !s.over() {
+			leader.write()
+		}
+		for _, n := range s.nodes {
+			leader.replicate(n, 4)
+			if s.rng.IntN(4) > 0 {
+				n.step()
+			}
+		}
+	}
+}
+
+// oneAfterTheOther takes one node away for a while, and then the leader. No disk loses anything, so
+// the group must keep what is certain.
+func (s *simulation) oneAfterTheOther() {
+	leader, late := s.someLeader(), s.nodes[s.rng.IntN(len(s.nodes))]
+	if leader == nil || leader == late || leader.away {
+		return
+	}
+	late.away = true
+	s.work(leader, 1+s.rng.IntN(4))
+	late.away, leader.away = false, true
+	leader.logf("goes away, and %s is there again", late.name())
+	for range 4 {
+		if n := s.nodes[s.rng.IntN(len(s.nodes))]; n.elect(func(*simNode) bool { return true }) {
+			s.work(n, 1+s.rng.IntN(4))
+			break
+		}
+	}
+	leader.away = false
+	s.stats["one node after the other goes away"]++
+}
+
+// lostEnd is the story behind the rarest states. The group writes for a while, and nothing waits for the
+// disk. Then all nodes but one crash, and lose that. They go on without it. When it is back, its log
+// gets shorter than what its Raft has applied, and often shorter than its last snapshot.
+func (s *simulation) lostEnd() {
+	leader, n := s.someLeader(), s.nodes[s.rng.IntN(len(s.nodes))]
+	if leader == nil || leader.away || len(s.nodes) == 1 {
+		return
+	}
+	for _, x := range s.nodes {
+		if x.away = false; !x.up && !s.over() {
+			x.start()
+		}
+	}
+	s.lazy, s.inHook = true, true
+	s.work(leader, 6+s.rng.IntN(10))
+	if s.rng.IntN(4) > 0 {
+		n.snapshotNow(leader)
+	}
+	s.work(leader, s.rng.IntN(4))
+	s.lazy, s.inHook = false, false
+	for _, x := range s.nodes {
+		if x != n && x.up {
+			x.crash(keepsAll, keepsDurable)
+		}
+	}
+	s.goOnWithout(n, 4)
+	for l := s.someLeader(); l != nil && s.rng.IntN(4) > 0; l = s.someLeader() {
+		l.replicate(n, 4)
+		n.step()
+		n.loop()
+	}
+	if n.last.index < n.snapshot.index && n.last.term > n.snapshot.term {
+		s.stats["the log ends before the last snapshot, which has lost writes"]++
+	}
+	switch l := s.someLeader(); s.rng.IntN(3) {
+	case 0:
+		s.oneAfterTheOther()
+	case 1:
+		if l != nil && l != n { // its log begins later when the node is back once more
+			n.away = true
+			s.work(l, 5+s.rng.IntN(4))
+			if l.up && !l.blocked {
+				l.snapshotNow(nil)
+			}
+			n.away = false
+		}
+	}
+	s.stats["all nodes but one lose the end of their logs"]++
+}
+
 // heal starts all nodes, and lets them work until nothing changes any more. Then all must have
 // the same rows, before and after more writes.
 func (s *simulation) heal(when string) {
@@ -1507,7 +1986,7 @@ func (s *simulation) heal(when string) {
 	s.inHook = true // nothing else happens
 	defer func() { s.inHook = false }()
 	for _, n := range s.nodes {
-		if !n.up {
+		if n.away = false; !n.up {
 			n.start()
 		}
 		if s.over() {
@@ -1517,12 +1996,16 @@ func (s *simulation) heal(when string) {
 	var leader *simNode
 	work := func() {
 		for i := 0; leader == nil || !leader.up || !leader.leader; i++ {
-			leader = slices.MaxFunc(s.nodes, func(a, b *simNode) int {
-				if a.end().after(b.end()) {
+			ranked := slices.SortedStableFunc(slices.Values(s.nodes), func(a, b *simNode) int {
+				switch {
+				case a.own().after(b.own()):
+					return -1
+				case b.own().after(a.own()):
 					return 1
 				}
-				return -1
+				return 0
 			})
+			leader = ranked[i%len(ranked)]
 			for _, n := range s.nodes {
 				for n.blocked {
 					n.step()
@@ -1562,7 +2045,7 @@ func (s *simulation) heal(when string) {
 		for _, n := range s.nodes {
 			complete, err := n.fsm.history.complete()
 			must(err)
-			if (writes || n == leader) && !complete || n.fsm.asksForRows() || n.loading || n.blocked || len(n.queue) > 0 || !same(n) || n.commit < leader.end().index || n.settles && n.last.index >= n.raftHas || n.helps != nil || n.pending != nil {
+			if (writes || n == leader) && !complete || n.fsm.asks(n.term) != noNeed || n.loading || n.blocked || len(n.queue) > 0 || !same(n) || n.commit < leader.end().index || n.settles && !n.waits() || n.helps != nil || n.pending != nil {
 				return false
 			}
 		}
@@ -1579,8 +2062,8 @@ func (s *simulation) heal(when string) {
 		case s.hopeless(leader):
 			s.limit = "nobody has all rows"
 			return
-		case leader.commit < leader.begin && !slices.ContainsFunc(s.nodes, leader.joins):
-			s.limit = "the leader has nothing in common with the others"
+		case leader.commit < leader.begin && 2*(1+leader.following()) <= len(s.nodes):
+			s.limit = "the leader has nothing in common with most others"
 			return
 		}
 		for _, n := range s.nodes {
@@ -1595,7 +2078,7 @@ func (s *simulation) heal(when string) {
 				}
 				s.stats["Raft goes by a change of the members that is lost"]++
 			}
-			if m, err := readMark(n.data.db); err != nil || m.lacks || n.loading || !same(n) || n.fsm.inDoubt() && n.last.index >= max(n.commit, n.applied) {
+			if m, err := readMark(n.data.db); err != nil || m.lacks || n.loading || !same(n) || n.fsm.inDoubt() && !n.waits() {
 				s.fail("it does not settle: %s (%+v, %v)", state, m, err)
 			} else if got, want := simContents(n.data.db), s.state(s.at(leader.end())); !maps.Equal(got, want) {
 				s.fail("%s: it has %v, want %v", state, got, want)
@@ -1607,7 +2090,7 @@ func (s *simulation) heal(when string) {
 	settle(when+", without a write", false)
 	for i, more := 0, 3; i < 1000 && more > 0 && !s.over(); i++ {
 		if !slices.ContainsFunc(s.nodes, func(n *simNode) bool {
-			return n.fsm.inDoubt() || n.fsm.asksForRows() || n.last.index < max(n.commit, n.applied, n.committed.index)
+			return n.fsm.inDoubt() || n.fsm.asks(n.term) != noNeed || n.waits() || n.last.index < n.committed.index
 		}) {
 			more-- // the log is as long as it ever was, also when it had a change of the members
 		}
@@ -1620,6 +2103,17 @@ func (s *simulation) heal(when string) {
 	settle(when+", with writes", true)
 	if !s.over() {
 		s.monotonic(leader.end())
+	}
+	for before, round := s.changes, 0; !s.over() && (s.changes == before || leader.committed.index < leader.members.index); round++ {
+		if round > 10 {
+			s.fail("%s: the group cannot change its members any more: %s goes by those of entry %d, and those of %d are certain", when, leader.name(), leader.members.index, leader.committed.index)
+			return
+		}
+		if leader.change(); s.changes == before && leader.counted >= leader.begin { // see DB.missedChange
+			s.stats["a leader has missed a change of the members"]++
+			leader.transfer(s.nodes[(leader.id+1)%len(s.nodes)])
+		}
+		work()
 	}
 }
 
@@ -1645,10 +2139,20 @@ func (s *simulation) hopeless(leader *simNode) bool {
 	return true
 }
 
+// following returns how many followers can get the log of the leader.
+func (n *simNode) following() (count int) {
+	for _, f := range n.nodes {
+		if n.joins(f) {
+			count++
+		}
+	}
+	return count
+}
+
 // joins says whether Raft can make the log of a follower like that of the leader. It goes back to an
 // entry that both have, or to the first one, and sends a snapshot if one is missing in the log of
 // the leader. The follower must have no gap after that. It drops a snapshot if it has three with
-// later terms. If no follower can go on, the leader never gets a majority. That takes the crash of a
+// later terms. If too few followers can go on, the leader never gets a majority. That takes the crash of a
 // majority that loses more than Config.TrailingLogs, for each of them, or a new disk.
 func (n *simNode) joins(f *simNode) bool {
 	if n == f {
@@ -1660,12 +2164,12 @@ func (n *simNode) joins(f *simNode) bool {
 		if n == f && index == n.end().index {
 			return n.end(), true // Raft remembers that, and does not ask the log
 		}
-		if s := n.fsm.strays(); index == n.snapshot.index && (index > n.last.index || s != nil && index < n.last.index) {
-			return n.snapshot, true
-		}
 		var e hraft.Log
 		if n.logs.GetLog(index, &e) == nil {
 			return placeOf(&e), true
+		}
+		if index > n.snapshot.index && index <= n.fsm.history.remembered() {
+			return place{index: index}, true
 		}
 		return n.snapshot, n.snapshot.index == index
 	}
@@ -1678,7 +2182,7 @@ func (n *simNode) joins(f *simNode) bool {
 			if !sends {
 				break
 			}
-			if own, has := at(f, next-1); !has || own != before {
+			if own, has := at(f, next-1); !has || own != before || f.fsm.history.remembered() == next-1 { // see errGoneLog
 				continue
 			}
 		}
@@ -1688,8 +2192,7 @@ func (n *simNode) joins(f *simNode) bool {
 	if len(offered) == 0 || offered[0].Index == f.last.index { // Raft goes by the end of the log then
 		return false
 	}
-	if leads, err := f.fsm.history.leadsOn(offered[0].Index); err != nil || !leads {
-		must(err)
+	if err := f.fsm.history.takes(place{offered[0].Index, offered[0].Term}); err != nil {
 		return false
 	}
 	later := 0
@@ -1719,9 +2222,9 @@ func (s *simulation) monotonic(end place) {
 	for p := s.at(end); p != (place{}); p = s.tree[p].parent {
 		final[p] = true
 	}
-	for _, p := range s.safe {
-		if !final[p] {
-			s.fail("a majority had entry %v on the disk, but the group lost it", p)
+	for _, e := range s.safe {
+		if !final[e.place] {
+			s.fail("entry %v was certain, and a majority had it all the time, but the group lost it", e.place)
 			return
 		}
 	}
@@ -1737,12 +2240,15 @@ func (s *simulation) monotonic(end place) {
 		for life, visible := range append(slices.Clone(n.earlier), n.visible) {
 			var most []place
 			for i, seen := range visible {
-				for _, e := range most {
+				before := most
+				most = nil
+				for _, e := range before {
 					if leadsTo(e, seen.place) {
+						most = append(most, e)
 						continue
 					}
 					if _, ok := s.tree[seen.claim]; ok && seen.claim.term > e.term && !leadsTo(e, seen.claim) {
-						continue // the log had others instead then
+						continue // the log had others instead then. Another crash can bring e back, but the store begins from here
 					}
 					s.fail("%s in life %d: a reader saw entry %v, and later %+v, which lacks it", n.name(), life, e, visible[max(0, i-1):i+1])
 					return
@@ -1768,8 +2274,8 @@ func (s *simulation) monotonic(end place) {
 	}
 }
 
-// TestSimulation runs the simulation for one voter and for three, with a long log and a short
-// one, and with an upgrade from a version that knew no marks.
+// TestSimulation runs the simulation for groups of one, three and five voters, with a long log and a
+// short one, and with an upgrade from a version that knew no marks.
 func TestSimulation(t *testing.T) {
 	number := func(name string, usual int) int {
 		if n, err := strconv.Atoi(os.Getenv(name)); err == nil {
@@ -1777,8 +2283,8 @@ func TestSimulation(t *testing.T) {
 		}
 		return usual
 	}
-	runs := random.Rounds(50)
-	for _, voters := range []int{1, 3} {
+	runs := random.Rounds(20)
+	for _, voters := range []int{1, 3, 5} {
 		for _, trailing := range []uint64{4, 1000} {
 			for _, upgrade := range []bool{false, true} {
 				t.Run(fmt.Sprintf("%d voters, log of %d, upgrade %v", voters, trailing, upgrade), func(t *testing.T) {

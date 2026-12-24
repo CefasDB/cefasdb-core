@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"math"
 	"net"
 	"os"
 	"slices"
@@ -272,14 +273,22 @@ func Open(ctx context.Context, cfg Config, pdb *pebbledb.DB, raftStores ...*pebb
 	if d.fsm.history, err = openHistory(logs, stable, snaps, pdb); err != nil {
 		return nil, fmt.Errorf("raft log: %w", err)
 	}
-	logs.begins = d.fsm.losesBeginning
-	logs.cut = func() { // on the goroutine that passes on the entries
-		<-d.opened
-		d.fsm.lost(d.raft.AppliedIndex())
+	logs.begins = d.fsm.history.losesBeginning
+	asksRaft := func(what func(*hraft.Raft) uint64) func() uint64 {
+		return func() uint64 {
+			<-d.opened
+			return what(d.raft)
+		}
 	}
+	d.fsm.committed, d.fsm.applied, d.fsm.term = asksRaft((*hraft.Raft).CommitIndex), asksRaft((*hraft.Raft).AppliedIndex), asksRaft((*hraft.Raft).CurrentTerm)
+	d.fsm.members = func() hraft.Configuration {
+		<-d.opened
+		return d.raft.GetConfiguration().Configuration()
+	}
+	logs.cut = func() { d.fsm.lost(d.fsm.applied()) } // on the goroutine that passes on the entries
 
-	t := &transport{logs: logs, commitTimeout: cfg.commitTimeout(), needsRows: d.fsm.asksForRows, asked: d.askedForRows, corrects: d.fsm.history.corrects,
-		begins: func() { d.fsm.history.begun.Store(true) }}
+	t := &transport{logs: logs, commitTimeout: cfg.commitTimeout(), needs: d.fsm.asks, asked: d.askedForRows, corrects: d.fsm.history.corrects, overlooked: d.fsm.history.overlooked,
+		begins: func() { d.fsm.history.begun.Store(true) }, term: d.fsm.term, former: d.fsm.isNotStuck}
 	if cfg.StreamLayer != nil {
 		// Multi-Raft: a shared MuxAcceptor provided this shard's
 		// StreamLayer. NewNetworkTransport drives raft's wire
@@ -332,10 +341,12 @@ func Open(ctx context.Context, cfg Config, pdb *pebbledb.DB, raftStores ...*pebb
 	if rcfg.NoSnapshotRestoreOnStart, err = d.fsm.resume(rcfg.LocalID); err != nil {
 		return nil, fmt.Errorf("resume the store: %w", err)
 	}
-	r, err := hraft.NewRaft(rcfg, d.fsm, raftLogs{logs, d.fsm, d.follows}, stable, offeredSnapshots{snaps, d.fsm}, t)
+	votes := &raftVotes{stableStore: stable, overlooked: d.fsm.history.overlooked}
+	r, err := hraft.NewRaft(rcfg, d.fsm, raftLogs{logs, d.fsm, d.is}, votes, offeredSnapshots{snaps, d.fsm}, t)
 	if err != nil {
 		return nil, fmt.Errorf("NewRaft: %w", err)
 	}
+	r.RegisterObserver(hraft.NewObserver(nil, false, votes.hears))
 	d.raft = r
 	close(d.opened)
 
@@ -370,6 +381,7 @@ func (d *DB) forwardLeaderChanges() {
 			if !ok {
 				return
 			}
+			d.fsm.wake() // it can be that this node must not lead: see giveUpLead
 			select {
 			case d.leaderCh <- isLeader:
 			default:
@@ -387,7 +399,7 @@ func (d *DB) settleLoop() {
 	said := ""
 	for {
 		for wait := 25 * time.Millisecond; d.fsm.inDoubt() || d.fsm.misled.Load() && d.IsLeader(); wait = min(2*wait, time.Second) {
-			err := d.fsm.settleNow(max(d.raft.CommitIndex(), d.raft.AppliedIndex()))
+			err := d.fsm.settleNow()
 			if d.fsm.mustNotLead() && d.IsLeader() {
 				err = d.giveUpLead()
 			}
@@ -458,6 +470,18 @@ func (d *DB) ask(answer func() error) error {
 	}
 }
 
+// askWithin does not wait for ever for a group that answers heartbeats, but takes no entries.
+func (d *DB) askWithin(limit time.Duration, answer func() error) error {
+	answered := make(chan error, 1)
+	go func() { answered <- d.ask(answer) }()
+	select {
+	case err := <-answered:
+		return err
+	case <-time.After(limit):
+		return fmt.Errorf("raft: the group has not answered in %s", limit)
+	}
+}
+
 // asked is an ApplyFuture that ends when Raft stops: see ask.
 type asked struct {
 	hraft.ApplyFuture
@@ -488,6 +512,12 @@ func (d *DB) IsLeader() bool {
 		return false
 	}
 	return d.raft.State() == hraft.Leader
+}
+
+// leads returns the term in which this node leads.
+func (d *DB) leads() (term uint64, ok bool) {
+	term = d.Term()
+	return term, d.IsLeader() && d.Term() == term // it never goes down, so it was this one all the time
 }
 
 // LogCompressionStats returns cumulative raft log compression counters.
@@ -631,7 +661,9 @@ func (d *DB) AddVoter(id, addr string, timeout time.Duration) error {
 	if err := d.waitForBase(timeout); err != nil {
 		return err
 	}
-	return d.ask(d.raft.AddVoter(hraft.ServerID(id), hraft.ServerAddress(addr), 0, timeout).Error)
+	return d.changeMembers(timeout, func() hraft.Future {
+		return d.raft.AddVoter(hraft.ServerID(id), hraft.ServerAddress(addr), 0, timeout)
+	})
 }
 
 // RemoveServer asks the leader to remove `id` from the cluster.
@@ -639,7 +671,41 @@ func (d *DB) RemoveServer(id string, timeout time.Duration) error {
 	if !d.IsLeader() {
 		return ErrNotLeader
 	}
-	return d.ask(d.raft.RemoveServer(hraft.ServerID(id), 0, timeout).Error)
+	return d.changeMembers(timeout, func() hraft.Future { return d.raft.RemoveServer(hraft.ServerID(id), 0, timeout) })
+}
+
+func (d *DB) changeMembers(timeout time.Duration, change func() hraft.Future) error {
+	wait := timeout
+	if wait <= 0 {
+		wait = d.cfg.applyTimeout()
+	}
+	if err := d.outgrow(wait); err != nil {
+		return err
+	}
+	// The group must have confirmed that this node leads, or else there could be two changes at a time. Raft goes by
+	// how far the group is. After a crash that can be how far it was before.
+	if err := d.askWithin(wait, d.raft.Barrier(wait).Error); err != nil {
+		return mapApplyError(err)
+	}
+	err := d.ask(change().Error)
+	if errors.Is(err, hraft.ErrEnqueueTimeout) && d.missedChange() {
+		return ErrNotLeader
+	}
+	return err
+}
+
+// missedChange is called when Raft takes no change of the members of the group. If the last one is certain, this
+// leader has missed that, and always will: see fsm.membersFor. Then it gives the lead to another node, and finds
+// out as a follower. It returns whether it did.
+func (d *DB) missedChange() bool {
+	last, err := d.fsm.history.lastChange(0, math.MaxUint64)
+	if err != nil || last != nil && last.index > d.raft.AppliedIndex() {
+		return false
+	}
+	return slices.ContainsFunc(d.raft.GetConfiguration().Configuration().Servers, func(s hraft.Server) bool {
+		return s.Suffrage == hraft.Voter && string(s.ID) != d.cfg.SelfID && d.CanLead(string(s.ID)) == nil &&
+			d.TransferLeadership(string(s.ID), string(s.Address), d.cfg.election()) == nil
+	})
 }
 
 // ErrFollowerBehind means that a node cannot take over the lead now. The leader goes
@@ -655,8 +721,8 @@ const maxTransferLag = 1024
 // CanLead returns nil if a follower has told this leader that it has nearly all of the
 // log, so that it could take over now, or an ErrFollowerBehind.
 func (d *DB) CanLead(id string) error {
-	if said := d.trans.lastHeard(hraft.ServerID(id)); said.needsRows && said.term == d.Term() {
-		return fmt.Errorf("%w: %s waits for the rows of another voter", ErrFollowerBehind, id)
+	if said := d.trans.lastHeard(hraft.ServerID(id)); said.needs != noNeed && said.needs >= d.fsm.needs() && said.term == d.Term() {
+		return fmt.Errorf("%w: %s waits for a snapshot of another voter", ErrFollowerBehind, id)
 	}
 	return d.confirms(id)
 }
@@ -762,7 +828,11 @@ func (d *DB) Barrier(timeout time.Duration) error {
 			return err
 		}
 		// The store may have to change even if no command follows. A barrier does not reach it.
-		d.fsm.lead(d.raft.LastIndex())
+		term, leads := d.leads()
+		if !leads {
+			return ErrNotLeader
+		}
+		d.fsm.lead(d.raft.LastIndex(), term)
 		err := applyResult(d.apply(nil, timeout))
 		if errors.Is(err, errNeedsRows) {
 			return fmt.Errorf("%w: %w", ErrNotLeader, err) // soon: see giveUpLead
@@ -860,11 +930,19 @@ func (d *DB) ReplicateInTerm(repr []byte, term uint64) error {
 	if err := d.canPropose(); err != nil {
 		return err
 	}
-	data, err := d.payloadEncoder.Encode(repr)
+	repr, done, err := d.forEarlier(repr)
+	var data []byte
+	if err == nil {
+		data, err = d.payloadEncoder.Encode(repr)
+	}
 	if err != nil {
 		return fmt.Errorf("raft apply: encode payload: %w", err)
 	}
-	return applyResult(asked{d.raft.ApplyLog(hraft.Log{Data: data, Extensions: inTerm(term)}, d.cfg.applyTimeout()), d})
+	err = applyResult(asked{d.raft.ApplyLog(hraft.Log{Data: data, Extensions: inTerm(term)}, d.cfg.applyTimeout()), d})
+	if err == nil && done != nil {
+		done()
+	}
+	return err
 }
 
 // Reject queued requests before closing applyStopped. A racing sender that
@@ -921,7 +999,11 @@ func (d *DB) applyLoop() {
 			continue
 		}
 
-		cp, err := d.payloadEncoder.encodeOwned(repr)
+		repr, done, err := d.forEarlier(repr)
+		var cp []byte
+		if err == nil {
+			cp, err = d.payloadEncoder.encodeOwned(repr)
+		}
 		if err != nil {
 			rejectApplyRequests(reqs, fmt.Errorf("raft apply: encode payload: %w", err))
 			continue
@@ -930,8 +1012,18 @@ func (d *DB) applyLoop() {
 		start = stats.Start()
 		future := d.apply(cp, d.cfg.applyTimeout())
 		stats.Since(writestats.Submit, start)
-		window.track(future, reqs)
+		window.track(pendingApply{future, reqs, done})
 	}
+}
+
+// forEarlier lets the first commands of this node also do what takesMark says. The function that it returns, if
+// any, must be called once the group has the command.
+func (d *DB) forEarlier(repr []byte) ([]byte, func(), error) {
+	if d.fsm.markless.Load() {
+		return repr, nil, nil
+	}
+	repr, err := takesMark(repr)
+	return repr, func() { d.fsm.markless.Store(true) }, err
 }
 
 func mapApplyError(err error) error {

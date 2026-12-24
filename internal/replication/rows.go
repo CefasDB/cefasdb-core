@@ -22,7 +22,24 @@ import (
 // rows itself gives the lead to a voter that has them. If all the voters need rows, then there
 // are none better than those of the leader: it goes on with them, and the others get them.
 //
-// The log of a follower can be past help, too: see fsm.asksForRows. It asks in the same way.
+// Raft on a follower can be past help, too: see need. It asks in the same way.
+
+// need is what a node lacks to go on, or to lead. A new snapshot of the leader is the remedy for all of it. The
+// order matters: nobody may give the lead to a node that lacks as much as itself.
+type need uint8
+
+const (
+	noNeed need = iota
+	// It goes by the wrong members of the group. But its rows are right.
+	needMembers
+	// Its store lacks rows. Or its log contradicts that of the leader, and then its rows do so, too.
+	needRows
+	// Its store lacked rows under an earlier leader. The log of this one can change that, but is not there yet.
+	needLog
+)
+
+// helps says whether a snapshot of the leader is needed.
+func (n need) helps() bool { return n == needMembers || n == needRows }
 
 // rowsRequest is a heartbeat whose answer says that the follower needs rows.
 type rowsRequest struct {
@@ -186,7 +203,7 @@ func (d *DB) sendRows(to rowsRequest) error {
 	}
 	defer rows.Close()
 	// Until it has loaded them all, the follower answers no reads.
-	if now := d.trans.lastHeard(to.from); now.term == to.heartbeat.Term && !now.needsRows {
+	if now := d.trans.lastHeard(to.from); now.term == to.heartbeat.Term && !now.needs.helps() {
 		return errNoNeed
 	}
 	return d.send(to, snapshot, rows)
@@ -243,10 +260,11 @@ func (r untilClosed) Read(p []byte) (int, error) {
 	}
 }
 
-func (d *DB) follows() bool {
+// is says whether Raft is in a state now.
+func (d *DB) is(state hraft.RaftState) bool {
 	select {
 	case <-d.opened:
-		return d.raft.State() == hraft.Follower
+		return d.raft.State() == state
 	default:
 		return false
 	}
@@ -257,7 +275,7 @@ func (d *DB) follows() bool {
 // more, or has its rows.
 func (d *DB) giveUpLead() error {
 	term := d.Term()
-	better, needy, silent, err := d.fsm.history.nextLeaders(d.raft.GetConfiguration().Configuration().Servers, hraft.ServerID(d.cfg.SelfID), term, d.trans.lastHeard)
+	better, needy, silent, err := d.fsm.history.nextLeaders(d.raft.GetConfiguration().Configuration().Servers, hraft.ServerID(d.cfg.SelfID), term, d.fsm.needs(), d.trans.lastHeard)
 	if err != nil {
 		return err
 	}
@@ -272,22 +290,46 @@ func (d *DB) giveUpLead() error {
 		}
 	}
 	if !d.fsm.needsRows() {
-		return errMisled
+		if _, err := d.fsm.history.membersAt(d.raft.LastIndex()); errors.Is(err, errMisled) && len(silent) == 0 && len(needy) > 0 {
+			return d.keepMembers()
+		}
+		return errMisled // the others get the rows of this node, and are better then
 	}
 	if len(silent) > 0 {
 		return fmt.Errorf("raft: this node leads, but its rows are not right. "+
 			"It waits for %v, which can have better ones. If they are gone for good, remove them from the group", silent)
 	}
 	err = d.fsm.keepRows(term, d.raft.CommitIndex())
-	if errors.Is(err, errHalf) && len(needy) > 0 {
-		return d.ask(d.raft.LeadershipTransferToServer(needy[0].ID, needy[0].Address).Error)
+	if errors.Is(err, errHalf) {
+		// Another one can have more. But not all can take the entries of this leader.
+		if i := slices.IndexFunc(needy, func(s hraft.Server) bool { return d.confirms(string(s.ID)) == nil }); i >= 0 {
+			return d.ask(d.raft.LeadershipTransferToServer(needy[i].ID, needy[i].Address).Error)
+		}
 	}
 	return err
 }
 
-// nextLeaders returns which of the other voters have better rows than this node, which of them need
-// rows, too, and which have not said so yet in the term of this leader.
-func (h *history) nextLeaders(servers []hraft.Server, self hraft.ServerID, term uint64, lastHeard func(hraft.ServerID) heard) (better, needy []hraft.Server, silent []hraft.ServerID, err error) {
+// keepMembers repeats the last change of the members of the group for all. A crash took it from the
+// others, and they cannot lead without the rows of this node. But they cannot get these before the log or a
+// snapshot says who the members are, and nothing here knows who they were before.
+func (d *DB) keepMembers() error {
+	d.fsm.say("the group gets the change of its members again that a crash took from the others.")
+	servers := d.raft.GetConfiguration().Configuration().Servers
+	own := slices.IndexFunc(servers, func(s hraft.Server) bool { return string(s.ID) == d.cfg.SelfID })
+	if own < 0 {
+		return errMisled
+	}
+	err := d.changeMembers(0, func() hraft.Future { return d.raft.AddVoter(servers[own].ID, servers[own].Address, 0, 0) })
+	if err == nil {
+		d.fsm.misled.Store(false)
+	}
+	return err
+}
+
+// nextLeaders returns which of the other voters can lead better than this node, which has a need itself, which of
+// them have no less, and which have not said so yet in the term of this leader.
+func (h *history) nextLeaders(servers []hraft.Server, self hraft.ServerID, term uint64, needs need, lastHeard func(hraft.ServerID) heard) (better, needy []hraft.Server, silent []hraft.ServerID, err error) {
+	var almost []hraft.Server
 	own := slices.IndexFunc(servers, func(s hraft.Server) bool { return s.ID == self })
 	for i := range servers {
 		s := servers[(own+1+i)%len(servers)] // so that each gets its turn if none is better
@@ -304,13 +346,17 @@ func (h *history) nextLeaders(servers []hraft.Server, self hraft.ServerID, term 
 		case err != nil:
 			return nil, nil, nil, err
 		case !joins: // a new disk, for instance
-		case said.needsRows:
-			needy = append(needy, s)
-		default:
+		case said.needs == needLog:
+			silent = append(silent, s.ID)
+		case said.needs == noNeed:
 			better = append(better, s)
+		case said.needs < needs:
+			almost = append(almost, s)
+		default:
+			needy = append(needy, s)
 		}
 	}
-	return better, needy, silent, nil
+	return append(better, almost...), needy, silent, nil
 }
 
 // joins says whether a follower can get the entries that it lacks from this leader, as far as that
@@ -399,23 +445,52 @@ func (s offeredSnapshots) List() ([]*hraft.SnapshotMeta, error) {
 // which members of the group Raft writes into it. If the leader sends one that is of no use, it must
 // not even come into the store: that keeps only three.
 func (s offeredSnapshots) Create(version hraft.SnapshotVersion, index, term uint64, group hraft.Configuration, groupIndex uint64, trans hraft.Transport) (hraft.SnapshotSink, error) {
-	if err := s.fsm.history.takes(index); err != nil {
+	if err := s.fsm.history.takes(place{index, term}); err != nil {
 		if errors.Is(err, errNoWayOn) {
 			s.fsm.isStuck()
 		}
 		return nil, err
 	}
-	sink, err := s.SnapshotStore.Create(version, index, term, group, groupIndex, trans)
+	create := func(m members) (hraft.SnapshotSink, error) {
+		return s.SnapshotStore.Create(version, index, term, m.Configuration, m.index, trans)
+	}
+	sink, err := create(members{group, groupIndex})
 	if err != nil {
 		return nil, err
 	}
-	return endingSink{sink, place{index, term}, members{group, groupIndex}}, nil
+	return &endingSink{sink, place{index, term}, members{group, groupIndex}, create, s.fsm.history.sync}, nil
 }
 
 type endingSink struct {
 	hraft.SnapshotSink
 	end     place
 	members members
+	create  func(members) (hraft.SnapshotSink, error)
+	sync    func() error // see history.sync
+}
+
+// Close lets the snapshot count. The log must be on the disk before that. Otherwise a crash could bring
+// back other entries, which it had before those that lead to the snapshot.
+func (s *endingSink) Close() error {
+	if err := s.sync(); err != nil {
+		return errors.Join(err, s.Cancel())
+	}
+	return s.SnapshotSink.Close()
+}
+
+// with lets the snapshot have these members of the group. It must be empty yet.
+func (s *endingSink) with(m members) error {
+	if m.index == s.members.index && m.are(s.members.Configuration) {
+		return nil
+	}
+	if err := s.Cancel(); err != nil {
+		return err
+	}
+	sink, err := s.create(m)
+	if err == nil {
+		s.SnapshotSink, s.members = sink, m
+	}
+	return err
 }
 
 func (s offeredSnapshots) Open(id string) (*hraft.SnapshotMeta, io.ReadCloser, error) {
@@ -486,21 +561,23 @@ func (f *fsm) newBase(command, snapshot func() error) error {
 			return err
 		}
 	}
-	return f.history.trim()
+	return f.trim()
 }
 
-// trim takes entries from the log that do not lead to all rows, so that nobody begins with them.
-func (h *history) trim() error {
-	first, err1 := h.logs.FirstIndex()
-	last, err2 := h.logs.LastIndex()
-	least := h.least.Load()
+// trim takes entries from the log that do not lead to all rows, so that nobody begins with them. Raft
+// must have passed them on. Otherwise it still needs them, also if there is a snapshot of the leader that
+// has them all: that did not come into the store then.
+func (f *fsm) trim() error {
+	logs, least := f.history.logs, f.history.least.Load()
+	first, err1 := logs.FirstIndex()
+	last, err2 := logs.LastIndex()
 	if err := errors.Join(err1, err2); err != nil || least == 0 || first > 1 {
 		return err
 	}
-	if last <= least {
+	if last <= least || f.applied() < least {
 		return errors.New("raft: the log does not go on yet")
 	}
-	return h.logs.DeleteRange(first, least)
+	return logs.DeleteRange(first, least)
 }
 
 // isAfter says whether a snapshot would come after another one now, and have all rows.

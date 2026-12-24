@@ -31,10 +31,14 @@ type replica struct {
 	logs  *logStore
 	said  bytes.Buffer
 
-	passed  uint64 // the last entry that Raft has passed on
-	label   place  // the last of them that Raft would use for a snapshot
-	batches int    // how many the store got
-	seen    int    // how many of them a reader could see come
+	passed  uint64              // the last entry that Raft has passed on
+	certain uint64              // up to where Raft takes the log for certain, which never goes down
+	term    uint64              // of the leader
+	label   place               // the last of them that Raft would use for a snapshot
+	old     place               // where a log ended that is gone: see raftEnd
+	members hraft.Configuration // those that Raft goes by
+	batches int                 // how many the store got
+	seen    int                 // how many of them a reader could see come
 	loading bool
 	onBatch func() // runs before the store gets one
 }
@@ -108,7 +112,7 @@ func (l emptiedLogs) FirstIndex() (uint64, error) {
 
 func newReplica(t *testing.T) *replica {
 	t.Helper()
-	return &replica{t: t, store: openMemPebble(t), log: openMemPebble(t), snaps: &testSnapshots{raw: map[string][]byte{}}}
+	return &replica{t: t, store: openMemPebble(t), log: openMemPebble(t), snaps: &testSnapshots{raw: map[string][]byte{}}, term: 1}
 }
 
 // start does what Open and NewRaft do. It returns whether the store goes on.
@@ -122,13 +126,15 @@ func (r *replica) start() bool {
 	if r.fsm.history, err = openHistory(logs, stable, snapshotStore{r.snaps}, r.store); err != nil {
 		r.t.Fatal(err)
 	}
-	logs.begins = r.fsm.losesBeginning
+	logs.begins = r.fsm.history.losesBeginning
 	logs.cut = func() { r.fsm.lost(r.passed) }
 	goesOn, err := r.fsm.resume("n1")
 	if err != nil {
 		r.t.Fatal(err)
 	}
-	r.passed, r.label = 0, place{}
+	r.passed, r.certain, r.label = 0, 0, place{}
+	r.fsm.committed, r.fsm.applied, r.fsm.term = func() uint64 { return r.certain }, func() uint64 { return r.passed }, func() uint64 { return r.term }
+	r.fsm.members = func() hraft.Configuration { return r.members }
 	if base := r.fsm.history.base(); base.ID != "" {
 		if r.passed, r.label = base.Index, (place{base.Index, base.Term}); !goesOn {
 			_, source, err := r.fsm.history.snaps.Open(base.ID)
@@ -171,6 +177,7 @@ func (r *replica) writes(from, to, term, more uint64) {
 // commit passes on the entries of the log up to one.
 func (r *replica) commit(to uint64) {
 	r.t.Helper()
+	r.certain = max(r.certain, to)
 	for r.passed < to {
 		r.passed++
 		var entry hraft.Log
@@ -240,10 +247,13 @@ func (r *replica) want(batches int, before map[string]uint64, from, to uint64) {
 	r.batches = 0
 }
 
+// asks says whether the node lacks something that a leader must give it.
+func (r *replica) asks() bool { return r.fsm.asks(r.term) != noNeed }
+
 // settle is what a DB does when the store is in doubt and no command comes.
 func (r *replica) settle(raftHas uint64) {
 	r.t.Helper()
-	if err := r.fsm.settleNow(raftHas); err != nil {
+	if err := r.fsm.settleAt(raftHas); err != nil {
 		r.t.Fatal(err)
 	}
 }
@@ -273,17 +283,27 @@ func (r *replica) wantDoubt(want bool) {
 }
 
 // persists says whether Raft can have a snapshot now. It is not kept.
-func (r *replica) persists() error { return r.persistsWith(members{}) }
+func (r *replica) persists() error {
+	_, err := r.persistsWith(members{})
+	return err
+}
 
-func (r *replica) persistsWith(m members) error {
+// persistsWith also returns the members of the group that the snapshot gets. Raft takes some for certain, and can
+// go by others already.
+func (r *replica) persistsWith(m members, now ...hraft.ServerID) (members, error) {
+	if r.members = m.Configuration; len(now) > 0 {
+		r.members = configurationOf(now...)
+	}
 	snapshot, err := r.fsm.Snapshot()
 	if err != nil {
-		return err
+		return m, err
 	}
 	defer snapshot.Release()
 	latest := r.fsm.history.latest.Load()
 	defer r.fsm.history.latest.Store(latest)
-	return snapshot.Persist(endingSink{new(droppedSink), r.label, m})
+	sink := &endingSink{new(droppedSink), r.label, m, func(members) (hraft.SnapshotSink, error) { return new(droppedSink), nil }, r.fsm.history.sync}
+	err = snapshot.Persist(sink)
+	return sink.members, err
 }
 
 type droppedSink struct {
@@ -315,6 +335,7 @@ func (r *replica) wantNeedsRows() {
 // gets installs a snapshot of the leader, as Raft does.
 func (r *replica) gets(from *replica, index, term uint64) error {
 	r.t.Helper()
+	r.old = r.raftEnd()
 	meta := from.snapshot(index, term)
 	r.snaps.add(meta, from.snaps.raw[meta.ID])
 	_, source, err := r.fsm.history.snaps.Open(meta.ID)
@@ -325,6 +346,61 @@ func (r *replica) gets(from *replica, index, term uint64) error {
 		r.passed, r.label = index, place{index, term}
 	}
 	return err
+}
+
+// raftEnd returns the last entry of the log, as Raft remembers it.
+func (r *replica) raftEnd() place {
+	r.t.Helper()
+	if r.fsm.history.gone.Load() > 0 {
+		return r.old
+	}
+	var end hraft.Log
+	if last := r.lastIndex(); last > 0 {
+		if err := r.logs.GetLog(last, &end); err != nil {
+			r.t.Fatal(err)
+		}
+	}
+	return placeOf(&end)
+}
+
+// sent does what Raft does on a follower with entries of the leader that come after another one. It returns
+// false if Raft refuses them.
+func (r *replica) sent(before place, entries ...*hraft.Log) bool {
+	r.t.Helper()
+	var own hraft.Log
+	logs, last := r.raftLogs(true), r.raftEnd()
+	if before != (place{}) {
+		end := last
+		if latest := *r.fsm.history.latest.Load(); latest.index > end.index {
+			end = latest
+		}
+		if before.index != end.index {
+			if err := logs.GetLog(before.index, &own); err != nil {
+				return false
+			}
+			end = placeOf(&own)
+		}
+		if before.term != end.term {
+			return false
+		}
+	}
+	for len(entries) > 0 && entries[0].Index <= last.index {
+		if err := logs.GetLog(entries[0].Index, &own); err != nil {
+			return false
+		}
+		if own.Term != entries[0].Term {
+			if err := logs.DeleteRange(entries[0].Index, last.index); err != nil {
+				r.t.Fatal(err)
+			}
+			break
+		}
+		entries = entries[1:]
+	}
+	err := logs.StoreLogs(entries)
+	if err != nil && !errors.Is(err, errGoneLog) {
+		r.t.Fatal(err)
+	}
+	return err == nil
 }
 
 func (r *replica) wantSaid(want string) {
@@ -825,18 +901,29 @@ func TestStoreFollowsItsLog(t *testing.T) {
 		r.wantDoubt(false)
 	})
 	t.Run("a new leader does not wait for the end", func(t *testing.T) {
-		for _, leads := range []bool{false, true} {
+		for _, c := range []struct {
+			led   place
+			term  uint64 // that Raft is in now
+			leads bool
+		}{
+			{place{}, 1, false},
+			{place{8, 1}, 1, true},
+			{place{8, 1}, 2, false}, // the next leader can have changed the log
+			{place{9, 1}, 1, false},
+			{place{8, 2}, 2, false},
+		} {
 			r := lostEnd(t)
+			r.term = c.term
 			had := testContents(t, r.store)
 			r.writes(7, 8, 1, 100)
 			if err := r.logs.StoreLog(&hraft.Log{Index: 9, Term: 1, Type: hraft.LogCommand}); err != nil {
 				t.Fatal(err)
 			}
-			if leads {
-				r.fsm.lead(8)
+			if c.led != (place{}) {
+				r.fsm.lead(c.led.index, c.led.term)
 			}
 			r.commit(9)
-			if r.wantDoubt(!leads); leads {
+			if r.wantDoubt(!c.leads); c.leads {
 				r.want(8, nil, 1, 9)
 			} else {
 				r.want(0, had, 1, 0) // the command can be that of an earlier leader
@@ -970,7 +1057,7 @@ func TestStoreFollowsItsLog(t *testing.T) {
 					}
 				}
 			}
-			if err := r.fsm.settleNow(9); err == nil {
+			if err := r.fsm.settleAt(9); err == nil {
 				t.Error("the store begins again without all of the log")
 			}
 			if !r.loading {

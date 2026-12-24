@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"math"
 	"sync"
 
 	pebbledb "github.com/cockroachdb/pebble"
@@ -38,31 +39,45 @@ type logStore struct {
 
 // raftLogs is the log as Raft sees it. It notices when a follower cannot take the entries of the
 // leader, because they belong where its log has a gap, or before its log. And it lets a follower go
-// on after its last snapshot, also if the log begins after that, or strays: see fsm.strays.
+// on after its last snapshot, also if the log begins after that. The log of a leader gets no gap where
+// the others need the entries.
+//
+// If the leader has sent a snapshot that the log does not go on from, the log is gone: see
+// history.replacedBy. But Raft remembers where it ended, so it can ask for the entries after the snapshot.
+// It gets some that no leader has, and makes room for what the leader sends. It does not ask for the last
+// one, though. If the leader has that, too, then not what the snapshot has: a crash took it from the others
+// since. Raft would go on from an entry that is not there any more. So this node needs the rows of the leader.
 type raftLogs struct {
 	*logStore
-	fsm     *fsm
-	follows func() bool // says whether what Raft does now comes from another node
+	fsm *fsm
+	is  func(hraft.RaftState) bool // says in which state Raft is
 }
 
+// follows says whether the entries come from another node. A candidate can get some, too, from the node to
+// which it has given the lead.
+func (l raftLogs) follows() bool { return l.is(hraft.Follower) || l.is(hraft.Candidate) }
+
 func (l raftLogs) GetLog(index uint64, out *hraft.Log) error {
-	if snapshot := l.fsm.strays(); snapshot != nil && snapshot.Index == index && l.follows() {
-		*out = hraft.Log{Index: index, Term: snapshot.Term, Type: hraft.LogNoop}
-		return nil
-	}
 	err := l.logStore.GetLog(index, out)
 	if !errors.Is(err, hraft.ErrLogNotFound) || !l.follows() {
 		return err
 	}
-	last, err2 := l.LastIndex()
-	if latest := l.fsm.history.latest.Load(); latest != nil {
-		if latest.index == index && index > 0 {
-			// The log begins after the last snapshot. Raft does not look there, and the leader would
-			// send the same one again and again.
-			*out = hraft.Log{Index: index, Term: latest.term, Type: hraft.LogNoop}
+	before, latest := l.fsm.history.before.Load(), l.fsm.history.latest.Load()
+	for _, known := range []*place{before, latest} {
+		if known != nil && known.index == index && index > 0 {
+			// The log begins right after it. Raft does not look for it elsewhere, and the leader would
+			// send the same snapshot again and again.
+			*out = hraft.Log{Index: index, Term: known.term, Type: hraft.LogNoop}
 			return nil
 		}
+	}
+	last, err2 := l.LastIndex()
+	if latest != nil {
 		last = max(last, latest.index)
+	}
+	if err2 == nil && index > last && index <= l.fsm.history.remembered() {
+		*out = hraft.Log{Index: index, Type: hraft.LogNoop} // of term 0
+		return nil
 	}
 	if err2 == nil && index < last {
 		l.fsm.isStuck()
@@ -70,27 +85,77 @@ func (l raftLogs) GetLog(index uint64, out *hraft.Log) error {
 	return err
 }
 
+var errGoneLog = errors.New("raft: the entries come after one that a snapshot of the leader has replaced")
+
 func (l raftLogs) StoreLogs(logs []*hraft.Log) error {
-	if err := l.logStore.StoreLogs(logs); err != nil || len(logs) == 0 {
+	if len(logs) == 0 {
+		return nil
+	}
+	h, first := l.fsm.history, logs[0].Index
+	switch latest, last := h.latest.Load(), h.remembered(); {
+	case latest == nil || first != latest.index+1 && last == 0: // as usual
+	case l.is(hraft.Leader):
+		var err error
+		if first, err = l.fill(logs[0], *latest); err != nil {
+			return err
+		}
+	case last > 0 && (last == latest.index || first > latest.index+1):
+		l.fsm.isStuck()
+		return errGoneLog
+	case first == latest.index+1:
+		if err := l.startsAfter(*latest); err != nil {
+			return err
+		}
+	}
+	if err := l.logStore.StoreLogs(logs); err != nil {
 		return err
 	}
-	l.fsm.goesOn(logs[0].Index)
+	if h.gone.Load() > 0 {
+		h.gone.Store(0) // Raft has another end of the log now
+	}
+	l.fsm.goesOn(first)
 	return nil
 }
 
+// startsAfter is called before the entry right after a snapshot: see history.startsAfter.
+func (l raftLogs) startsAfter(snapshot place) error {
+	other, err := l.fsm.history.startsAfter(snapshot)
+	if other && l.cut != nil {
+		l.cut()
+	}
+	return err
+}
+
+// fill puts entries without effect before the first one of a new leader, if the log does not go on there.
+// Raft lets a leader go on after its last snapshot, or after the end of a log that is gone: see
+// history.overlooked. The others would get a snapshot then, instead of what the log has. It returns
+// the first entry that is new.
+func (l raftLogs) fill(next *hraft.Log, snapshot place) (uint64, error) {
+	last, err := l.fsm.history.overlooked()
+	if err != nil {
+		return 0, err
+	}
+	if last == nil {
+		return next.Index, l.startsAfter(snapshot)
+	}
+	for from := last.index + 1; from < next.Index; {
+		var logs []*hraft.Log
+		for ; from < next.Index && len(logs) < 1000; from++ {
+			logs = append(logs, &hraft.Log{Index: from, Term: next.Term, Type: hraft.LogNoop, AppendedAt: next.AppendedAt})
+		}
+		if err := l.logStore.StoreLogs(logs); err != nil {
+			return 0, err
+		}
+	}
+	return last.index + 1, nil
+}
+
 func (l raftLogs) DeleteRange(min, max uint64) error {
-	snapshot := l.fsm.strays()
-	if snapshot == nil || min != snapshot.Index+1 {
-		return l.logStore.DeleteRange(min, max)
+	err := l.logStore.DeleteRange(min, max)
+	if last := l.fsm.history.remembered(); err == nil && l.cut != nil && last > 0 && max == last {
+		l.cut() // there was nothing to delete, but Raft can have passed on some of these entries
 	}
-	// Raft makes room for what the leader has after its snapshot. Nothing before that is right.
-	if err := l.fsm.history.replacedBy(*snapshot); err != nil {
-		return err
-	}
-	if l.cut != nil {
-		l.cut() // Raft can have passed on some of these entries
-	}
-	return nil
+	return err
 }
 
 var (
@@ -154,8 +219,11 @@ func decodeLog(value []byte, out *hraft.Log) error {
 	return nil
 }
 
-func (s *logStore) FirstIndex() (uint64, error) {
-	iter, err := s.pebble.NewIter(&pebbledb.IterOptions{LowerBound: logKeyPrefix, UpperBound: logKeyPrefixEnd})
+func (s *logStore) FirstIndex() (uint64, error) { return s.next(0) }
+
+// next returns the first entry from one on that the log has, or 0 if there is none.
+func (s *logStore) next(from uint64) (uint64, error) {
+	iter, err := s.pebble.NewIter(&pebbledb.IterOptions{LowerBound: logKey(from), UpperBound: logKeyPrefixEnd})
 	if err != nil {
 		return 0, err
 	}
@@ -170,8 +238,11 @@ func (s *logStore) FirstIndex() (uint64, error) {
 	return idx, iter.Error()
 }
 
-func (s *logStore) LastIndex() (uint64, error) {
-	iter, err := s.pebble.NewIter(&pebbledb.IterOptions{LowerBound: logKeyPrefix, UpperBound: logKeyPrefixEnd})
+func (s *logStore) LastIndex() (uint64, error) { return s.previous(math.MaxUint64) }
+
+// previous returns the last entry before one that the log has, or 0 if there is none.
+func (s *logStore) previous(to uint64) (uint64, error) {
+	iter, err := s.pebble.NewIter(&pebbledb.IterOptions{LowerBound: logKeyPrefix, UpperBound: logKey(to)})
 	if err != nil {
 		return 0, err
 	}
@@ -284,13 +355,16 @@ func (s *logStore) StoreLogs(logs []*hraft.Log) error {
 	return b.Commit(s.options(logs...))
 }
 
-// discard takes the whole log away, and changes what fill says with it. It waits for the disk.
-func (s *logStore) discard(fill func(*pebbledb.Batch) error) error {
+// discard takes the entries up to one away, and changes what fill says with them. It waits for the disk.
+func (s *logStore) discard(upTo uint64, fill func(*pebbledb.Batch) error) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	b := s.pebble.NewBatch()
+	b, end := s.pebble.NewBatch(), logKeyPrefixEnd
 	defer b.Close()
-	if err := errors.Join(b.DeleteRange(logKeyPrefix, logKeyPrefixEnd, nil), fill(b)); err != nil {
+	if upTo < math.MaxUint64 {
+		end = logKey(upTo + 1)
+	}
+	if err := errors.Join(b.DeleteRange(logKeyPrefix, end, nil), fill(b)); err != nil {
 		return err
 	}
 	return b.Commit(pebbledb.Sync)
