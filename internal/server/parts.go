@@ -203,7 +203,10 @@ func (c *core) readPart(ctx context.Context, sh *cluster.Shard, part pebble.Part
 		}
 	}
 	req := q.request(sh.ID, n, strong)
-	err = c.manager.AskPeer(ctx, sh, part, func(ctx context.Context, peer cefaspb.ReplicaClient) (bool, error) {
+	err = c.manager.AskPeer(ctx, sh, part, func(ctx context.Context, peer cefaspb.ReplicaClient, begins func() error) (bool, error) {
+		if strong {
+			_ = begins() // nobody but the leader has an answer
+		}
 		resp, err := peer.ReadPart(ctx, req)
 		rows, more = nil, resp.GetMore()
 		for _, r := range resp.GetRows() {

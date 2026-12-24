@@ -227,7 +227,8 @@ func (x *pluginIndexOf) queryPeer(ctx context.Context, sh *cluster.Shard, part p
 	}, func(n int, visit func(plugin.Candidate) bool) error {
 		req.Limit = int32(min(n, math.MaxInt32))
 		var got []plugin.Candidate
-		err := x.server.manager.AskPeer(ctx, sh, part, func(ctx context.Context, peer cefaspb.ReplicaClient) (final bool, err error) {
+		err := x.server.manager.AskPeer(ctx, sh, part, func(ctx context.Context, peer cefaspb.ReplicaClient, begins func() error) (final bool, err error) {
+			_ = begins() // the first query fills the index
 			got = nil
 			stream, err := peer.QueryIndex(ctx, req)
 			if err != nil {

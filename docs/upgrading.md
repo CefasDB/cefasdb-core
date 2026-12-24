@@ -159,6 +159,12 @@ not an empty list.
   could leave a shard without a leader: with one or two replicas, with three of
   which one is down, or if this node does not lead all the shards of the plan.
   Until now they stopped half-way.
+- **When a machine is gone** without a word, such as after a power failure, the
+  other nodes ask the next replica for its rows: after 2 seconds at first, and at
+  once after about 20 seconds. If it had the only replica, these reads fail with
+  `Unavailable`, the first ones after 15 seconds. The nodes find that out with a
+  ping every 10 seconds on the gRPC port. Until now, each scan that wanted rows of
+  such a node took 20 seconds.
 - **After a change of the leader**, writes to a shard wait until the new leader
   knows all tables and views that the last one knew. That takes milliseconds,
   at most 5 seconds; then they fail with `Unavailable`.

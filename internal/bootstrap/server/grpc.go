@@ -15,6 +15,7 @@ import (
 	"google.golang.org/grpc/credentials/insecure"
 
 	"github.com/CefasDb/cefasdb/internal/auth"
+	"github.com/CefasDb/cefasdb/internal/cluster"
 	apiserver "github.com/CefasDb/cefasdb/internal/server"
 )
 
@@ -25,7 +26,7 @@ import (
 // caps (#499) can short-circuit before handlers run. peers is the
 // token that the other nodes send, if they have one.
 func BuildGRPCOpts(v *auth.Validator, peers auth.PeerToken, certPath, keyPath, caBundle string, quota *apiserver.SLQuotaController) ([]grpc.ServerOption, error) {
-	var opts []grpc.ServerOption
+	opts := []grpc.ServerOption{cluster.AllowPings()}
 
 	tlsCfg, err := tlsConfig(certPath, keyPath, caBundle)
 	if err != nil {

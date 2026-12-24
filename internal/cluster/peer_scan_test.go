@@ -7,7 +7,10 @@ import (
 	"net"
 	"reflect"
 	"slices"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"google.golang.org/grpc"
@@ -56,7 +59,7 @@ type fakePeer struct {
 func startFakePeer(t *testing.T, addr string, rep *fakeReplica) *fakePeer {
 	t.Helper()
 	lis := bufconn.Listen(1 << 20)
-	srv := grpc.NewServer()
+	srv := grpc.NewServer(AllowPings())
 	cefaspb.RegisterReplicaServer(srv, rep)
 	go func() { _ = srv.Serve(lis) }()
 	t.Cleanup(srv.Stop)
@@ -227,6 +230,196 @@ func TestScanPeerStops(t *testing.T) {
 			t.Fatal("the peer still sends rows")
 		}
 	}
+}
+
+// frozenConn is a connection to a machine that is gone: what is sent is lost, and nothing
+// comes back.
+type frozenConn struct {
+	net.Conn
+	frozen <-chan struct{}
+	closed chan struct{}
+	once   sync.Once
+}
+
+func (c *frozenConn) isFrozen() bool {
+	select {
+	case <-c.frozen:
+		return true
+	default:
+		return false
+	}
+}
+
+func (c *frozenConn) Read(p []byte) (int, error) {
+	n, err := c.Conn.Read(p)
+	if c.isFrozen() {
+		<-c.closed
+		return 0, net.ErrClosed
+	}
+	return n, err
+}
+
+func (c *frozenConn) Write(p []byte) (int, error) {
+	if c.isFrozen() {
+		return len(p), nil
+	}
+	return c.Conn.Write(p)
+}
+
+func (c *frozenConn) Close() error {
+	c.once.Do(func() { close(c.closed) })
+	return c.Conn.Close()
+}
+
+// TestPeerThatDoesNotAnswer asks for the rows of a shard while the first peer is slow, or its
+// machine is gone.
+func TestPeerThatDoesNotAnswer(t *testing.T) {
+	all := []string{"a", "b"}
+	for _, tc := range []struct {
+		name          string
+		others        bool          // there is another peer
+		first, second time.Duration // before the first and the second row; 0: at once
+		freeze        int           // the machine is gone before it sends this row; 0: never
+		want          []string
+		code          codes.Code
+		most          time.Duration
+	}{
+		{name: "it is at work", others: true, second: time.Hour, want: all, most: time.Hour},
+		{name: "it is too slow", others: true, first: time.Hour, want: all, most: 2 * time.Second},
+		{name: "it is slow, but nobody else has the rows", first: time.Hour, want: all, most: time.Hour},
+		{name: "it answers at the last moment, or a bit later", others: true, first: 2 * time.Second, want: all, most: 2 * time.Second},
+		{name: "it is gone", others: true, first: time.Second, freeze: 1, want: all, most: 2 * time.Second},
+		{name: "it is gone, and nobody else has the rows", first: time.Second, freeze: 1, code: codes.Unavailable, most: 15 * time.Second},
+		{name: "it is gone after some rows", others: true, second: time.Second, freeze: 2, want: all[:1], code: codes.Unavailable, most: 15 * time.Second},
+	} {
+		play := func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				frozen := make(chan struct{})
+				var client context.Context
+				first := &fakeReplica{stream: func(ctx context.Context) { client = ctx }}
+				first.respond = func(_ *cefaspb.ScanShardRequest, send func(*cefaspb.Item) error) error {
+					for i, wait := range []time.Duration{tc.first, tc.second} {
+						if tc.freeze == i+1 {
+							time.AfterFunc(wait/2, func() { close(frozen) })
+						}
+						select {
+						case <-time.After(wait):
+						case <-client.Done():
+						}
+						if err := send(mkItem(all[i])); err != nil {
+							return err
+						}
+					}
+					return nil
+				}
+				peers := map[string]*fakePeer{"n2": startFakePeer(t, "n2", first)}
+				sh := &Shard{Voters: []string{"n2"}, LeaderHint: "n2"}
+				addrs := map[string]string{"n2": "passthrough:///n2"}
+				if tc.others {
+					sh.Voters, addrs["n3"] = append(sh.Voters, "n3"), "passthrough:///n3"
+					peers["n3"] = startFakePeer(t, "n3", &fakeReplica{items: []*cefaspb.Item{mkItem("a"), mkItem("b")}})
+				}
+				m := testManager(Config{SelfID: "n1", PeerGRPCAddrs: addrs, PeerDialOptions: []grpc.DialOption{
+					grpc.WithTransportCredentials(insecure.NewCredentials()),
+					grpc.WithContextDialer(func(ctx context.Context, addr string) (net.Conn, error) {
+						conn, err := peers[addr].lis.DialContext(ctx)
+						if addr == "n2" && err == nil {
+							conn = &frozenConn{Conn: conn, frozen: frozen, closed: make(chan struct{})}
+						}
+						return conn, err
+					}),
+				}}, sh)
+				defer m.closePeerWriters()
+				ctx, cancel := context.WithTimeout(t.Context(), 10*time.Hour)
+				defer cancel()
+				var got []string
+				begin := time.Now()
+				err := m.ScanPeer(ctx, sh, pebble.Part{}, "T", func(row *cefaspb.Item) (bool, error) {
+					got = append(got, row.GetAttributes()["pk"].GetS())
+					return true, nil
+				})
+				if took := time.Since(begin); !slices.Equal(got, tc.want) || status.Code(err) != tc.code || took > tc.most {
+					t.Errorf("rows %q, error %v after %s; want %q and %s after at most %s", got, err, took, tc.want, tc.code, tc.most)
+				}
+			})
+		}
+		t.Run(tc.name, func(t *testing.T) {
+			for range 30 { // what happens at the same moment has no order
+				play(t)
+			}
+		})
+	}
+}
+
+// TestPeerBeginsTooLate: a peer can begin to answer while AskPeer gives it up.
+func TestPeerBeginsTooLate(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		sh := &Shard{Voters: []string{"n2", "n3"}}
+		m := testManager(Config{SelfID: "n1", PeerGRPCAddrs: map[string]string{"n2": "passthrough:///n2", "n3": "passthrough:///n3"}}, sh)
+		defer m.closePeerWriters()
+		asked := 0
+		err := m.AskPeer(t.Context(), sh, pebble.Part{}, func(_ context.Context, _ cefaspb.ReplicaClient, begins func() error) (bool, error) {
+			if asked++; asked == 1 {
+				time.Sleep(3 * time.Second)
+			}
+			err := begins()
+			return err == nil, err
+		})
+		if err != nil || asked != 2 {
+			t.Errorf("%d peers are asked, error %v; want 2, since the first one began too late", asked, err)
+		}
+	})
+}
+
+// TestPeerThatComesBack asks for the rows of a shard while the machine of the first peer is
+// gone for long, and after it is back.
+func TestPeerThatComesBack(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var gone atomic.Bool
+		peers := map[string]*fakePeer{
+			"n2": startFakePeer(t, "n2", &fakeReplica{items: []*cefaspb.Item{mkItem("n2")}}),
+			"n3": startFakePeer(t, "n3", &fakeReplica{items: []*cefaspb.Item{mkItem("n3")}}),
+		}
+		sh := &Shard{Voters: []string{"n2", "n3"}, LeaderHint: "n2"}
+		m := testManager(Config{
+			SelfID:        "n1",
+			PeerGRPCAddrs: map[string]string{"n2": "passthrough:///n2", "n3": "passthrough:///n3"},
+			PeerDialOptions: []grpc.DialOption{
+				grpc.WithTransportCredentials(insecure.NewCredentials()),
+				grpc.WithContextDialer(func(ctx context.Context, addr string) (net.Conn, error) {
+					if addr == "n2" && gone.Load() {
+						<-ctx.Done()
+						return nil, ctx.Err()
+					}
+					return peers[addr].lis.DialContext(ctx)
+				}),
+			}}, sh)
+		defer m.closePeerWriters()
+		read := func(when, want string, most time.Duration) {
+			t.Helper()
+			ctx, cancel := context.WithTimeout(t.Context(), time.Hour)
+			defer cancel()
+			var got string
+			begin := time.Now()
+			err := m.ScanPeer(ctx, sh, pebble.Part{}, "T", func(row *cefaspb.Item) (bool, error) {
+				got = row.GetAttributes()["pk"].GetS()
+				return true, nil
+			})
+			if took := time.Since(begin); err != nil || got != want || took > most {
+				t.Errorf("%s: %q, error %v after %s; want %q after at most %s", when, got, err, took, want, most)
+			}
+		}
+		gone.Store(true)
+		read("at first", "n3", 2*time.Second)
+		time.Sleep(5 * time.Second)
+		for range 100 {
+			read("later", "n3", 0)
+			time.Sleep(7 * time.Second)
+		}
+		gone.Store(false)
+		time.Sleep(5 * time.Second)
+		read("it is back", "n2", 0)
+	})
 }
 
 // TestNobodyToAsk asks about a shard whose other replica is on a node without an address. The

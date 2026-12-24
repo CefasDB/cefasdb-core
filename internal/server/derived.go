@@ -276,7 +276,8 @@ func (c *core) changePart(ctx context.Context, sh *cluster.Shard, part pebble.Pa
 			rows, err = c.changeHere(ctx, sh.Storage, &part, req)
 		}
 		if leaderChanged(err) {
-			err = c.manager.AskPeer(ctx, sh, part, func(ctx context.Context, peer cefaspb.ReplicaClient) (bool, error) {
+			err = c.manager.AskPeer(ctx, sh, part, func(ctx context.Context, peer cefaspb.ReplicaClient, begins func() error) (bool, error) {
+				_ = begins() // a rebuild takes long
 				resp, err := peer.ChangePart(ctx, req)
 				rows = resp.GetRows()
 				return false, err
