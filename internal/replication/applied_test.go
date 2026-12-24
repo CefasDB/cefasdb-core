@@ -514,7 +514,20 @@ func TestStoreFollowsItsLog(t *testing.T) {
 		r.commit(10)
 		r.want(2, map[string]uint64{"mine": 0}, 1, 10)
 	})
-	for _, c := range []string{"an earlier version leaves no mark", "an earlier version leaves no mark, and there is a snapshot", "somebody deletes the store"} {
+	t.Run("the store was further than the snapshot", func(t *testing.T) {
+		r := tenWrites(t)
+		_, source, err := r.fsm.history.snaps.Open(r.snapshot(4, 1).ID)
+		if err == nil {
+			err = r.fsm.Restore(source)
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !r.start() {
+			t.Error("the store has the snapshot now")
+		}
+	})
+	for _, c := range []string{"an earlier version leaves no mark", "an earlier version leaves no mark, and there is a snapshot", "an earlier version made the store and the log", "somebody deletes the store"} {
 		t.Run(c, func(t *testing.T) {
 			r := tenWrites(t)
 			r.noop(11, 2)
@@ -527,6 +540,11 @@ func TestStoreFollowsItsLog(t *testing.T) {
 				passed = 4
 				fallthrough
 			default:
+				if strings.HasSuffix(c, "log") {
+					if err := r.log.Delete(stableKey(logIDKey), nil); err != nil {
+						t.Fatal(err)
+					}
+				}
 				if err := r.store.Delete(storage.AppliedKey, nil); err != nil {
 					t.Fatal(err)
 				}
@@ -546,6 +564,10 @@ func TestStoreFollowsItsLog(t *testing.T) {
 			r.want(r.batches, nil, 1, 10)
 			r.settle(11)
 			r.wantDoubt(false)
+			if !r.start() {
+				t.Error("it has all rows, and the next start takes it back")
+			}
+			r.want(0, nil, 1, 10)
 		})
 	}
 	t.Run("another log", func(t *testing.T) {
@@ -1193,25 +1215,38 @@ func TestStoreFollowsItsLog(t *testing.T) {
 		r.want(1, testContents(t, from.store), 31, 31)
 		r.wantDoubt(false)
 	})
-	t.Run("a mark that another store has sent", func(t *testing.T) {
-		r := tenWrites(t)
-		raw := binary.BigEndian.AppendUint32([]byte(snapshotMagic), snapshotVersionV1)
-		foreign := mark{log: r.fsm.history.log, place: place{99, 1}}
-		for key, value := range map[string][]byte{string(storage.AppliedKey): foreign.encode(), testRows + "row/1": binary.BigEndian.AppendUint64(nil, 5)} {
-			raw = append(raw, snapshotTagEntry)
-			raw = append(binary.BigEndian.AppendUint32(raw, uint32(len(key))), key...)
-			raw = append(binary.BigEndian.AppendUint32(raw, uint32(len(value))), value...)
-		}
-		if err := r.fsm.Restore(io.NopCloser(bytes.NewReader(append(raw, snapshotTagEOF)))); err != nil {
-			t.Fatal(err)
-		}
-		if m, err := readMark(r.store); err != nil || m != (mark{was: place{10, 1}, lacks: true}) {
-			t.Errorf("mark %+v (%v), want one that says only where the store was", m, err)
-		}
-		if got := testContents(t, r.store); !maps.Equal(got, map[string]uint64{"row/1": 5}) {
-			t.Errorf("the store has %v", got)
-		}
-	})
+	for _, breaks := range []bool{false, true} {
+		t.Run(fmt.Sprintf("a mark that another store has sent, the connection breaks %v", breaks), func(t *testing.T) {
+			r := tenWrites(t)
+			raw := binary.BigEndian.AppendUint32([]byte(snapshotMagic), snapshotVersionV1)
+			foreign := mark{log: r.fsm.history.log, place: place{99, 1}}
+			want := map[string]uint64{}
+			add := func(key string, value []byte) {
+				raw = append(raw, snapshotTagEntry)
+				raw = append(binary.BigEndian.AppendUint32(raw, uint32(len(key))), key...)
+				raw = append(binary.BigEndian.AppendUint32(raw, uint32(len(value))), value...)
+			}
+			add(string(storage.AppliedKey), foreign.encode())
+			for row := range snapshotBatch { // so the store has them before the end
+				want[fmt.Sprintf("row/%d", row)] = 5
+				add(fmt.Sprintf("%srow/%d", testRows, row), binary.BigEndian.AppendUint64(nil, 5))
+			}
+			if !breaks {
+				raw = append(raw, snapshotTagEOF)
+			} else {
+				delete(want, fmt.Sprintf("row/%d", snapshotBatch-1)) // the wipe is in the first batch, too
+			}
+			if err := r.fsm.Restore(io.NopCloser(bytes.NewReader(raw))); (err != nil) != breaks {
+				t.Fatal(err)
+			}
+			if m, err := readMark(r.store); err != nil || m != (mark{was: place{10, 1}, lacks: true}) {
+				t.Errorf("mark %+v (%v), want one that says only where the store was", m, err)
+			}
+			if got := testContents(t, r.store); !maps.Equal(got, want) {
+				t.Errorf("the store has %v, want %v", got, want)
+			}
+		})
+	}
 	t.Run("a mark that is no mark", func(t *testing.T) {
 		r := tenWrites(t)
 		if err := r.store.Set(storage.AppliedKey, []byte("?"), nil); err != nil {

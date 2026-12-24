@@ -437,7 +437,12 @@ func TestCatalogWhileTheStoreIsReplaced(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	early, err := catalog.New(node.db) // before anybody knows that the store lacks rows
+	if err != nil {
+		t.Fatal(err)
+	}
 	node.db.StoreReplacing()
+	early.Follow()
 	b := node.db.Raw().NewBatch()
 	defer b.Close()
 	var open []*catalog.Catalog
@@ -465,11 +470,20 @@ func TestCatalogWhileTheStoreIsReplaced(t *testing.T) {
 		}
 		open = append(open, c)
 	})
-	for _, c := range open {
+	for _, c := range append(open, early) {
 		if err := c.Whole(t.Context(), 0); !errors.Is(err, pebble.ErrLoading) {
 			t.Errorf("Whole returns %v", err)
 		}
 		for _, name := range append(ddlNames, "a"+types.CDCTableSuffix) {
+			if _, _, at, err := c.DerivedFrom(name, keys); !errors.Is(err, pebble.ErrCatalogBehind) || at != 0 {
+				t.Errorf("a write to %s gets clock %d and error %v", name, at, err)
+			}
+			if !c.InUse(name) {
+				t.Errorf("%s is not in use", name)
+			}
+			if c == early {
+				continue // it says what it has read, but nobody asks it before it is whole
+			}
 			_, tableErr := c.Describe(name)
 			_, keysErr := c.KeySchema(name)
 			_, viewErr := c.DescribeView(name)
@@ -479,15 +493,10 @@ func TestCatalogWhileTheStoreIsReplaced(t *testing.T) {
 					t.Errorf("%s %s: error %v", what, name, err)
 				}
 			}
-			if _, _, at, err := c.DerivedFrom(name, keys); !errors.Is(err, pebble.ErrCatalogBehind) || at != 0 {
-				t.Errorf("a write to %s gets clock %d and error %v", name, at, err)
-			}
-			if !c.InUse(name) {
-				t.Errorf("%s is not in use", name)
-			}
 		}
 	}
 
+	open = append(open, early)
 	var waiting sync.WaitGroup
 	var over atomic.Bool
 	for _, c := range open {
@@ -500,6 +509,8 @@ func TestCatalogWhileTheStoreIsReplaced(t *testing.T) {
 		}
 	}
 	time.Sleep(10 * time.Millisecond)
+	node.db.StoreReplacing() // by another snapshot. Who waits goes on waiting
+	time.Sleep(10 * time.Millisecond)
 	over.Store(true)
 	if err := node.db.StoreReplaced(); err != nil {
 		t.Fatal(err)
@@ -510,6 +521,46 @@ func TestCatalogWhileTheStoreIsReplaced(t *testing.T) {
 		if got := everything(t, c); got != want {
 			t.Errorf("then a catalog says\n%s\nand the leader\n%s", got, want)
 		}
+	}
+}
+
+// TestNoChangeOfHalfACatalog makes a node the leader that has not read the last change of the
+// leader before it, while a snapshot replaces its store. It must not take a name that is in
+// use, neither now nor when somebody tries again.
+func TestNoChangeOfHalfACatalog(t *testing.T) {
+	for _, lacks := range []string{"everything", "the last change"} {
+		t.Run(lacks, func(t *testing.T) {
+			r := openReplicas(t, 2)
+			leader, next := r.nodes[0], r.nodes[1]
+			create := ddl["create table"]
+			for _, name := range []string{"a", "b"} {
+				if err := create(leader.cat, name, "", 1); err != nil {
+					t.Fatal(err)
+				}
+				if err := next.catchUp(); err != nil {
+					t.Fatal(err)
+				}
+				if name == "a" && lacks == "the last change" {
+					next.cat.Clock() // reads the change
+				}
+			}
+			r.lead(next.id)
+			next.db.StoreReplacing()
+			for range 3 {
+				if err := create(next.cat, "b", "", 2); !errors.Is(err, pebble.ErrLoading) {
+					t.Errorf("error %v, want ErrLoading", err)
+				}
+			}
+			if err := next.db.StoreReplaced(); err != nil {
+				t.Fatal(err)
+			}
+			if err := create(next.cat, "b", "", 2); !errors.Is(err, types.ErrTableAlreadyExists) {
+				t.Errorf("error %v, want ErrTableAlreadyExists", err)
+			}
+			if err := create(next.cat, "c", "", 2); err != nil {
+				t.Error(err)
+			}
+		})
 	}
 }
 
