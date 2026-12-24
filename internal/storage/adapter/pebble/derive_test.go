@@ -1129,6 +1129,48 @@ func TestRebuildWhileRowsMove(t *testing.T) {
 	}
 }
 
+// TestBuildWaitsForOldWrites: a write that began before the catalog had a view does not know of it, and can end only
+// after the build has begun. The view must have its row, too.
+func TestBuildWaitsForOldWrites(t *testing.T) {
+	db, cat := openDeriving(t)
+	leader := lead(db, 1)
+	cat.set(1)
+	putEvents(t, db, event("a", "o", "1"))
+	var held atomic.Bool
+	inLog, goOn := make(chan struct{}), make(chan struct{})
+	leader.before = func([]byte) {
+		if held.CompareAndSwap(false, true) {
+			close(inLog)
+			<-goOn
+		}
+	}
+	wrote := make(chan error, 1)
+	go func() { wrote <- db.PutItemWith(eventsTable, event("late", "o", "2"), PutOptions{}) }()
+	<-inLog
+	tables := slices.Delete(testDerived(types.Derivation{Created: 2, Generation: 2}, true), 1, 2) // a build does not know which row is the newest
+	cat.set(2, tables...)
+	built := make(chan error, 1)
+	go func() {
+		var errs []error
+		for _, table := range tables {
+			_, err := db.Owned().BuildDerived(context.Background(), table)
+			errs = append(errs, err)
+		}
+		built <- errors.Join(errs...)
+	}()
+	select {
+	case err := <-built:
+		t.Errorf("the build did not wait for the write (%v)", err)
+		built <- nil
+	case <-time.After(50 * time.Millisecond):
+	}
+	close(goOn)
+	if err := errors.Join(<-wrote, <-built); err != nil {
+		t.Fatal(err)
+	}
+	wantAnswers(t, "after the first build", db.Owned(), tables, "all a/1 late/2; totals 2:3; owners a/1 late/2")
+}
+
 // TestWritesFollowTheTableAsItIs: a node learns a change of a table from another one, and can
 // have read the older description just before a write. The rows would never expire, or be
 // missing in an index or a stream.
