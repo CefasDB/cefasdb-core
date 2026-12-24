@@ -145,8 +145,9 @@ type owned struct {
 	whole   chan struct{} // closed once the last time is over
 }
 
-// loadedSince says whether a read that began with before can have missed rows.
-func (o owned) loadedSince(before owned) bool { return o.loading || o.loads != before.loads }
+// loadedSince says whether a read that began with before can have missed rows. The load can
+// also have begun before the read, and be over by now.
+func (o owned) loadedSince(before owned) bool { return before.loading || o.loads != before.loads }
 
 func (d *DB) own() owned {
 	if o := d.owned.Load(); o != nil {
@@ -242,9 +243,6 @@ func (d *DB) Whole(ctx context.Context, wait time.Duration) error {
 // ErrLoading if the store does not have all its rows.
 func (d *DB) Snapshot() (*pebbledb.Snapshot, error) {
 	before := d.own()
-	if before.loading {
-		return nil, ErrLoading
-	}
 	now := d.db.NewSnapshot()
 	if d.own().loadedSince(before) {
 		_ = now.Close()

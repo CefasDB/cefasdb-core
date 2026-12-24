@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"math/rand/v2"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -997,6 +998,156 @@ func TestOnApply(t *testing.T) {
 	}
 	if want := []string{"cefas/watched=1", "cefas/dir/a=2 cefas/dir/b=", ""}; !slices.Equal(several, want) {
 		t.Errorf("several prefixes: calls %q, want %q", several, want)
+	}
+}
+
+// A read has seen all rows only if there was no load from its begin to its end.
+func TestReadOverlapsALoad(t *testing.T) {
+	db := openChangeLogTestDB(t)
+	key := storage.KeyPrimary("rows", []byte("id"), nil)
+	type moment struct {
+		when  string
+		state owned
+		loads int // odd during a load
+	}
+	at := []moment{{"at first", db.own(), 0}}
+	for range 2 {
+		n := at[len(at)-1].loads
+		db.StoreReplacing()
+		at = append(at, moment{"during a load", db.own(), n + 1})
+		requireLockTestSuccess(t, db.StoreReplaced())
+		at = append(at, moment{"after a load", db.own(), n + 2})
+	}
+	for i, begin := range at {
+		for _, end := range at[i:] {
+			var want error
+			if begin.loads%2 == 1 || begin.loads != end.loads {
+				want = ErrLoading
+			}
+			db.owned.Store(&end.state)
+			_, part := db.checkPart(begin.state, nil)
+			_, some := db.checkPart(begin.state, &Part{Ranges: []placement.TokenRange{upperHalf}})
+			for what, err := range map[string]error{"a partition": db.checkOwner(begin.state, key), "all rows": part, "some rows": some} {
+				if !errors.Is(err, want) {
+					t.Errorf("%s, from %s (%d) to %s (%d): error %v, want %v", what, begin.when, begin.loads, end.when, end.loads, err, want)
+				}
+			}
+		}
+	}
+}
+
+// While a snapshot replaces a store, every read finds what it looks for or says that the store
+// is loading. A read can begin before the load, or end after it, or both: it must not say then
+// that something does not exist.
+func TestReadsDuringALoad(t *testing.T) {
+	for _, class := range []string{types.StorageClassDisk, types.StorageClassMemory} {
+		t.Run(class, func(t *testing.T) {
+			db := openChangeLogTestDB(t)
+			td := movableTable("rows", class)
+			const rows = 8
+			for i := range rows {
+				requireLockTestSuccess(t, db.PutItemWith(td, movableRow(idIn(i%2 == 1, i), 0, 1), PutOptions{}))
+			}
+			id := idIn(false, 0)
+			key, value := []byte("cefas/plain"), []byte("value")
+			requireLockTestSuccess(t, db.Set(key, value))
+
+			errMissing := errors.New("it does not find what is there")
+			finds := func(found bool, err error) error {
+				if err == nil && !found {
+					return errMissing
+				}
+				return err
+			}
+			reads := map[string]func() error{
+				"Get": func() error {
+					got, err := db.Get(key)
+					return finds(bytes.Equal(got, value), err)
+				},
+				"Has":      func() error { return finds(db.Has(key)) },
+				"HasValue": func() error { return finds(db.HasValue(key, value)) },
+				"Iter": func() error {
+					it, err := db.Iter(key, append(key, 0))
+					if err != nil {
+						return err
+					}
+					defer it.Close()
+					return finds(it.First(), it.Error())
+				},
+				"Snapshot": func() error {
+					now, err := db.Snapshot()
+					if err != nil {
+						return err
+					}
+					defer now.Close()
+					got, err := db.getFrom(now, key)
+					return finds(bytes.Equal(got, value), err)
+				},
+			}
+			for _, op := range ownedOps() {
+				if !op.write && op.want == nil {
+					reads[op.name] = func() error { return op.run(db, td, id) }
+				}
+			}
+			reads["query"] = func() error {
+				items, err := db.QueryByPK(td.Name, td.KeySchema, streamS(id), 0)
+				return finds(len(items) == 1, err)
+			}
+			for _, read := range manyReads() {
+				reads[read.name] = func() error {
+					items, err := read.run(PartReader{db: db}, td)
+					return finds(len(items) == rows, err)
+				}
+			}
+
+			b := db.Raw().NewBatch()
+			it, err := db.Raw().NewIter(nil)
+			requireLockTestSuccess(t, err)
+			for ok := it.First(); ok; ok = it.Next() {
+				requireLockTestSuccess(t, b.Set(it.Key(), it.Value(), nil))
+			}
+			requireLockTestSuccess(t, errors.Join(it.Error(), it.Close()))
+			snapshot := bytes.Clone(b.Repr())
+			requireLockTestSuccess(t, b.Close())
+			load := func(meanwhile func()) {
+				db.StoreReplacing()
+				requireLockTestSuccess(t, db.Raw().DeleteRange([]byte("cefas/"), []byte("cefas0"), pebbledb.NoSync))
+				meanwhile()
+				b := db.Raw().NewBatch()
+				requireLockTestSuccess(t, errors.Join(b.SetRepr(bytes.Clone(snapshot)), b.Commit(pebbledb.NoSync), b.Close(), db.StoreReplaced()))
+			}
+			all := func(when string, want error) {
+				for name, read := range reads {
+					if err := read(); !errors.Is(err, want) {
+						t.Errorf("%s, %s: error %v, want %v", name, when, err, want)
+					}
+				}
+			}
+			all("before", nil)
+			load(func() { all("during the load", ErrLoading) })
+			all("after the load", nil)
+
+			var over atomic.Bool
+			var wg sync.WaitGroup
+			for name, read := range reads {
+				for range runtime.GOMAXPROCS(0) { // so many that some have to wait in the middle of a read
+					wg.Go(func() {
+						for !over.Load() {
+							if err := read(); err != nil && !errors.Is(err, ErrLoading) {
+								t.Errorf("%s: %v", name, err)
+								return
+							}
+						}
+					})
+				}
+			}
+			for begin := time.Now(); time.Since(begin) < 300*time.Millisecond; {
+				load(func() {})
+			}
+			over.Store(true)
+			wg.Wait()
+			all("after all loads", nil)
+		})
 	}
 }
 
