@@ -145,14 +145,18 @@ not an empty list.
 
 - **What a crash can lose.** `storage.fsyncOnCommit` (`-fsync`) protects confirmed
   writes on a server without Raft. With Raft only `-raft-quorum-sync` does. Without it,
-  the last ones can be lost if most replicas of a shard crash at the same time, or if
-  a second one crashes before the shard has a leader again and the first one has caught
-  up. That usually takes some seconds, but with the default timeouts it can take more
-  than 20. `kill -9` is such a crash, too, because the last writes are still in the
-  memory of the process. A normal stop loses nothing. All that is as before. New: votes,
-  changes of tables, views, indexes and the placement, and each step of a split always
-  wait for the disk. After a crash that took the end of the log, all replicas of a shard
-  get the same rows again, and a shard with one replica keeps what its store has. A node
+  a replica that crashes forgets its last writes. Confirmed ones can be lost if
+  - most replicas of a shard crash at the same time, or a second one before the shard
+    has a leader again and the first one has caught up. That usually takes some seconds,
+    but with the default timeouts it can take more than 20;
+  - one crashes while another one is behind, and is back before the shard has a new
+    leader. Something that starts the process again at once makes that more likely.
+
+  `kill -9` is such a crash, too, because the last writes are still in the memory of the
+  process. A normal stop loses nothing. All that is as before. New: votes, changes of the
+  members of a shard, of tables, views, indexes and the placement, and each step of a split
+  always wait for the disk. After a crash that took the end of the log, all replicas of a
+  shard get the same rows again, and a shard with one replica keeps what its store has. A node
   that has to load rows again does not answer without them: its requests wait, as at the
   first start. If it cannot get them back from its own disk, the leader of the shard sends
   them. The log of the server says so. Three messages there can need your help:
@@ -169,11 +173,16 @@ not an empty list.
     then goes on with the best rows that are left. If the log also says `no voter has
     better rows than this node`, some can be from lost writes. Refresh the views and rebuild
     the global indexes then, because old entries can be left in them.
-  - `a crash took the last change of the members of the group from the others`: nodes that
-    lost power forgot that a node had come or gone, but this one still counts on it. It
-    gets a snapshot of the leader, and then goes by the same members as the others. If the
-    shard has no leader, restart this node. Repeat the change, for instance with
-    `cefasctl cluster add-voter`.
+  - `a crash took the last change of the members of the group from the others`: the others
+    forgot that a node had come or gone, because they crashed with an earlier version, or have
+    new disks. But this one still counts on it. It gets a snapshot of the leader, and then goes
+    by the same members as the others. If the shard has no leader, restart this node. Repeat the
+    change, for instance with `cefasctl cluster add-voter`.
+- **A node with an empty disk** can vote at once, also for a node that lacks confirmed
+  writes. `-raft-quorum-sync` does not help against that. So start such a node only while
+  every shard has a leader: see `cefasctl cluster status`. Before that, stop the nodes that
+  have left the cluster. They do not always know that they have, and could get its vote. This
+  is as before.
 - **Splits and range moves** no longer need the writes to stop, and can be tried
   again on any node after an error. Clients that write faster than the rows are
   copied are slowed down. `--writes-quiesced` has no effect any more. For the end of
