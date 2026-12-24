@@ -3,6 +3,8 @@ package replication
 import (
 	"io"
 	"sync"
+	"sync/atomic"
+	"time"
 
 	hraft "github.com/hashicorp/raft"
 )
@@ -11,6 +13,8 @@ import (
 // pipelines do not get stuck.
 type transport struct {
 	*hraft.NetworkTransport
+	logs          hraft.LogStore // of this node
+	commitTimeout time.Duration
 
 	mu        sync.Mutex
 	followers map[hraft.ServerID]follower
@@ -113,7 +117,7 @@ func (t *transport) AppendEntriesPipeline(id hraft.ServerID, target hraft.Server
 	if err != nil {
 		return nil, err
 	}
-	out := &pipeline{AppendPipeline: p, responses: make(chan hraft.AppendFuture), closed: make(chan struct{})}
+	out := &pipeline{AppendPipeline: p, logs: t.logs, near: t.commitTimeout / 4, responses: make(chan hraft.AppendFuture), closed: make(chan struct{})}
 	go out.pass(p.Consumer(), func(f hraft.AppendFuture) { t.answered(id, f.Request(), f.Response(), f.Error()) })
 	return out, nil
 }
@@ -126,14 +130,57 @@ func (t *transport) AppendEntriesPipeline(id hraft.ServerID, target hraft.Server
 // 1.8.0) then waits for somebody to read a response, and the sender waits for the
 // netPipeline. If the node still leads, that follower gets nothing any more, and in
 // any case Raft.Shutdown never ends.
+//
+// It also makes raft leave the pipeline if a follower would get its entries faster without
+// one: see AppendEntries.
 type pipeline struct {
 	hraft.AppendPipeline
+	logs      hraft.LogStore
+	near      time.Duration // a follower that takes no longer than this to answer is near
 	responses chan hraft.AppendFuture
 	closed    chan struct{}
 	close     sync.Once
+
+	sent     uint64
+	answered atomic.Uint64
+	took     atomic.Int64 // how long the last answer took
+	last     atomic.Pointer[hraft.AppendEntriesRequest]
 }
 
 func (p *pipeline) Consumer() <-chan hraft.AppendFuture { return p.responses }
+
+// raft sends at most fullRequest log entries at a time: Config.MaxAppendEntries. A follower
+// that lacks more than farBehind of them is not just a moment behind.
+const (
+	fullRequest = 64
+	farBehind   = 4 * fullRequest
+)
+
+// AppendEntries sends a request. In a pipeline raft does not wait for the answer before it
+// sends the next one, but for a new entry, or else for Config.CommitMS. So when the clients
+// stop to write, a follower that is far behind gets the rest in small pieces, however fast it
+// is: 15,000 entries take half a minute. Without a pipeline the next request follows each
+// answer. That is faster as soon as all requests are answered before raft sends another one,
+// so then this one is the last. But the follower must be near: the clients can write again,
+// and to one that is far away a pipeline can send twice as much.
+func (p *pipeline) AppendEntries(req *hraft.AppendEntriesRequest, resp *hraft.AppendEntriesResponse) (hraft.AppendFuture, error) {
+	if n := len(req.Entries); n >= fullRequest && p.sent > 0 && p.answered.Load() == p.sent && time.Duration(p.took.Load()) <= p.near {
+		if last, err := p.logs.LastIndex(); err == nil && last > req.Entries[n-1].Index+farBehind {
+			p.last.Store(req)
+		}
+	}
+	p.sent++
+	return p.AppendPipeline.AppendEntries(req, resp)
+}
+
+// refused is an answer that makes raft leave the pipeline. It sends the entries again.
+type refused struct{ hraft.AppendFuture }
+
+func (r refused) Response() *hraft.AppendEntriesResponse {
+	resp := *r.AppendFuture.Response()
+	resp.Success = false
+	return &resp
+}
 
 func (p *pipeline) Close() error {
 	p.close.Do(func() { close(p.closed) })
@@ -151,6 +198,11 @@ func (p *pipeline) pass(in <-chan hraft.AppendFuture, note func(hraft.AppendFutu
 		select {
 		case response := <-in:
 			note(response)
+			if response.Request() == p.last.Load() {
+				response = refused{response}
+			}
+			p.took.Store(int64(time.Since(response.Start())))
+			p.answered.Add(1)
 			waiting = append(waiting, response)
 		case out <- first:
 			waiting = waiting[1:]

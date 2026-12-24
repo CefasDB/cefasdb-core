@@ -92,3 +92,93 @@ func TestPipelineWithoutAReader(t *testing.T) {
 		t.Error("a closed pipeline takes a request")
 	}
 }
+
+// fakePipeline takes every request, and answers when the test does.
+type fakePipeline struct{ answers chan hraft.AppendFuture }
+
+func (p fakePipeline) AppendEntries(req *hraft.AppendEntriesRequest, _ *hraft.AppendEntriesResponse) (hraft.AppendFuture, error) {
+	return fakeAnswer{req: req}, nil
+}
+func (p fakePipeline) Consumer() <-chan hraft.AppendFuture { return p.answers }
+func (fakePipeline) Close() error                          { return nil }
+
+type fakeAnswer struct {
+	hraft.AppendFuture
+	req  *hraft.AppendEntriesRequest
+	took time.Duration
+}
+
+func (a fakeAnswer) Start() time.Time                     { return time.Now().Add(-a.took) }
+func (a fakeAnswer) Request() *hraft.AppendEntriesRequest { return a.req }
+func (fakeAnswer) Response() *hraft.AppendEntriesResponse {
+	return &hraft.AppendEntriesResponse{Term: 1, Success: true}
+}
+
+// TestPipelineThatIsTooSlow: raft leaves a pipeline after an answer without success. It gets
+// one for the first request that the follower would have got earlier without the pipeline.
+func TestPipelineThatIsTooSlow(t *testing.T) {
+	logs := hraft.NewInmemStore()
+	const last = 10_000
+	if err := logs.StoreLog(&hraft.Log{Index: last}); err != nil {
+		t.Fatal(err)
+	}
+	inner, took := fakePipeline{make(chan hraft.AppendFuture)}, time.Duration(0)
+	p := &pipeline{AppendPipeline: inner, logs: logs, near: time.Minute, responses: make(chan hraft.AppendFuture), closed: make(chan struct{})}
+	defer p.Close()
+	noted := 0
+	go p.pass(inner.answers, func(f hraft.AppendFuture) {
+		if f.Response().Success { // what the follower really said
+			noted++
+		}
+	})
+	var open []hraft.AppendFuture
+	send := func(entries int, lacks uint64) { // which the follower lacks after them
+		t.Helper()
+		req := &hraft.AppendEntriesRequest{Term: 1}
+		for i := range entries {
+			req.Entries = append(req.Entries, &hraft.Log{Index: last - lacks - uint64(entries-1-i)})
+		}
+		future, err := p.AppendEntries(req, new(hraft.AppendEntriesResponse))
+		if err != nil {
+			t.Fatal(err)
+		}
+		open = append(open, future)
+	}
+	answered := 0
+	answer := func(what string, stays bool) {
+		t.Helper()
+		inner.answers <- fakeAnswer{req: open[0].Request(), took: took}
+		got := <-p.Consumer()
+		if resp := got.Response(); resp.Success != stays || resp.Term != 1 || got.Request() != open[0].Request() {
+			t.Errorf("%s: the answer is %+v, want success %v", what, resp, stays)
+		}
+		if answered++; noted != answered {
+			t.Errorf("%s: %d of %d answers noted", what, noted, answered)
+		}
+		open = open[1:]
+	}
+	send(fullRequest, 5000)
+	answer("the first request", true)
+	send(fullRequest, 5000)
+	answer("a request after all answers", false)
+	send(fullRequest, farBehind+1)
+	answer("one that leaves out many entries", false)
+	send(fullRequest, farBehind)
+	answer("one that leaves out fewer", true)
+	send(fullRequest-1, 5000)
+	answer("one that has room for more", true)
+	send(1, 0)
+	send(fullRequest, 5000)
+	answer("a small one", true)
+	answer("one before the last answer", true)
+	took = 2 * time.Minute
+	send(fullRequest, 5000)
+	answer("a request after all answers again", false)
+	send(fullRequest, 5000)
+	answer("one to a follower that is far away", true)
+	took = 0
+	send(fullRequest, 5000)
+	answer("one more", true)
+	send(fullRequest, 5000)
+	answer("one to a follower that is near again", false)
+}

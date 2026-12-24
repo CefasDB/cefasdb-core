@@ -270,7 +270,7 @@ func Open(ctx context.Context, cfg Config, pdb *pebbledb.DB, raftStores ...*pebb
 		}
 	}
 
-	t := &transport{}
+	t := &transport{logs: logs, commitTimeout: cfg.commitTimeout()}
 	if cfg.StreamLayer != nil {
 		// Multi-Raft: a shared MuxAcceptor provided this shard's
 		// StreamLayer. NewNetworkTransport drives raft's wire
