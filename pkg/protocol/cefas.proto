@@ -1683,6 +1683,8 @@ message ReadPartRequest {
   bool           gsi_exclude_low  = 13;
   bool           gsi_include_high = 14;
   bool           gsi_whole_rows   = 15; // with the attributes that the GSI does not have
+  uint64         created    = 16; // of the view or the global index that the caller knows, and
+  uint64         complete   = 17; // the end of its first build, 0 before that: this node can know less
 }
 
 message ReadPartResponse {
@@ -1703,6 +1705,7 @@ message ChangePartRequest {
     CHANGE_BUILD       = 1; // write the rows of a view or a global index again
     CHANGE_FORGET      = 2; // delete the rows of a dropped view or global index
     CHANGE_CLEAR       = 3; // delete the rows of a dropped table
+    CHANGE_NOTE        = 4; // note the clock in the log of the shard
   }
   uint32 shard_id = 1;
   Change change   = 2;

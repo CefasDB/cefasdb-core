@@ -249,6 +249,7 @@ func (q ordered) request(shard uint32, n int, strong bool) *cefaspb.ReadPartRequ
 	req := &cefaspb.ReadPartRequest{ShardId: shard, Limit: int32(n), Strong: strong, Descending: q.desc}
 	if q.table != nil {
 		req.Table, req.Lower, req.Upper = q.table.Name, q.lower, q.upper
+		req.Created, req.Complete = q.table.Created, q.table.Complete
 		return req
 	}
 	req.Table, req.Gsi, req.GsiAfter = q.of.Name, q.gsi, q.keys.After
@@ -267,9 +268,17 @@ func (c *core) asked(req *cefaspb.ReadPartRequest) (q ordered, err error) {
 	}
 	q.desc = req.GetDescending()
 	if req.GetGsi() == "" {
-		q.table, err = c.derivedTable(req.GetTable())
-		q.lower, q.upper = orNil(req.GetLower()), orNil(req.GetUpper())
-		return q, err
+		t, ok := c.cat.DerivedTable(req.GetTable())
+		if !ok || t.Created != req.GetCreated() { // one of the two nodes lacks a change of the catalog
+			return q, fmt.Errorf("%w, or those of another %s", cluster.ErrReplicaBehind, req.GetTable())
+		}
+		if t.Complete == 0 {
+			known := *t
+			known.Complete = req.GetComplete()
+			t = &known
+		}
+		q.table, q.lower, q.upper = t, orNil(req.GetLower()), orNil(req.GetUpper())
+		return q, nil
 	}
 	if q.of, err = c.cat.Describe(req.GetTable()); err != nil {
 		return q, err

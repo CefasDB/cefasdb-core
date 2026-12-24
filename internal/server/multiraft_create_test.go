@@ -35,6 +35,7 @@ type multiRaftServerNode struct {
 	http     *http.ServeMux
 	log      *recentLog
 	guards   []grpc.ServerOption // of the gRPC port
+	loads    bool                // see startLoading
 
 	// See peerStream. One that is older does not know ChangePart either.
 	older   atomic.Bool
@@ -87,6 +88,13 @@ func (n *multiRaftServerNode) open() error {
 	if !ok || shard0 == nil {
 		_ = mgr.Close()
 		return fmt.Errorf("%s missing shard 0", n.id)
+	}
+	if n.loads {
+		if err := shard0.Storage.Whole(context.Background(), 10*time.Second); err != nil {
+			_ = mgr.Close()
+			return fmt.Errorf("%s: %w", n.id, err)
+		}
+		shard0.Storage.StoreReplacing()
 	}
 	cat, err := catalog.Open(shard0.Storage)
 	if err != nil {

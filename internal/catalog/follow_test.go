@@ -233,7 +233,7 @@ var ddl = map[string]func(c *catalog.Catalog, name, base string, n int) error{
 		if err != nil || step%3 == 0 { // the node stops
 			return err
 		}
-		return c.EndRebuild(t, nil)
+		return c.EndRebuild(t, 0, nil)
 	},
 }
 

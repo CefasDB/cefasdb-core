@@ -67,7 +67,7 @@ func (s *GRPCServer) refreshFast(ctx context.Context, view string) (rows int64, 
 				return 0, n, err
 			}
 		}
-		return t.Generation, n, s.cat.EndRebuild(t, nil)
+		return t.Generation, n, s.cat.EndRebuild(t, 0, nil)
 	})
 }
 

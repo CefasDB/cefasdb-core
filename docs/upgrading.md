@@ -181,3 +181,7 @@ Stop all nodes, then start them with 0.9.4.
   with a GSI or a local index. Their keys are stored in a way that 0.9.4 does
   not know. Export their rows before you go back.
 - Views and global indexes are empty. Refresh or rebuild each of them.
+
+To upgrade again later, stop all nodes too, and then start them with this
+version. Refresh or rebuild each view and global index after that: they lack
+what 0.9.4 wrote in between.

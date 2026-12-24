@@ -117,7 +117,8 @@ var (
 	// The write had no effect, and can run once the move ends or gets further.
 	ErrRangeBusy = errors.New("cefas/storage: the partition is moving to another shard")
 	// ErrLoading means that a Raft snapshot is replacing the rows of this
-	// replica, or did so during the read, or that some of them are not back yet.
+	// replica, or did so during the read, or that some of them are not back yet,
+	// or that those of a new view have not come.
 	ErrLoading = errors.New("cefas/storage: the replica is loading its rows")
 )
 
@@ -530,9 +531,8 @@ func (d *DB) checkToken(record *Ownership, token uint64) error {
 	return nil
 }
 
-// checkClear is checkWrite for the deletion of the rows that a table has in a part. The
-// caller holds the gate.
-func (d *DB) checkClear(part *Part) error {
+// checkWhole is checkWrite for what concerns every row of a part. The caller holds the gate.
+func (d *DB) checkWhole(part *Part) error {
 	part, err := d.checkPart(d.own(), part)
 	if err != nil {
 		return err

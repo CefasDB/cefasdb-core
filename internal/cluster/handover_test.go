@@ -535,7 +535,7 @@ func TestFirstBuildDuringAHandover(t *testing.T) {
 							return err
 						})
 						if err == nil && ends == "at once" {
-							err = cat.EndRebuild(table, nil)
+							err = cat.EndRebuild(table, 0, nil)
 						}
 						return err
 					}
@@ -563,7 +563,7 @@ func TestFirstBuildDuringAHandover(t *testing.T) {
 						t.Fatal(err)
 					}
 					if ends == "later" {
-						if err := cat.EndRebuild(table, nil); err != nil {
+						if err := cat.EndRebuild(table, 0, nil); err != nil {
 							t.Fatal(err)
 						}
 					}

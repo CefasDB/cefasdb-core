@@ -389,8 +389,8 @@ func checkSearchOfOneShard(t *testing.T, c *testCluster, x *modelPlugin) {
 					t.Errorf("%s: %s is not in shard %d", node.id, show(fromPB(row.GetKey())), sh.ID)
 				}
 			}
-			if _, err := ask(node, "unknown", &sh.ID, 0); status.Code(err) != codes.Unavailable {
-				t.Errorf("%s: an index that only the peer knows: %v", node.id, err)
+			if _, err := ask(node, "unknown", &sh.ID, 0); status.Code(err) != codes.Aborted {
+				t.Errorf("%s: an index that only the caller knows: %v", node.id, err)
 			}
 		}
 		if all, err := ask(node, x.name, nil, 0); err != nil || len(all) != own || shards != 2 {

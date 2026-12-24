@@ -146,10 +146,17 @@ var eventDeletes = map[string]func(n *multiRaftServerNode, id string) error{
 // itemStream collects what a streaming call sends.
 type itemStream struct {
 	grpc.ServerStream
+	ctx   context.Context // or nil
 	items []*cefaspb.Item
 }
 
-func (*itemStream) Context() context.Context    { return context.Background() }
+func (s *itemStream) Context() context.Context {
+	if s.ctx == nil {
+		return context.Background()
+	}
+	return s.ctx
+}
+
 func (*itemStream) SetHeader(metadata.MD) error { return nil }
 func (s *itemStream) Send(item *cefaspb.Item) error {
 	s.items = append(s.items, item)

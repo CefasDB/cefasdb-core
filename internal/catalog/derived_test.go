@@ -46,7 +46,7 @@ func TestResumeAsksForARebuild(t *testing.T) {
 			return started
 		}
 		end := func(started *derived.Table, failed error) {
-			if err := c.EndRebuild(started, failed); err != nil && !errors.Is(err, catalog.NoChange) {
+			if err := c.EndRebuild(started, 0, failed); err != nil && !errors.Is(err, catalog.NoChange) {
 				t.Fatalf("end a rebuild of %s: %v", name, err)
 			}
 		}
@@ -87,5 +87,47 @@ func TestResumeAsksForARebuild(t *testing.T) {
 
 		do(of.resume)
 		want("after a resume without a pause", true, true)
+	}
+}
+
+// TestCompleteIsOfTheFirstBuild: a replica that has the rows of the first build does not have
+// to wait for those of a later one.
+func TestCompleteIsOfTheFirstBuild(t *testing.T) {
+	c := openCat(t)
+	if err := c.Create(types.TableDescriptor{Name: "events", KeySchema: types.KeySchema{PK: "id"}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.CreateViewUnbuilt(types.MaterializedViewDescriptor{
+		Name: "view", BaseTable: "events", KeySchema: types.KeySchema{PK: "owner", SK: "id"}, RefreshPolicy: types.RefreshPolicy{Mode: types.RefreshModeEager},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.CreateGlobalIndex(types.GlobalIndexDescriptor{Name: "index", BaseTable: "events", IndexedColumn: "owner"}); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"view", "index"} {
+		var first uint64
+		for i, failed := range []error{errors.New("a shard is down"), nil, nil} {
+			started, err := c.StartRebuild(name)
+			if err != nil {
+				t.Fatal(err)
+			}
+			complete, err := c.Tick()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if complete <= started.Generation || c.Clock() != complete {
+				t.Errorf("%s: a tick after the rebuild %d is %d, and the clock says %d", name, started.Generation, complete, c.Clock())
+			}
+			if err := c.EndRebuild(started, complete, failed); err != nil {
+				t.Fatal(err)
+			}
+			if i == 1 {
+				first = complete
+			}
+			if now, _ := c.DerivedTable(name); now.Complete != first {
+				t.Errorf("%s after the rebuild %d (error %v): complete %d, want %d", name, i, failed, now.Complete, first)
+			}
+		}
 	}
 }

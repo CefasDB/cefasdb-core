@@ -420,6 +420,7 @@ const (
 	ChangePartRequest_CHANGE_BUILD  ChangePartRequest_Change = 1 // write the rows of a view or a global index again
 	ChangePartRequest_CHANGE_FORGET ChangePartRequest_Change = 2 // delete the rows of a dropped view or global index
 	ChangePartRequest_CHANGE_CLEAR  ChangePartRequest_Change = 3 // delete the rows of a dropped table
+	ChangePartRequest_CHANGE_NOTE   ChangePartRequest_Change = 4 // note the clock in the log of the shard
 )
 
 // Enum value maps for ChangePartRequest_Change.
@@ -429,12 +430,14 @@ var (
 		1: "CHANGE_BUILD",
 		2: "CHANGE_FORGET",
 		3: "CHANGE_CLEAR",
+		4: "CHANGE_NOTE",
 	}
 	ChangePartRequest_Change_value = map[string]int32{
 		"CHANGE_UNSPECIFIED": 0,
 		"CHANGE_BUILD":       1,
 		"CHANGE_FORGET":      2,
 		"CHANGE_CLEAR":       3,
+		"CHANGE_NOTE":        4,
 	}
 )
 
@@ -14969,6 +14972,8 @@ type ReadPartRequest struct {
 	GsiExcludeLow  bool                   `protobuf:"varint,13,opt,name=gsi_exclude_low,json=gsiExcludeLow,proto3" json:"gsi_exclude_low,omitempty"`
 	GsiIncludeHigh bool                   `protobuf:"varint,14,opt,name=gsi_include_high,json=gsiIncludeHigh,proto3" json:"gsi_include_high,omitempty"`
 	GsiWholeRows   bool                   `protobuf:"varint,15,opt,name=gsi_whole_rows,json=gsiWholeRows,proto3" json:"gsi_whole_rows,omitempty"` // with the attributes that the GSI does not have
+	Created        uint64                 `protobuf:"varint,16,opt,name=created,proto3" json:"created,omitempty"`                                 // of the view or the global index that the caller knows, and
+	Complete       uint64                 `protobuf:"varint,17,opt,name=complete,proto3" json:"complete,omitempty"`                               // the end of its first build, 0 before that: this node can know less
 	unknownFields  protoimpl.UnknownFields
 	sizeCache      protoimpl.SizeCache
 }
@@ -15106,6 +15111,20 @@ func (x *ReadPartRequest) GetGsiWholeRows() bool {
 		return x.GsiWholeRows
 	}
 	return false
+}
+
+func (x *ReadPartRequest) GetCreated() uint64 {
+	if x != nil {
+		return x.Created
+	}
+	return 0
+}
+
+func (x *ReadPartRequest) GetComplete() uint64 {
+	if x != nil {
+		return x.Complete
+	}
+	return 0
 }
 
 type ReadPartResponse struct {
@@ -16774,7 +16793,7 @@ const file_cefas_proto_rawDesc = "" +
 	"\x02sk\x18\x02 \x01(\tR\x02sk\x129\n" +
 	"\n" +
 	"projection\x18\x03 \x01(\v2\x19.cefas.v1.IndexProjectionR\n" +
-	"projection\"\xfc\x03\n" +
+	"projection\"\xb2\x04\n" +
 	"\x0fReadPartRequest\x12\x19\n" +
 	"\bshard_id\x18\x01 \x01(\rR\ashardId\x12\x14\n" +
 	"\x05table\x18\x02 \x01(\tR\x05table\x12\x10\n" +
@@ -16793,24 +16812,27 @@ const file_cefas_proto_rawDesc = "" +
 	"\x06strong\x18\f \x01(\bR\x06strong\x12&\n" +
 	"\x0fgsi_exclude_low\x18\r \x01(\bR\rgsiExcludeLow\x12(\n" +
 	"\x10gsi_include_high\x18\x0e \x01(\bR\x0egsiIncludeHigh\x12$\n" +
-	"\x0egsi_whole_rows\x18\x0f \x01(\bR\fgsiWholeRows\"M\n" +
+	"\x0egsi_whole_rows\x18\x0f \x01(\bR\fgsiWholeRows\x12\x18\n" +
+	"\acreated\x18\x10 \x01(\x04R\acreated\x12\x1a\n" +
+	"\bcomplete\x18\x11 \x01(\x04R\bcomplete\"M\n" +
 	"\x10ReadPartResponse\x12%\n" +
 	"\x04rows\x18\x01 \x03(\v2\x11.cefas.v1.PartRowR\x04rows\x12\x12\n" +
 	"\x04more\x18\x02 \x01(\bR\x04more\"A\n" +
 	"\aPartRow\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\fR\x03key\x12\x10\n" +
 	"\x03row\x18\x02 \x01(\fR\x03row\x12\x12\n" +
-	"\x04time\x18\x03 \x01(\x03R\x04time\"\xef\x01\n" +
+	"\x04time\x18\x03 \x01(\x03R\x04time\"\x80\x02\n" +
 	"\x11ChangePartRequest\x12\x19\n" +
 	"\bshard_id\x18\x01 \x01(\rR\ashardId\x12:\n" +
 	"\x06change\x18\x02 \x01(\x0e2\".cefas.v1.ChangePartRequest.ChangeR\x06change\x12\x14\n" +
 	"\x05table\x18\x03 \x01(\tR\x05table\x12\x14\n" +
-	"\x05clock\x18\x04 \x01(\x04R\x05clock\"W\n" +
+	"\x05clock\x18\x04 \x01(\x04R\x05clock\"h\n" +
 	"\x06Change\x12\x16\n" +
 	"\x12CHANGE_UNSPECIFIED\x10\x00\x12\x10\n" +
 	"\fCHANGE_BUILD\x10\x01\x12\x11\n" +
 	"\rCHANGE_FORGET\x10\x02\x12\x10\n" +
-	"\fCHANGE_CLEAR\x10\x03\">\n" +
+	"\fCHANGE_CLEAR\x10\x03\x12\x0f\n" +
+	"\vCHANGE_NOTE\x10\x04\">\n" +
 	"\x12ChangePartResponse\x12\x12\n" +
 	"\x04rows\x18\x01 \x01(\x03R\x04rows\x12\x14\n" +
 	"\x05noted\x18\x02 \x03(\rR\x05noted*\\\n" +

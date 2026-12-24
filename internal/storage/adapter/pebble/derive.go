@@ -142,6 +142,18 @@ func (d *DB) NoteCatalog() error {
 	return err
 }
 
+// NoteCatalog is DB.NoteCatalog for all the rows of the part, wherever they go: a split
+// notes the catalog in the log of the new shard while it holds the partitions. So if it does
+// that now, or has done it, the caller must try again, maybe there.
+func (r PartReader) NoteCatalog() error {
+	if err := r.db.NoteCatalog(); err != nil {
+		return err
+	}
+	r.db.gate.RLock()
+	defer r.db.gate.RUnlock()
+	return r.db.checkWhole(r.part)
+}
+
 // follow finds what a write has to change besides the rows of a table, as the catalog says
 // now: the indexes, the stream and the TTL of the table, and the derived tables. The
 // caller of the write can have read an older description of the table.
@@ -427,9 +439,25 @@ func (r *derivedRows) addTo(b *pebbledb.Batch) (err error) {
 	return nil
 }
 
+// hasFirstBuild returns ErrLoading while the store lacks rows that a complete table has: see
+// types.Derivation. The catalog follows another log, so it can know of them before.
+func (d *DB) hasFirstBuild(t *derived.Table) error {
+	if d.repl == nil || t.Complete == 0 {
+		return nil
+	}
+	noted, err := d.notedClock()
+	if err == nil && noted < t.Complete {
+		err = fmt.Errorf("%w: the first ones of %s", ErrLoading, t)
+	}
+	return err
+}
+
 // VisitDerived visits the rows of a derived table with keys in [lower, upper), where nil is
 // no bound, in key order or backwards. visit is like a RowVisitor.
 func (r PartReader) VisitDerived(ctx context.Context, t *derived.Table, lower, upper []byte, desc bool, visit func(key []byte, row storage.Derived) (more bool, err error)) error {
+	if err := r.db.hasFirstBuild(t); err != nil {
+		return err
+	}
 	prefix, end := storage.PrefixDerived(t.Name)
 	s := scan{lower: prefix, upper: end, desc: desc, gets: len(t.Sums) > 0, between: r.between}
 	if lower != nil {
@@ -804,7 +832,7 @@ func (r PartReader) ClearDropped(table string, used func() bool) error {
 	// The writes of a new table get here only after they know it.
 	d.gate.Lock()
 	defer d.gate.Unlock()
-	if err := d.checkClear(r.part); err != nil || used() {
+	if err := d.checkWhole(r.part); err != nil || used() {
 		return err
 	}
 	if has, err := d.TableHasData(table); err != nil || !has {

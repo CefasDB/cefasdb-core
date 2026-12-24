@@ -295,7 +295,7 @@ func TestKilledAfterAChangeOfTheCatalog(t *testing.T) {
 			}
 			if err == nil {
 				at("built")
-				err = cat.EndRebuild(table, nil)
+				err = cat.EndRebuild(table, 0, nil)
 			}
 			if err != nil {
 				t.Fatal(err)

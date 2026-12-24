@@ -250,9 +250,22 @@ func (c *Catalog) StartRebuild(name string) (*derived.Table, error) {
 	return derived.Index(gi, c.tables[gi.BaseTable].KeySchema), nil
 }
 
-// EndRebuild records how the rebuild of a generation ended. A view or an index that
-// somebody pauses, even during the rebuild, stays paused.
-func (c *Catalog) EndRebuild(t *derived.Table, failed error) error {
+// Tick makes the clock go on, and returns it. Nothing else changes.
+func (c *Catalog) Tick() (clock uint64, err error) {
+	if err := c.lockToChange(); err != nil {
+		return 0, err
+	}
+	defer c.mu.Unlock()
+	b := c.db.Batch()
+	defer b.Close()
+	clock = c.next()
+	return clock, c.commit(b, clock)
+}
+
+// EndRebuild records how the rebuild of a generation ended. complete is that of the
+// types.Derivation. A view or an index that somebody pauses, even during the rebuild, stays
+// paused.
+func (c *Catalog) EndRebuild(t *derived.Table, complete uint64, failed error) error {
 	end := func(d *types.Derivation, status *string) error {
 		if d.Generation != t.Generation {
 			return NoChange // a later rebuild began, or it is another view with this name
@@ -266,6 +279,9 @@ func (c *Catalog) EndRebuild(t *derived.Table, failed error) error {
 		if failed == nil {
 			if d.Built = t.Generation; d.Created == 0 {
 				d.Created = t.Generation
+			}
+			if d.Complete == 0 {
+				d.Complete = complete
 			}
 		}
 		return nil

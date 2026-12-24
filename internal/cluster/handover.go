@@ -287,7 +287,7 @@ func (h *handover) own(sh *Shard, cat placement.PlacementCatalog, term uint64) e
 
 // inTerm returns the error of a write that is only for the leader of a term.
 func inTerm(sh *Shard, err error) error {
-	if errors.Is(err, craft.ErrNotLeader) {
+	if errors.Is(err, craft.ErrNotLeader) || errors.Is(err, pebble.ErrNotLeader) {
 		return leaderChanged(sh, err)
 	}
 	return err
@@ -468,8 +468,9 @@ func (h *handover) seal(ctx context.Context) error {
 	if err := h.c.stillLeads(ctx, h.timeout); err != nil {
 		return err
 	}
-	// The next leaders of the new shard must know the derived tables that the copy filled.
-	if err := h.to.Storage.NoteCatalog(); err != nil {
+	// The next leaders of the new shard must know the derived tables that the copy filled. This
+	// node also leads shard 0, so it knows every change that the log of the old shard notes.
+	if err := inTerm(h.to, h.to.Storage.NoteCatalog()); err != nil {
 		return err
 	}
 	if err := h.own(h.to, h.after, h.toTerm); err != nil {

@@ -94,7 +94,7 @@ func TestWritesWhileTheNodesStart(t *testing.T) {
 					if err != nil {
 						return err
 					}
-					return n.cat.EndRebuild(table, nil)
+					return n.cat.EndRebuild(table, 0, nil)
 				})
 			}
 			createEventViews(t, c)

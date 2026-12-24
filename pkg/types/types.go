@@ -370,6 +370,10 @@ type Derivation struct {
 	Generation uint64 `json:"generation,omitempty"`
 	// Built is the generation of the last rebuild that ended, or 0 after such a pause.
 	Built uint64 `json:"built,omitempty"`
+	// Complete is the time after the first rebuild that the log of every shard has, behind
+	// the rows. A replica that does not have it yet lacks some of them. It is 0 before the
+	// end of that rebuild, and if the rows are in the same log as this.
+	Complete uint64 `json:"complete,omitempty"`
 }
 
 // Errors surfaced by the public API. Server code maps these to HTTP /

@@ -146,6 +146,10 @@ func (s *GRPCServer) runRebuild(ctx context.Context, name string) (generation ui
 	if err == nil {
 		rows, err = s.changeParts(ctx, cefaspb.ChangePartRequest_CHANGE_BUILD, name, t.Generation)
 	}
+	complete := t.Complete
+	if err == nil && complete == 0 {
+		complete, err = s.noteComplete(ctx, name)
+	}
 	if status.Code(err) == codes.FailedPrecondition && ctx.Err() == nil {
 		later := func() bool {
 			now, ok := s.cat.DerivedTable(name)
@@ -155,13 +159,28 @@ func (s *GRPCServer) runRebuild(ctx context.Context, name string) (generation ui
 			return 0, 0, errLaterRebuild
 		}
 	}
-	if ended := s.cat.EndRebuild(t, err); err == nil {
+	if ended := s.cat.EndRebuild(t, complete, err); err == nil {
 		err = ended
 	}
 	if err == nil {
 		err = built()
 	}
 	return t.Generation, rows, err
+}
+
+// noteComplete puts a new time of the catalog in the log of every shard, behind the rows of
+// a derived table: see types.Derivation. It returns 0 if no shard has a log.
+func (s *GRPCServer) noteComplete(ctx context.Context, name string) (clock uint64, err error) {
+	if s.manager == nil {
+		return 0, nil
+	}
+	if shard0, ok := s.manager.Shard(0); !ok || shard0.Raft == nil {
+		return 0, nil
+	}
+	if clock, err = s.cat.Tick(); err == nil {
+		_, err = s.changeParts(ctx, cefaspb.ChangePartRequest_CHANGE_NOTE, name, clock)
+	}
+	return clock, err
 }
 
 // buildNew fills a view or an index that was just created or resumed, if the writes of the
@@ -230,9 +249,26 @@ func (c *core) eachPart(ctx context.Context, change cefaspb.ChangePartRequest_Ch
 // leaderWait is how long a change waits for a shard to have a leader.
 const leaderWait = 10 * time.Second
 
+// patience is that of a change with a shard that has no leader.
+type patience struct {
+	until time.Time
+	long  int // how many attempts took long
+}
+
+// lasts reports whether to try again after an attempt that found no leader, or lost it. One
+// that took long was probably a rebuild, which the next leader can begin again. But it can
+// also have waited for a node that does not answer.
+func (p *patience) lasts(began, now time.Time) bool {
+	if p.until.IsZero() || p.long < 5 && now.Sub(began) > leaderWait {
+		p.until = now.Add(leaderWait)
+		p.long++
+	}
+	return now.Before(p.until)
+}
+
 // changePart does a change on the leader of a shard.
 func (c *core) changePart(ctx context.Context, sh *cluster.Shard, part pebble.Part, req *cefaspb.ChangePartRequest) (rows int64, err error) {
-	var until time.Time
+	var wait patience
 	for {
 		began := time.Now()
 		err = pebble.ErrNotLeader
@@ -249,11 +285,7 @@ func (c *core) changePart(ctx context.Context, sh *cluster.Shard, part pebble.Pa
 		if status.Code(err) != codes.Unavailable && !errors.Is(err, pebble.ErrCatalogBehind) {
 			return rows, err
 		}
-		// A long rebuild that ends with its leader can begin again on the next one.
-		if until.IsZero() || time.Since(began) > leaderWait {
-			until = time.Now().Add(leaderWait)
-		}
-		if time.Now().After(until) {
+		if !wait.lasts(began, time.Now()) {
 			return 0, err
 		}
 		select {
@@ -320,6 +352,11 @@ func (c *core) changeHere(ctx context.Context, db *pebble.DB, part *pebble.Part,
 			return 0, err
 		}
 		return 0, partOf(db, part).ClearDropped(name, func() bool { return c.cat.InUse(name) })
+	case cefaspb.ChangePartRequest_CHANGE_NOTE:
+		if err := c.catalogReaches(ctx, req.GetClock()); err != nil {
+			return 0, err
+		}
+		return 0, partOf(db, part).NoteCatalog()
 	}
 	return 0, status.Errorf(codes.Unimplemented, "change %v", req.GetChange())
 }

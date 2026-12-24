@@ -103,3 +103,22 @@ func TestOnlyTheLeaderRefreshes(t *testing.T) {
 		t.Errorf("%d views are due on a follower, want none", n)
 	}
 }
+
+// TestChangesArePatient: a change waits a while for a shard to have a leader. If leaders begin
+// a long rebuild and do not end it, the next ones may try, but not for ever.
+func TestChangesArePatient(t *testing.T) {
+	for each, want := range map[time.Duration]int{ // how long an attempt takes, and how many there are
+		time.Second:              11,
+		leaderWait + time.Second: 6,
+	} {
+		wait, now, attempts := patience{}, time.Now(), 0
+		for more := true; more && attempts < 100; attempts++ {
+			began := now
+			now = now.Add(each)
+			more = wait.lasts(began, now)
+		}
+		if attempts != want {
+			t.Errorf("%d attempts of %s, want %d", attempts, each, want)
+		}
+	}
+}

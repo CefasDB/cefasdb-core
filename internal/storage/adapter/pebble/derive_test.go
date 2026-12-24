@@ -415,6 +415,42 @@ func TestNewLeaderWaitsForItsCatalog(t *testing.T) {
 	}
 }
 
+// TestReplicaWithoutTheFirstBuild: the log of a shard gets a time of the catalog behind the rows
+// of the first build. A replica that does not have it yet says that it lacks rows.
+func TestReplicaWithoutTheFirstBuild(t *testing.T) {
+	t.Parallel()
+	db, cat := openDeriving(t)
+	complete := testDerived(types.Derivation{Created: 5, Generation: 5, Built: 5, Complete: 6}, true)
+	cat.set(5, complete...)
+	const all = "all a/1 b/2; newest b/2; totals 2:3; owners a/1 b/2"
+	putEvents(t, db, event("a", "o", "1"), event("b", "o", "2"))
+	wantAnswers(t, "without a log", db.Owned(), complete, all)
+
+	lead(db, 1)
+	refused := func(when string) {
+		t.Helper()
+		for _, table := range complete {
+			err := db.Owned().VisitDerived(context.Background(), table, nil, nil, false, func([]byte, storage.Derived) (bool, error) {
+				t.Errorf("%s: a row of %s", when, table)
+				return false, nil
+			})
+			if !errors.Is(err, ErrLoading) {
+				t.Errorf("%s: %s: error %v, want ErrLoading", when, table, err)
+			}
+		}
+	}
+	refused("with an empty log")
+	requireLockTestSuccess(t, db.NoteCatalog())
+	refused("with an earlier time")
+	wantAnswers(t, "during the first build", db.Owned(), testDerived(types.Derivation{Created: 5, Generation: 5}, true), all)
+	cat.set(6, complete...)
+	requireLockTestSuccess(t, db.NoteCatalog())
+	wantAnswers(t, "with the time", db.Owned(), complete, all)
+	cat.set(7, complete...)
+	requireLockTestSuccess(t, db.NoteCatalog())
+	wantAnswers(t, "with a later time", db.Owned(), complete, all)
+}
+
 // TestAnswerOfAnOlderCatalog: the catalog goes back if its store does, and it can have the
 // last changes again a moment later. A write that has asked it in between must ask again.
 func TestAnswerOfAnOlderCatalog(t *testing.T) {

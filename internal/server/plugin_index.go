@@ -371,9 +371,9 @@ func (s *GRPCServer) QueryIndex(req *cefaspb.QueryIndexRequest, stream cefaspb.R
 	desc, ok, err := s.db.GetPluginIndexDescriptor(req.GetTable(), req.GetIndexName())
 	switch {
 	case err != nil:
-		return mapStorageErr(err)
-	case !ok && req.ShardId != nil: // the peer knows it, so another node may do so too
-		return status.Errorf(codes.Unavailable, "no plugin index %s/%s yet", req.GetTable(), req.GetIndexName())
+		return partErr(err)
+	case !ok && req.ShardId != nil: // the caller knows it, so this node or another one will
+		return status.Errorf(codes.Aborted, "no plugin index %s/%s yet", req.GetTable(), req.GetIndexName())
 	case !ok:
 		return status.Errorf(codes.NotFound, "plugin index %s/%s not registered", req.GetTable(), req.GetIndexName())
 	}

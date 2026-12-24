@@ -9,6 +9,8 @@ import (
 	"net/http/httptest"
 	"slices"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -480,6 +482,113 @@ func TestViewsDuringAnUpgrade(t *testing.T) {
 	}
 	c.nodes[1].older.Store(false)
 	c.derive(t, "the upgrade of the last node", "o", want)
+}
+
+// TestNodeBehindTheFirstBuild: the catalog is on shard 0. So a node can know that a view is
+// complete while its replica of another shard still lacks rows, which it does not answer
+// without. Here that replica gets nothing any more just as the first build begins.
+func TestNodeBehindTheFirstBuild(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	c := newTestCluster(t, 3, 2, 3, false)
+	createEvents(t, c)
+	want := map[string]string{}
+	for i := range 40 {
+		id := fmt.Sprintf("b%d", i)
+		c.put(t, eventItem("o", id, "1"))
+		want[id] = "1"
+	}
+	leader, older, behind := c.nodes[0], c.nodes[1], c.nodes[2]
+	for shard := range uint32(2) {
+		c.lead(t, shard, leader)
+	}
+
+	view := func(desc *cefaspb.MaterializedViewDescriptor) func() error {
+		desc.BaseTable, desc.RefreshPolicy = "events", &cefaspb.RefreshPolicy{Mode: cefaspb.RefreshPolicy_EAGER}
+		return func() error {
+			_, err := leader.server.CreateMaterializedView(ctx, &cefaspb.CreateMaterializedViewRequest{Descriptor_: desc})
+			return err
+		}
+	}
+	builds := []struct {
+		name    string
+		upgrade bool // one node runs an earlier version when the view is created
+		create  func() error
+		query   *cefaspb.QueryRequest
+		rows    int
+	}{
+		{"by_owner", false, view(&cefaspb.MaterializedViewDescriptor{Name: "by_owner", KeySchema: &cefaspb.KeySchema{Pk: "owner", Sk: "id"}}),
+			&cefaspb.QueryRequest{Table: "by_owner", PkValue: pbString("o")}, len(want)},
+		{"count", false, view(&cefaspb.MaterializedViewDescriptor{Name: "count", KeySchema: &cefaspb.KeySchema{Pk: "owner"}, Aggregations: []*cefaspb.MaterializedViewAggregation{
+			{Function: cefaspb.MaterializedViewAggregation_COUNT, TargetAttribute: "items"},
+		}}), &cefaspb.QueryRequest{Table: "count", PkValue: pbString("o")}, 1},
+		{"index", false, func() error {
+			_, err := leader.server.CreateGlobalIndex(ctx, &cefaspb.CreateGlobalIndexRequest{Descriptor_: &cefaspb.GlobalIndexDescriptor{Name: "index", BaseTable: "events", IndexedColumn: "owner"}})
+			return err
+		}, &cefaspb.QueryRequest{Table: "events", IndexName: "index", PkValue: pbString("o")}, len(want)},
+		{"upgraded", true, view(&cefaspb.MaterializedViewDescriptor{Name: "upgraded", KeySchema: &cefaspb.KeySchema{Pk: "owner", Sk: "id"}}),
+			&cefaspb.QueryRequest{Table: "upgraded", PkValue: pbString("o")}, len(want)},
+	}
+
+	type hold struct {
+		view string
+		over chan struct{}
+	}
+	var held atomic.Pointer[hold]
+	shard1, _ := behind.manager.Shard(1)
+	shard1.Storage.OnApply(func(notes []pebble.KeyChange) {
+		if h := held.Load(); h != nil && len(notes) > 0 {
+			building, ok := leader.cat.DerivedTable(h.view)
+			if ok && building.Generation > building.Created && binary.BigEndian.Uint64(notes[0].Value) >= building.Generation {
+				<-h.over
+			}
+		}
+	}, storage.KeyCatalogKnown())
+
+	for _, b := range builds {
+		if b.upgrade {
+			older.older.Store(true)
+			shard0, _ := leader.manager.Shard(0)
+			if err := shard0.Storage.Delete(storage.KeyUpgraded()); err != nil {
+				t.Fatal(err)
+			}
+		}
+		h := &hold{b.name, make(chan struct{})}
+		held.Store(h)
+		goOn := sync.OnceFunc(func() {
+			held.Store(nil)
+			close(h.over)
+		})
+		defer goOn()
+		if err := b.create(); err != nil {
+			t.Fatal(err)
+		}
+		older.older.Store(false)
+		for deadline := time.Now().Add(20 * time.Second); ; time.Sleep(5 * time.Millisecond) {
+			if built, ok := behind.cat.DerivedTable(b.name); ok && built.Built > 0 {
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("%s does not hear that %s is built", behind.id, b.name)
+			}
+		}
+		read := func(n *multiRaftServerNode, wait time.Duration) (int, error) {
+			ctx, cancel := context.WithTimeout(ctx, wait)
+			defer cancel()
+			out := &itemStream{ctx: ctx}
+			err := n.server.Query(b.query, out)
+			return len(out.items), err
+		}
+		if n, err := read(behind, 200*time.Millisecond); err == nil {
+			t.Errorf("%s answers a query of %s with %d rows, but its replica of shard 1 lacks some", behind.id, b.name, n)
+		}
+		goOn()
+		for _, n := range c.nodes {
+			if rows, err := read(n, 5*time.Second); err != nil || rows != b.rows {
+				t.Errorf("%s has %d rows of %s, error %v, want %d", n.id, rows, b.name, err, b.rows)
+			}
+		}
+	}
 }
 
 // TestNodeWithoutAnAddress: nobody can ask a node what version it runs if the leader has no
