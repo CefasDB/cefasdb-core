@@ -597,7 +597,11 @@ func (d *DB) waitForBase(timeout time.Duration) error {
 		timeout = d.cfg.applyTimeout()
 	}
 	for until := time.Now().Add(timeout); ; time.Sleep(20 * time.Millisecond) {
-		if complete, err := d.fsm.history.complete(); err != nil || complete {
+		complete := false
+		if err := d.whileOpen(func() (err error) {
+			complete, err = d.fsm.history.complete()
+			return err
+		}); err != nil || complete {
 			return err
 		}
 		if !d.IsLeader() {

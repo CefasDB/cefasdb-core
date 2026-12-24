@@ -31,6 +31,7 @@ type transport struct {
 	given     uint64 // the last term that this node was asked to lead
 
 	heartbeats sync.RWMutex // held for reading while Raft handles one
+	closed     bool         // guarded by heartbeats
 }
 
 // follower is what a follower last told the leader of a term.
@@ -123,6 +124,9 @@ func (t *transport) SetHeartbeatHandler(handle func(hraft.RPC)) {
 	t.NetworkTransport.SetHeartbeatHandler(func(rpc hraft.RPC) {
 		t.heartbeats.RLock()
 		defer t.heartbeats.RUnlock()
+		if t.closed {
+			return
+		}
 		needs := noNeed
 		if req, ok := rpc.Command.(*hraft.AppendEntriesRequest); ok && t.needs != nil {
 			needs = t.needs(req.Term)
@@ -151,11 +155,13 @@ func isHeartbeat(req *hraft.AppendEntriesRequest) bool {
 }
 
 // Close comes after the shutdown of Raft, which takes no heartbeat any more. It waits for the
-// last one: if that has a new term, Raft writes it to its store, which must still be open.
+// last one: if that has a new term, Raft writes it to its store, which must still be open. The
+// connections stay open, so more can come. They get no answer.
 func (t *transport) Close() error {
 	err := t.NetworkTransport.Close()
 	t.heartbeats.Lock()
 	defer t.heartbeats.Unlock()
+	t.closed = true
 	return err
 }
 

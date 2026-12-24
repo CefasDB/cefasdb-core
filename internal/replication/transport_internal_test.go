@@ -48,6 +48,37 @@ func TestCloseWaitsForAHeartbeat(t *testing.T) {
 	}
 }
 
+// TestHeartbeatAfterClose: the connections of a closed transport stay open, so another heartbeat can come. The stores of the
+// node are closed by then, so nobody may look into them any more.
+func TestHeartbeatAfterClose(t *testing.T) {
+	var asked, handled atomic.Int32
+	leader, follower := openTCP(t), &transport{NetworkTransport: openTCP(t), needs: func(uint64) need {
+		asked.Add(1)
+		return noNeed
+	}}
+	follower.SetHeartbeatHandler(func(rpc hraft.RPC) {
+		handled.Add(1)
+		rpc.Respond(new(hraft.AppendEntriesResponse), nil)
+	})
+	addr := follower.LocalAddr()
+	beat := func() error {
+		heartbeat := &hraft.AppendEntriesRequest{RPCHeader: hraft.RPCHeader{Addr: []byte("leader")}, Term: 1}
+		return leader.AppendEntries("follower", addr, heartbeat, new(hraft.AppendEntriesResponse))
+	}
+	if err := beat(); err != nil {
+		t.Fatal(err)
+	}
+	if err := follower.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := beat(); err == nil {
+		t.Error("a node answers after it has closed")
+	}
+	if asked.Load() != 1 || handled.Load() != 1 {
+		t.Errorf("the node has looked at %d heartbeats, and handled %d, want 1", asked.Load(), handled.Load())
+	}
+}
+
 // TestFollowerAsksForRows: the answer to a heartbeat says that a follower needs rows, and Raft on
 // neither side sees that.
 func TestFollowerAsksForRows(t *testing.T) {

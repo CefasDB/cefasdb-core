@@ -171,6 +171,7 @@ type DB struct {
 	opened   chan struct{} // closed once raft is there
 	stopCh   chan struct{}
 	stopped  chan struct{} // closed once Raft has stopped
+	reads    sync.RWMutex  // see whileOpen
 
 	loops   sync.WaitGroup // settleLoop and baseLoop
 	settled chan struct{}  // see baseLoop
@@ -451,10 +452,25 @@ func (d *DB) Close() error {
 		_ = closer.Close()
 	}
 	<-d.applyStopped
+	d.reads.Lock()
+	defer d.reads.Unlock()
 	return nil
 }
 
 var errClosing = errors.New("raft: db closing")
+
+// whileOpen lets a caller look into the log or the snapshots. Close waits for that, because the stores are closed right
+// after it, and nobody gets to them any more.
+func (d *DB) whileOpen(look func() error) error {
+	d.reads.RLock()
+	defer d.reads.RUnlock()
+	select {
+	case <-d.stopped:
+		return errClosing
+	default:
+		return look()
+	}
+}
 
 // ask waits for an answer of Raft, but not longer than Raft runs. When that stops, it leaves some
 // requests without one, such as those for entries that the state machine has not got yet. Nobody knows
@@ -698,7 +714,11 @@ func (d *DB) changeMembers(timeout time.Duration, change func() hraft.Future) er
 // leader has missed that, and always will: see fsm.membersFor. Then it gives the lead to another node, and finds
 // out as a follower. It returns whether it did.
 func (d *DB) missedChange() bool {
-	last, err := d.fsm.history.lastChange(0, math.MaxUint64)
+	var last *members
+	err := d.whileOpen(func() (err error) {
+		last, err = d.fsm.history.lastChange(0, math.MaxUint64)
+		return err
+	})
 	if err != nil || last != nil && last.index > d.raft.AppliedIndex() {
 		return false
 	}

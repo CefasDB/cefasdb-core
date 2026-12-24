@@ -116,6 +116,70 @@ func TestCloseAnswersAll(t *testing.T) {
 	}
 }
 
+// TestCloseWhileAVoterWaits: the group cannot get a voter before this leader has a snapshot for it. While somebody waits for
+// that, the node closes, and its stores right after it. Nobody may look into them any more.
+func TestCloseWhileAVoterWaits(t *testing.T) {
+	t.Parallel()
+	for range 5 {
+		s := &testServer{t: t, id: "n0", dir: t.TempDir(), addrs: freeAddrs(t, 1)}
+		s.start(nil)
+		(&group{t: t, all: []*testServer{s}}).write(1, s)
+		d := s.raft
+		d.fsm.history.least.Store(math.MaxUint64)
+		var waits sync.WaitGroup
+		for range 20 {
+			waits.Go(func() {
+				if err := d.AddVoter("n1", "127.0.0.1:1", 20*time.Second); err == nil {
+					t.Error("the group has a voter that does not get all rows")
+				}
+			})
+			time.Sleep(time.Millisecond)
+		}
+		s.stop()
+		waits.Wait()
+		if d.missedChange() {
+			t.Error("a node that has closed gives the lead away")
+		}
+	}
+}
+
+// TestCloseWaitsForAReader: the stores are closed right after the node.
+func TestCloseWaitsForAReader(t *testing.T) {
+	t.Parallel()
+	s := &testServer{t: t, id: "n0", dir: t.TempDir(), addrs: freeAddrs(t, 1)}
+	s.start(nil)
+	d, reads, gate := s.raft, make(chan struct{}), make(chan struct{})
+	read, closed := make(chan error, 1), make(chan struct{})
+	go func() {
+		read <- d.whileOpen(func() error {
+			close(reads)
+			<-gate
+			return nil
+		})
+	}()
+	<-reads
+	go func() {
+		defer close(closed)
+		if err := d.Close(); err != nil {
+			t.Error(err)
+		}
+	}()
+	select {
+	case <-closed:
+		t.Error("Close does not wait")
+	case <-time.After(300 * time.Millisecond):
+	}
+	close(gate)
+	if err := <-read; err != nil {
+		t.Error(err)
+	}
+	<-closed
+	s.stop()
+	if err := d.whileOpen(func() error { return errors.New("it reads") }); !errors.Is(err, errClosing) {
+		t.Errorf("after Close: %v", err)
+	}
+}
+
 // TestCloseWhileTheOthersHang: the disks of the others hang, so the group confirms nothing. But they still
 // answer heartbeats, so the leader goes on to lead for as long as that lasts. It must be able to stop.
 func TestCloseWhileTheOthersHang(t *testing.T) {
@@ -180,6 +244,57 @@ func TestCloseWhileTheOthersHang(t *testing.T) {
 	leader.stop()
 	open()
 	leader.start(nil)
+	g.write(3, g.all...)
+	g.same("in the end")
+}
+
+// TestCloseWhileItHandsOverTheLead: Raft can stop before it has seen the request for that. Then it never answers it.
+func TestCloseWhileItHandsOverTheLead(t *testing.T) {
+	t.Parallel()
+	g := startGroup(t, 0, false)
+	for range 6 { // Raft takes one of the two at random
+		g.write(1, g.all...)
+		leader := g.leader(g.all...)
+		d, to := leader.raft, g.all[0]
+		if to == leader {
+			to = g.all[1]
+		}
+		if err := waitUntil(func() error { return d.CanLead(to.id) }); err != nil {
+			t.Fatal(err)
+		}
+		hangs, gate := make(chan struct{}), make(chan struct{})
+		go func() {
+			_ = d.fsm.history.logs.locked(func() error {
+				close(hangs)
+				<-gate
+				return nil
+			})
+		}()
+		<-hangs
+		d.raft.Apply(leader.oneWrite("one", 1), 0) // Raft waits for its log
+		gave, closed := make(chan error, 1), make(chan error, 1)
+		go func() { gave <- d.TransferLeadership(to.id, to.addrs[to.id], time.Minute) }()
+		time.Sleep(20 * time.Millisecond)
+		go func() { closed <- d.Close() }()
+		time.Sleep(20 * time.Millisecond)
+		close(gate)
+		late := time.After(20 * time.Second)
+		select {
+		case <-gave:
+		case <-late:
+			t.Fatal("the transfer never ends")
+		}
+		select {
+		case err := <-closed:
+			if err != nil {
+				t.Error(err)
+			}
+		case <-late:
+			t.Fatal("Close never ends")
+		}
+		leader.stop()
+		leader.start(nil)
+	}
 	g.write(3, g.all...)
 	g.same("in the end")
 }
