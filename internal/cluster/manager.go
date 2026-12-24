@@ -619,10 +619,11 @@ func (m *Manager) changeVoters(shardID uint32, timeout time.Duration, do func(*c
 		after.Shards[shardID].Epoch = after.Epoch
 		return c.publish(after)
 	})
-	if !errors.Is(err, pebble.ErrNotLeader) {
+	if !errors.Is(err, pebble.ErrNotLeader) && !errors.Is(err, craft.ErrNotLeader) {
 		return err
 	}
-	// Another node leads shard 0, so this one cannot tell the others.
+	// Another node leads shard 0, so this one cannot tell the others. Or shard 0 itself waits for this:
+	// its leader lacks rows, and one of the voters is gone.
 	if !changed {
 		if err := do(sh.Raft); err != nil {
 			return err
