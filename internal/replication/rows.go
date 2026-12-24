@@ -1,0 +1,537 @@
+package replication
+
+import (
+	"errors"
+	"fmt"
+	"io"
+	"slices"
+	"sync"
+	"time"
+
+	hraft "github.com/hashicorp/raft"
+)
+
+// A store can be past the help of its own node: nothing there leads to what the log says. For
+// instance the last snapshot has writes that a crash took from the two other voters, and the
+// log before it is gone. Then the rows must come from another voter, and until then the store
+// refuses reads. The log of the node is right, so it goes on to take entries, which counts for
+// the majority.
+//
+// A follower says so when it answers a heartbeat, and the leader sends it a snapshot, as Raft
+// does if the log of the leader does not have all that a follower lacks. A leader that needs
+// rows itself gives the lead to a voter that has them. If all the voters need rows, then there
+// are none better than those of the leader: it goes on with them, and the others get them.
+//
+// The log of a follower can be past help, too: see fsm.asksForRows. It asks in the same way.
+
+// rowsRequest is a heartbeat whose answer says that the follower needs rows.
+type rowsRequest struct {
+	from      hraft.ServerID
+	addr      hraft.ServerAddress
+	heartbeat *hraft.AppendEntriesRequest
+	lastLog   uint64 // the last entry that the follower has
+	sent      time.Time
+}
+
+// rowsSent says when a follower can get rows again. If it asks once more right after it got
+// them, they are no help, and the next ones come later and later.
+type rowsSent struct {
+	mu sync.Mutex
+	to map[hraft.ServerID]rowsPause
+}
+
+type rowsPause struct {
+	sending bool
+	until   time.Time
+	next    time.Duration
+	said    string // the last error, which is there only once in the output
+}
+
+const (
+	rowsPauseMin = time.Second
+	rowsPauseMax = 5 * time.Minute
+	rowsFillUp   = 1000
+)
+
+// begin says whether to send rows now, for a request that came with a heartbeat.
+func (s *rowsSent) begin(req rowsRequest) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	p := s.to[req.from]
+	if p.sending || req.sent.Before(p.until) {
+		return false
+	}
+	if p.next == 0 || time.Since(p.until) > rowsPauseMax {
+		p.next = rowsPauseMin
+	}
+	p.sending = true
+	if s.to == nil {
+		s.to = make(map[hraft.ServerID]rowsPause)
+	}
+	s.to[req.from] = p
+	return true
+}
+
+// end returns whether to say how it went.
+func (s *rowsSent) end(to hraft.ServerID, err error) (news bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	p := s.to[to]
+	next := rowsPause{until: time.Now().Add(p.next), next: min(2*p.next, rowsPauseMax)}
+	if errors.Is(err, errLongerLog) || errors.Is(err, errNoNeed) { // it cost little
+		next.next = p.next
+	}
+	if err != nil {
+		next.said = err.Error()
+	}
+	s.to[to] = next
+	return err == nil || next.said != p.said && !errors.Is(err, errNoNeed)
+}
+
+// rowsGiven knows which followers got rows. The leader's own Raft does not: it would go on to send
+// the entries from before, and if a follower cannot take those, never come to the next ones.
+type rowsGiven struct {
+	mu sync.Mutex
+	to map[hraft.ServerID]rowsAt
+}
+
+type rowsAt struct {
+	term uint64 // of the leader
+	last place  // the last entry that the rows have
+}
+
+func (g *rowsGiven) note(to hraft.ServerID, rows rowsAt) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.to == nil {
+		g.to = make(map[hraft.ServerID]rowsAt)
+	}
+	g.to[to] = rows
+}
+
+// after returns what to send to a follower: of the entries only those that its rows lack. If it
+// takes them, it has the others, too. If it refuses them, it does not have the rows any more.
+func (g *rowsGiven) after(to hraft.ServerID, req *hraft.AppendEntriesRequest) *hraft.AppendEntriesRequest {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	rows := g.to[to]
+	if rows.term != req.Term || req.PrevLogEntry >= rows.last.index || isHeartbeat(req) {
+		return req
+	}
+	next := *req
+	next.PrevLogEntry, next.PrevLogTerm = rows.last.index, rows.last.term
+	for len(next.Entries) > 0 && next.Entries[0].Index <= rows.last.index {
+		next.Entries = next.Entries[1:]
+	}
+	return &next
+}
+
+// refused is called if a follower did not take what after has returned.
+func (g *rowsGiven) refused(from hraft.ServerID, req *hraft.AppendEntriesRequest) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if rows := g.to[from]; rows.term == req.Term && rows.last.index == req.PrevLogEntry {
+		delete(g.to, from)
+	}
+}
+
+// askedForRows is called for each heartbeat whose answer asks for rows.
+func (d *DB) askedForRows(req rowsRequest) {
+	<-d.opened
+	if !d.sent.begin(req) {
+		return
+	}
+	go func() { // no longer than the snapshot takes, or than its deadline
+		err := d.sendRows(req)
+		switch news := d.sent.end(req.from, err); {
+		case err == nil:
+			d.fsm.say("%s has the rows of this node.", req.from)
+		case news:
+			d.fsm.say("%s needs rows, but did not get them: %v", req.from, err)
+		}
+	}()
+}
+
+var (
+	errLongerLog = errors.New("raft: lost entries at the end of its log")
+	errNoNeed    = errors.New("raft: it does not need them any more")
+)
+
+// sendRows sends a new snapshot to a follower.
+func (d *DB) sendRows(to rowsRequest) error {
+	// It ends with an entry of this term. So it is newer than any with writes that are lost.
+	if err := d.Barrier(d.cfg.applyTimeout()); err != nil {
+		return err
+	}
+	// Raft looks at the end of its log first, and at its snapshot only if that goes on further.
+	if last := d.raft.LastIndex(); to.lastLog > last {
+		more := min(to.lastLog-last, rowsFillUp)
+		if err := d.fillUp(more); err != nil {
+			return err
+		}
+		if to.lastLog > last+more {
+			return fmt.Errorf("%w: it goes on up to entry %d. That of this node must get as long first", errLongerLog, to.lastLog)
+		}
+		if err := d.Barrier(d.cfg.applyTimeout()); err != nil {
+			return err
+		}
+	}
+	taken := d.raft.Snapshot()
+	if err := taken.Error(); err != nil {
+		return err
+	}
+	snapshot, rows, err := taken.Open()
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	// Until it has loaded them all, the follower answers no reads.
+	if now := d.trans.lastHeard(to.from); now.term == to.heartbeat.Term && !now.needsRows {
+		return errNoNeed
+	}
+	return d.send(to, snapshot, rows)
+}
+
+func (d *DB) send(to rowsRequest, snapshot *hraft.SnapshotMeta, rows io.Reader) error {
+	var resp hraft.InstallSnapshotResponse
+	if err := d.trans.InstallSnapshot(to.from, to.addr, &hraft.InstallSnapshotRequest{
+		RPCHeader:          to.heartbeat.RPCHeader,
+		SnapshotVersion:    snapshot.Version,
+		Term:               to.heartbeat.Term,
+		Leader:             to.heartbeat.Leader,
+		LastLogIndex:       snapshot.Index,
+		LastLogTerm:        snapshot.Term,
+		Peers:              snapshot.Peers,
+		Configuration:      hraft.EncodeConfiguration(snapshot.Configuration),
+		ConfigurationIndex: snapshot.ConfigurationIndex,
+		Size:               snapshot.Size,
+	}, &resp, untilClosed{rows, d.stopCh}); err != nil {
+		return err
+	}
+	if !resp.Success {
+		return fmt.Errorf("it refuses them in term %d", resp.Term)
+	}
+	d.trans.gave.note(to.from, rowsAt{to.heartbeat.Term, place{snapshot.Index, snapshot.Term}})
+	return nil
+}
+
+// fillUp makes the log longer by some entries without effect, so that a follower does not have to
+// wait until the clients have written so much.
+func (d *DB) fillUp(entries uint64) error {
+	if err := d.canPropose(); err != nil {
+		return err
+	}
+	var last hraft.ApplyFuture
+	for range entries {
+		last = d.raft.Apply(nil, d.cfg.applyTimeout())
+	}
+	return applyResult(last)
+}
+
+// untilClosed is a source that fails once the node stops.
+type untilClosed struct {
+	io.Reader
+	closed <-chan struct{}
+}
+
+func (r untilClosed) Read(p []byte) (int, error) {
+	select {
+	case <-r.closed:
+		return 0, errors.New("raft: db closing")
+	default:
+		return r.Reader.Read(p)
+	}
+}
+
+func (d *DB) follows() bool {
+	select {
+	case <-d.opened:
+		return d.raft.State() == hraft.Follower
+	default:
+		return false
+	}
+}
+
+// giveUpLead hands the lead to a voter that needs no rows, because this one does, or because it goes
+// by the wrong members of the group. It is called again and again, until this node does not lead any
+// more, or has its rows.
+func (d *DB) giveUpLead() error {
+	term := d.Term()
+	better, needy, silent, err := d.fsm.history.nextLeaders(d.raft.GetConfiguration().Configuration().Servers, hraft.ServerID(d.cfg.SelfID), term, d.trans.lastHeard)
+	if err != nil {
+		return err
+	}
+	if len(better) > 0 {
+		to := better[max(0, slices.IndexFunc(better, func(s hraft.Server) bool { return d.CanLead(string(s.ID)) == nil }))]
+		err := d.TransferLeadership(string(to.ID), string(to.Address), d.cfg.election())
+		if !errors.Is(err, ErrFollowerBehind) {
+			return err
+		}
+		for _, s := range better { // for instance because they do not answer any more
+			silent = append(silent, s.ID)
+		}
+	}
+	if !d.fsm.needsRows() {
+		return errMisled
+	}
+	if len(silent) > 0 {
+		return fmt.Errorf("raft: this node leads, but its rows are not right. "+
+			"It waits for %v, which can have better ones. If they are gone for good, remove them from the group", silent)
+	}
+	err = d.fsm.keepRows(term, d.raft.CommitIndex())
+	if errors.Is(err, errHalf) && len(needy) > 0 {
+		return d.raft.LeadershipTransferToServer(needy[0].ID, needy[0].Address).Error()
+	}
+	return err
+}
+
+// nextLeaders returns which of the other voters have better rows than this node, which of them need
+// rows, too, and which have not said so yet in the term of this leader.
+func (h *history) nextLeaders(servers []hraft.Server, self hraft.ServerID, term uint64, lastHeard func(hraft.ServerID) heard) (better, needy []hraft.Server, silent []hraft.ServerID, err error) {
+	own := slices.IndexFunc(servers, func(s hraft.Server) bool { return s.ID == self })
+	for i := range servers {
+		s := servers[(own+1+i)%len(servers)] // so that each gets its turn if none is better
+		if s.Suffrage != hraft.Voter || s.ID == self {
+			continue
+		}
+		said := lastHeard(s.ID)
+		if said.term != term {
+			silent = append(silent, s.ID)
+			continue
+		}
+		joins, err := h.joins(said)
+		switch {
+		case err != nil:
+			return nil, nil, nil, err
+		case !joins: // a new disk, for instance
+		case said.needsRows:
+			needy = append(needy, s)
+		default:
+			better = append(better, s)
+		}
+	}
+	return better, needy, silent, nil
+}
+
+// joins says whether a follower can get the entries that it lacks from this leader, as far as that
+// knows by now. Raft begins at the end of the log, and goes back to an entry that both have. If the
+// log does not go back so far, or has a gap, the follower needs a snapshot.
+func (h *history) joins(said heard) (bool, error) {
+	last, err1 := h.logs.LastIndex()
+	offered, err2 := h.offered()
+	if err := errors.Join(err1, err2); err != nil || len(offered) > 0 {
+		return err == nil, err
+	}
+	from := min(last, said.lastLog)
+	if said.refused > 0 {
+		from = min(from, said.refused-1)
+	}
+	if latest := h.latest.Load(); from > 0 && (latest == nil || latest.index != from) {
+		if has, err := h.logs.hasAll(from, from); err != nil || !has {
+			return false, err
+		}
+	}
+	return h.leadsOn(from)
+}
+
+var errHalf = errors.New("raft: this node has only a part of the rows")
+
+// keepRows makes the store what the log says up to the entry to, as far as the log knows, and
+// keeps the other rows, although some come from writes that the log lost. This node leads in
+// the given term.
+func (f *fsm) keepRows(term, to uint64) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if !f.needsRows() {
+		return nil
+	}
+	first, err := f.history.logs.FirstIndex()
+	if err != nil {
+		return err
+	}
+	if f.last.log != f.history.log || f.last.index+1 < first {
+		return errHalf // a part of a snapshot, or not all that came before the log
+	}
+	var last hraft.Log
+	if found, err := f.history.get(to, &last); err != nil {
+		return err
+	} else if !found || last.Term != term {
+		return errors.New("raft: this node leads, but nothing in its term is certain yet")
+	}
+	f.say("no voter has better rows than this node, so it keeps them. Some can be from writes that are lost.")
+	if err := f.history.beginsAt(to); err != nil {
+		return err
+	}
+	// The store has these already, or not, or it has others that took their place. What the
+	// last of them says about a row is right.
+	for i := first; i <= to; i++ {
+		var entry hraft.Log
+		if found, err := f.history.get(i, &entry); err != nil {
+			return err
+		} else if found {
+			f.apply(&entry)
+		}
+	}
+	f.last = markOf(f.history.log, &last)
+	f.last.lacks = true
+	f.has = f.last.place
+	f.helpless.Store(0)
+	return f.loaded()
+}
+
+// offeredSnapshots are the snapshots that Raft gets to see: to begin with, see history.begins.
+// Once it runs, it lists them only to send the first to a follower. That must not have writes
+// that are lost, nor lack any. And the log must go on from it, or else the follower needs the
+// next one at once: the same again.
+type offeredSnapshots struct {
+	hraft.SnapshotStore
+	fsm *fsm
+}
+
+func (s offeredSnapshots) List() ([]*hraft.SnapshotMeta, error) {
+	if s.fsm.history.begun.Load() {
+		return s.fsm.history.offered()
+	}
+	return s.fsm.history.begin, nil
+}
+
+// Create lets the state machine know the last entry of the snapshot, which can be a barrier, and
+// which members of the group Raft writes into it. If the leader sends one that is of no use, it must
+// not even come into the store: that keeps only three.
+func (s offeredSnapshots) Create(version hraft.SnapshotVersion, index, term uint64, group hraft.Configuration, groupIndex uint64, trans hraft.Transport) (hraft.SnapshotSink, error) {
+	if err := s.fsm.history.takes(index); err != nil {
+		if errors.Is(err, errNoWayOn) {
+			s.fsm.isStuck()
+		}
+		return nil, err
+	}
+	sink, err := s.SnapshotStore.Create(version, index, term, group, groupIndex, trans)
+	if err != nil {
+		return nil, err
+	}
+	return endingSink{sink, place{index, term}, members{group, groupIndex}}, nil
+}
+
+type endingSink struct {
+	hraft.SnapshotSink
+	end     place
+	members members
+}
+
+func (s offeredSnapshots) Open(id string) (*hraft.SnapshotMeta, io.ReadCloser, error) {
+	meta, source, err := s.SnapshotStore.Open(id)
+	if err != nil && s.fsm.history.begun.Load() {
+		s.fsm.isStuck()
+	}
+	return meta, source, err
+}
+
+// baseLoop takes a snapshot if the node has none that is of use, but needs one. That is so
+// after a crash if the last one has writes that are lost, or if the log lacks writes that the
+// store has. It is also so if an earlier version made the store, because nothing says then
+// whether the log ever had all rows.
+func (d *DB) baseLoop() {
+	var again <-chan time.Time
+	var pause time.Duration
+	for {
+		select {
+		case <-d.stopCh:
+			return
+		case <-d.settled:
+			pause = 100 * time.Millisecond
+		case <-again:
+			pause = min(2*pause, time.Minute)
+		}
+		again = nil
+		if complete, err := d.fsm.history.complete(); err == nil && complete {
+			continue
+		}
+		if err := d.newBase(); err != nil { // for instance because no command came yet
+			again = time.After(pause)
+		}
+	}
+}
+
+// newBase makes the history complete. An error means that it cannot do so yet.
+func (d *DB) newBase() error {
+	command := func() error {
+		if !d.IsLeader() {
+			return nil // they come from the leader
+		}
+		if err := d.canPropose(); err != nil {
+			return err
+		}
+		return applyResult(d.raft.Apply(nil, d.cfg.applyTimeout()))
+	}
+	return d.fsm.newBase(command, func() error { return d.raft.Snapshot().Error() })
+}
+
+func (f *fsm) newBase(command, snapshot func() error) error {
+	offered, err := f.history.offered()
+	if err != nil {
+		return err
+	}
+	if len(offered) == 0 {
+		// A snapshot ends with a command, and Raft wants that to come after the last change of the
+		// members, too. So the leader writes one without effect: others may not come for long.
+		if err := command(); err != nil {
+			return err
+		}
+		if newest, err := f.history.newest(); err != nil {
+			return err
+		} else if !f.isAfter(newest) {
+			return errors.New("raft: no command has come since the last snapshot")
+		}
+		if err := snapshot(); err != nil {
+			return err
+		}
+	}
+	return f.history.trim()
+}
+
+// trim takes entries from the log that do not lead to all rows, so that nobody begins with them.
+func (h *history) trim() error {
+	first, err1 := h.logs.FirstIndex()
+	last, err2 := h.logs.LastIndex()
+	least := h.least.Load()
+	if err := errors.Join(err1, err2); err != nil || least == 0 || first > 1 {
+		return err
+	}
+	if last <= least {
+		return errors.New("raft: the log does not go on yet")
+	}
+	return h.logs.DeleteRange(first, least)
+}
+
+// isAfter says whether a snapshot would come after another one now, and have all rows.
+func (f *fsm) isAfter(old hraft.SnapshotMeta) bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.inDoubt() || f.seen.index < max(f.last.index, f.history.least.Load()) || !f.seen.after(place{old.Index, old.Term}) {
+		return false
+	}
+	fits, err := f.history.fits(hraft.SnapshotMeta{Index: f.seen.index, Term: f.seen.term})
+	return err == nil && fits // otherwise Persist would refuse it
+}
+
+// waitForBase waits until a new member of the group gets all rows from this leader.
+func (d *DB) waitForBase(timeout time.Duration) error {
+	if timeout <= 0 {
+		timeout = d.cfg.applyTimeout()
+	}
+	for until := time.Now().Add(timeout); ; time.Sleep(20 * time.Millisecond) {
+		if complete, err := d.fsm.history.complete(); err != nil || complete {
+			return err
+		}
+		if !d.IsLeader() {
+			return ErrNotLeader
+		}
+		if time.Now().After(until) {
+			return fmt.Errorf("raft: a new voter needs a snapshot, which this node did not finish in %s", timeout)
+		}
+		select {
+		case d.settled <- struct{}{}: // so that the loop does not pause
+		default:
+		}
+	}
+}

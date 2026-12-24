@@ -10,14 +10,20 @@ import (
 )
 
 // transport is a network transport that remembers what the followers have, and whose
-// pipelines do not get stuck.
+// pipelines do not get stuck. Followers can also tell the leader that they need rows.
 type transport struct {
 	*hraft.NetworkTransport
 	logs          hraft.LogStore // of this node
 	commitTimeout time.Duration
+	begins        func()      // runs when Raft has begun, but before it takes anything from the others
+	needsRows     func() bool // says whether this node needs rows: see fsm.asksForRows
+	asked         func(rowsRequest)
+	gave          rowsGiven
+	corrects      func(*hraft.AppendEntriesRequest) *hraft.AppendEntriesRequest // see history.corrects
 
 	mu        sync.Mutex
 	followers map[hraft.ServerID]follower
+	heard     map[hraft.ServerID]heard
 	given     uint64 // the last term that this node was asked to lead
 
 	heartbeats sync.RWMutex // held for reading while Raft handles one
@@ -25,10 +31,29 @@ type transport struct {
 
 // follower is what a follower last told the leader of a term.
 type follower struct {
-	term  uint64
-	has   uint64 // the last log entry that it confirmed
-	fails bool   // it did not answer, or refused, or needs a snapshot
-	away  bool   // it did not answer at some time in this term
+	term    uint64
+	has     uint64 // the last log entry that it confirmed
+	refused uint64 // the last one that it did not have, if it has taken nothing since
+	fails   bool   // it did not answer, or refused, or needs a snapshot
+	away    bool   // it did not answer at some time in this term
+}
+
+// heard is what a follower said in its last answer to a heartbeat.
+type heard struct {
+	term      uint64 // of the leader
+	needsRows bool
+	lastLog   uint64 // the end of its log, or its last snapshot
+	refused   uint64 // see follower
+}
+
+func (t *transport) lastHeard(id hraft.ServerID) heard {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	said := t.heard[id]
+	if f := t.followers[id]; f.term == said.term {
+		said.refused = f.refused
+	}
+	return said
 }
 
 func (t *transport) follower(id hraft.ServerID) follower {
@@ -43,8 +68,11 @@ func (t *transport) setFollower(id hraft.ServerID, f follower) {
 	if t.followers == nil {
 		t.followers = make(map[hraft.ServerID]follower)
 	}
-	if old := t.followers[id]; old.away && old.term == f.term {
-		f.away = true
+	if old := t.followers[id]; old.term == f.term {
+		f.away = f.away || old.away
+		if f.fails && f.refused == 0 {
+			f.refused = old.refused
+		}
 	}
 	t.followers[id] = f
 }
@@ -68,17 +96,47 @@ func (t *transport) answered(id hraft.ServerID, req *hraft.AppendEntriesRequest,
 	if ok && f.has == 0 {
 		return // a heartbeat: it does not say what the follower has
 	}
+	if err == nil && !ok {
+		f.refused = req.PrevLogEntry
+	}
 	t.setFollower(id, f)
 }
 
 // SetHeartbeatHandler lets Close know which heartbeats Raft still handles. It does so on the
 // goroutine of their connection, for which its shutdown does not wait.
+//
+// If this node needs rows, it says so in the answers. Raft itself never says NoRetryBackoff
+// together with Success, and a leader of an earlier version does not look at that.
+//
+// NewRaft calls this after it has loaded a snapshot, and before it starts anything.
 func (t *transport) SetHeartbeatHandler(handle func(hraft.RPC)) {
+	if t.begins != nil {
+		t.begins()
+	}
 	t.NetworkTransport.SetHeartbeatHandler(func(rpc hraft.RPC) {
 		t.heartbeats.RLock()
 		defer t.heartbeats.RUnlock()
+		if t.needsRows == nil || !t.needsRows() {
+			handle(rpc)
+			return
+		}
+		answer, given := rpc.RespChan, make(chan hraft.RPCResponse, 1)
+		rpc.RespChan = given
 		handle(rpc)
+		select {
+		case r := <-given:
+			if resp, ok := r.Response.(*hraft.AppendEntriesResponse); ok && resp.Success {
+				resp.NoRetryBackoff = true
+			}
+			answer <- r
+		default: // Raft has shut down
+		}
 	})
+}
+
+// isHeartbeat says whether a request is only there to say that the leader still leads.
+func isHeartbeat(req *hraft.AppendEntriesRequest) bool {
+	return req.PrevLogEntry == 0 && req.LeaderCommitIndex == 0 && len(req.Entries) == 0
 }
 
 // Close comes after the shutdown of Raft, which takes no heartbeat any more. It waits for the
@@ -91,8 +149,27 @@ func (t *transport) Close() error {
 }
 
 func (t *transport) AppendEntries(id hraft.ServerID, target hraft.ServerAddress, req *hraft.AppendEntriesRequest, resp *hraft.AppendEntriesResponse) error {
-	err := t.NetworkTransport.AppendEntries(id, target, req, resp)
-	t.answered(id, req, resp, err)
+	sent, after := time.Now(), t.gave.after(id, t.corrects(req))
+	err := t.NetworkTransport.AppendEntries(id, target, after, resp)
+	if err == nil && !resp.Success && resp.Term <= req.Term {
+		t.gave.refused(id, after)
+	}
+	if err == nil && resp.Success && isHeartbeat(req) {
+		now := heard{term: req.Term, needsRows: resp.NoRetryBackoff, lastLog: resp.LastLog}
+		resp.NoRetryBackoff = false
+		t.mu.Lock()
+		if t.heard == nil {
+			t.heard = make(map[hraft.ServerID]heard)
+		}
+		before := t.heard[id]
+		t.heard[id] = now
+		t.mu.Unlock()
+		// A follower that says so only once has found a way on, for instance with the next entries.
+		if now.needsRows && before.needsRows && before.term == now.term && t.asked != nil {
+			t.asked(rowsRequest{id, target, req, resp.LastLog, sent})
+		}
+	}
+	t.answered(id, after, resp, err)
 	return err
 }
 
@@ -117,7 +194,7 @@ func (t *transport) AppendEntriesPipeline(id hraft.ServerID, target hraft.Server
 	if err != nil {
 		return nil, err
 	}
-	out := &pipeline{AppendPipeline: p, logs: t.logs, near: t.commitTimeout / 4, responses: make(chan hraft.AppendFuture), closed: make(chan struct{})}
+	out := &pipeline{AppendPipeline: p, logs: t.logs, corrects: t.corrects, near: t.commitTimeout / 4, responses: make(chan hraft.AppendFuture), closed: make(chan struct{})}
 	go out.pass(p.Consumer(), func(f hraft.AppendFuture) { t.answered(id, f.Request(), f.Response(), f.Error()) })
 	return out, nil
 }
@@ -136,6 +213,7 @@ func (t *transport) AppendEntriesPipeline(id hraft.ServerID, target hraft.Server
 type pipeline struct {
 	hraft.AppendPipeline
 	logs      hraft.LogStore
+	corrects  func(*hraft.AppendEntriesRequest) *hraft.AppendEntriesRequest
 	near      time.Duration // a follower that takes no longer than this to answer is near
 	responses chan hraft.AppendFuture
 	closed    chan struct{}
@@ -164,6 +242,7 @@ const (
 // so then this one is the last. But the follower must be near: the clients can write again,
 // and to one that is far away a pipeline can send twice as much.
 func (p *pipeline) AppendEntries(req *hraft.AppendEntriesRequest, resp *hraft.AppendEntriesResponse) (hraft.AppendFuture, error) {
+	req = p.corrects(req)
 	if n := len(req.Entries); n >= fullRequest && p.sent > 0 && p.answered.Load() == p.sent && time.Duration(p.took.Load()) <= p.near {
 		if last, err := p.logs.LastIndex(); err == nil && last > req.Entries[n-1].Index+farBehind {
 			p.last.Store(req)

@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"io/fs"
 	"maps"
 	"math/rand/v2"
 	"net"
@@ -39,11 +40,14 @@ const (
 )
 
 type testServer struct {
-	t     testing.TB
-	id    string
-	dir   string
-	addrs map[string]string
-	disk  *vfs.MemFS // for the log, if not in dir
+	t        testing.TB
+	id       string
+	dir      string
+	addrs    map[string]string
+	joins    bool       // the leader of a group adds it
+	trailing uint64     // how many entries stay in the log after a snapshot, if not 0
+	disk     *vfs.MemFS // for the log, if not in dir
+
 	store *pebble.DB
 	log   interface {
 		Raw() *pebbledb.DB
@@ -184,11 +188,18 @@ func (s *testServer) start(between func()) {
 		midway = func() {}
 	}
 	raft, err := Open(context.Background(), Config{
-		Path: filepath.Join(s.dir, "raft"), SelfID: s.id, BindAddr: s.addrs[s.id], StreamLayer: s.line, PeerAddrs: s.addrs, Bootstrap: true,
+		Path: filepath.Join(s.dir, "raft"), SelfID: s.id, BindAddr: s.addrs[s.id], StreamLayer: s.line, PeerAddrs: s.addrs, Bootstrap: !s.joins,
 		CommittedApplier: steps{s.store, midway}, HeartbeatMS: 200, ElectionMS: 200, LeaderLeaseMS: 150, CommitMS: 5, LogOutput: said{s},
 	}, s.store.Raw(), s.log.Raw())
 	if err != nil {
 		s.t.Fatal(err)
+	}
+	if s.trailing > 0 {
+		cfg := raft.raft.ReloadableConfig()
+		cfg.TrailingLogs = s.trailing
+		if err := raft.raft.ReloadConfig(cfg); err != nil {
+			s.t.Fatal(err)
+		}
 	}
 	s.raft = raft
 	s.store.AttachReplicator(raft)
@@ -200,6 +211,7 @@ func (s *testServer) stop() {
 	if err := errors.Join(s.raft.Close(), s.log.Close(), s.store.Close()); err != nil {
 		s.t.Fatal(err)
 	}
+	s.raft = nil
 }
 
 // crash stops the server, and leaves it the copies in dir. A vote waits for the disk, which
@@ -251,7 +263,11 @@ func (s *testServer) copyFiles(files, to string) {
 		s.voted = s.vote()
 		err = errors.Join(err, s.log.Raw().Checkpoint(to, pebbledb.WithFlushedWAL()))
 	default:
-		err = errors.Join(err, os.CopyFS(to, os.DirFS(filepath.Join(s.dir, files))))
+		copied := fs.ErrNotExist
+		for try := 0; try < 10 && errors.Is(copied, fs.ErrNotExist); try++ { // a snapshot can get its name meanwhile
+			copied = errors.Join(os.RemoveAll(to), os.CopyFS(to, os.DirFS(filepath.Join(s.dir, files))))
+		}
+		err = errors.Join(err, copied)
 	}
 	if err != nil {
 		s.t.Fatal(err)
@@ -371,6 +387,21 @@ func checkTestRows(t testing.TB, what string, all map[string]uint64) {
 	}
 }
 
+// snapshotIsNewer says whether the last snapshot has more than the store, before a start.
+func (s *testServer) snapshotIsNewer() bool {
+	s.t.Helper()
+	m, err1 := readMark(s.store.Raw())
+	snaps, err2 := newSnapshotStore(filepath.Join(s.dir, filesOfSnapshots))
+	if err := errors.Join(err1, err2); err != nil {
+		s.t.Fatal(err)
+	}
+	all, err := snaps.List()
+	if err != nil {
+		s.t.Fatal(err)
+	}
+	return len(all) > 0 && all[0].Index > m.index
+}
+
 // lastWrite returns 0 also if the store does not have all its rows.
 func (s *testServer) lastWrite() uint64 {
 	raw, err := s.store.Get([]byte(testRows + "last"))
@@ -401,7 +432,7 @@ func (s *testServer) takeSnapshot() {
 
 // TestKilledServer kills a server without other voters again and again. It must go on with
 // every write that its store or its log still has, and never show an older state, not even
-// while it starts.
+// while it starts. It takes snapshots by itself, too, if its log has lost something.
 func TestKilledServer(t *testing.T) {
 	for _, seed := range random.Seeds(8) {
 		t.Run(fmt.Sprint(seed), func(t *testing.T) {
@@ -411,11 +442,12 @@ func TestKilledServer(t *testing.T) {
 			var stored, last uint64 // up to which write the store and the server are
 			for life := range 12 {
 				what := fmt.Sprintf("life %d", life)
-				started, watched := make(chan struct{}), make(chan uint64)
+				started, watched, loads := make(chan struct{}), make(chan uint64), false
 				s.start(func() {
 					if got := s.lastWrite(); got != stored {
 						t.Fatalf("%s: the store has %d writes, want %d", what, got, stored)
 					}
+					loads = s.snapshotIsNewer()
 					go func() {
 						least := stored
 						for {
@@ -431,13 +463,23 @@ func TestKilledServer(t *testing.T) {
 				})
 				err := waitUntil(func() error { return s.raft.Barrier(time.Second) })
 				close(started)
-				if least := <-watched; err != nil || least < stored {
+				if least := <-watched; err != nil || least < stored && !(loads && least == 0) {
 					t.Fatalf("%s: a server with %d writes went back to %d while it started (%v)", what, stored, least, err)
 				}
 				got := s.contents()
 				checkTestRows(t, what, got)
 				if got["last"] != last || t.Failed() {
 					t.Fatalf("%s: %d writes, want %d", what, got["last"], last)
+				}
+				if rng.IntN(4) > 0 { // otherwise a snapshot comes at any time, or never
+					if err := waitUntil(func() error {
+						if complete, err := s.raft.fsm.history.complete(); err != nil || !complete {
+							return errors.Join(errors.New("nobody could get all rows from it"), err)
+						}
+						return nil
+					}); err != nil {
+						t.Fatalf("%s: %v", what, err)
+					}
 				}
 
 				killed, first := t.TempDir(), last
@@ -719,7 +761,8 @@ func TestLongEndIsLost(t *testing.T) {
 // lost, and it may have to lead them right after that. Half of the clusters keep only the
 // end of the log after a snapshot, so a voter that was away gets the snapshot of another one.
 // A voter whose store has lost writes, and begins again, can be killed once more before it is
-// done. Somebody reads all the stores all the time.
+// done. If a snapshot has lost writes, and the log before it is gone, then a voter needs the rows
+// of another one. Somebody reads all the stores all the time.
 func TestKilledVoters(t *testing.T) {
 	var again atomic.Int32
 	t.Cleanup(func() {
@@ -733,21 +776,13 @@ func TestKilledVoters(t *testing.T) {
 			rng := rand.New(rand.NewPCG(seed, 3))
 			addrs := freeAddrs(t, 3)
 			all := make([]*testServer, len(addrs))
-			short := seed%2 == 1
-			start := func(s *testServer) {
-				t.Helper()
-				s.start(nil)
-				if short {
-					cfg := s.raft.raft.ReloadableConfig()
-					cfg.TrailingLogs = 100 // more than a crash takes: Raft relies on that
-					if err := s.raft.raft.ReloadConfig(cfg); err != nil {
-						t.Fatal(err)
-					}
-				}
+			trailing := uint64(0)
+			if seed%2 == 1 {
+				trailing = 100 // more than a crash takes: Raft relies on that
 			}
 			for i := range all {
-				all[i] = &testServer{t: t, id: fmt.Sprintf("n%d", i), dir: t.TempDir(), addrs: addrs}
-				start(all[i])
+				all[i] = &testServer{t: t, id: fmt.Sprintf("n%d", i), dir: t.TempDir(), addrs: addrs, trailing: trailing}
+				all[i].start(nil)
 			}
 			defer func() {
 				for _, s := range all {
@@ -776,6 +811,11 @@ func TestKilledVoters(t *testing.T) {
 					}
 					return err
 				}); err != nil {
+					for _, s := range all {
+						if s.raft != nil {
+							t.Log(s.state())
+						}
+					}
 					t.Fatalf("%s: write %d: %v", what, n, err)
 				}
 			}
@@ -823,10 +863,6 @@ func TestKilledVoters(t *testing.T) {
 				}
 				slices.Sort(logs)
 				snapshot := first + 1 + rng.Uint64N(2*writes) // if there are so many
-				if short {
-					// Without the log before it, a snapshot must not have writes that the logs lose.
-					snapshot = first + 1 + rng.Uint64N(writes-60)
-				}
 				for n < first+writes {
 					write(what)
 					for _, m := range moments[n] {
@@ -860,9 +896,7 @@ func TestKilledVoters(t *testing.T) {
 				}
 				if sure = logs[1]; len(killed) == 1 && rng.IntN(2) == 0 {
 					more := 1 + rng.IntN(20) // the others go on
-					if short {
-						more += 100
-					}
+					more += int(trailing)
 					for range more {
 						write(what)
 					}
@@ -900,7 +934,7 @@ func TestKilledVoters(t *testing.T) {
 							files <- dir
 						}
 					}
-					start(s)
+					s.start(nil)
 				}
 				for _, s := range all {
 					s.read(what, least[s])
@@ -911,7 +945,7 @@ func TestKilledVoters(t *testing.T) {
 						case dir := <-caught[s]:
 							s.crash(dir)
 							s.midway = nil
-							start(s)
+							s.start(nil)
 							s.read(what+", killed again", least[s])
 							again.Add(1)
 							t.Logf("%s: %s is killed again, while its store began again", what, s.id)

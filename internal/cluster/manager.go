@@ -415,6 +415,7 @@ func (m *Manager) openShard(shard *Shard, shards int) error {
 		ApplyWindow:                   m.cfg.ApplyWindow,
 		WriteStats:                    m.cfg.WriteStats,
 		Path:                          raftDir,
+		Group:                         fmt.Sprintf("shard %d", shardID),
 		SelfID:                        m.cfg.SelfID,
 		BindAddr:                      m.cfg.MuxAddr,
 		Bootstrap:                     bootstrap,

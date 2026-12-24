@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"sync"
 
 	pebbledb "github.com/cockroachdb/pebble"
 	codec "github.com/hashicorp/go-msgpack/v2/codec"
@@ -19,14 +20,77 @@ import (
 // hraft.Log structs — same encoding hashicorp/raft-boltdb uses, so the
 // on-disk shape is unsurprising.
 //
-// The raft engine never interleaves LogStore writers with itself, so
-// no internal locking is needed; multi-write atomicity uses Pebble
-// batches.
+// The raft engine never interleaves the writers of the end of the log
+// with each other, so appending needs no order of its own; multi-write
+// atomicity uses Pebble batches.
 type logStore struct {
 	stats  *writestats.Recorder
 	pebble *pebbledb.DB
 	write  *pebbledb.WriteOptions
 	cut    func() // runs after the log has lost its end
+
+	// The log can lose its beginning while it gets a new end. begins decides whether it may, and
+	// does not want to see less or more than what the log has then. mu also guards the list of
+	// the lost snapshots: see history.losesBeginning.
+	mu     sync.Mutex
+	begins func(b *pebbledb.Batch, upTo uint64) (bool, error)
+}
+
+// raftLogs is the log as Raft sees it. It notices when a follower cannot take the entries of the
+// leader, because they belong where its log has a gap, or before its log. And it lets a follower go
+// on after its last snapshot, also if the log begins after that, or strays: see fsm.strays.
+type raftLogs struct {
+	*logStore
+	fsm     *fsm
+	follows func() bool // says whether what Raft does now comes from another node
+}
+
+func (l raftLogs) GetLog(index uint64, out *hraft.Log) error {
+	if snapshot := l.fsm.strays(); snapshot != nil && snapshot.Index == index && l.follows() {
+		*out = hraft.Log{Index: index, Term: snapshot.Term, Type: hraft.LogNoop}
+		return nil
+	}
+	err := l.logStore.GetLog(index, out)
+	if !errors.Is(err, hraft.ErrLogNotFound) || !l.follows() {
+		return err
+	}
+	last, err2 := l.LastIndex()
+	if latest := l.fsm.history.latest.Load(); latest != nil {
+		if latest.index == index && index > 0 {
+			// The log begins after the last snapshot. Raft does not look there, and the leader would
+			// send the same one again and again.
+			*out = hraft.Log{Index: index, Term: latest.term, Type: hraft.LogNoop}
+			return nil
+		}
+		last = max(last, latest.index)
+	}
+	if err2 == nil && index < last {
+		l.fsm.isStuck()
+	}
+	return err
+}
+
+func (l raftLogs) StoreLogs(logs []*hraft.Log) error {
+	if err := l.logStore.StoreLogs(logs); err != nil || len(logs) == 0 {
+		return err
+	}
+	l.fsm.goesOn(logs[0].Index)
+	return nil
+}
+
+func (l raftLogs) DeleteRange(min, max uint64) error {
+	snapshot := l.fsm.strays()
+	if snapshot == nil || min != snapshot.Index+1 {
+		return l.logStore.DeleteRange(min, max)
+	}
+	// Raft makes room for what the leader has after its snapshot. Nothing before that is right.
+	if err := l.fsm.history.replacedBy(*snapshot); err != nil {
+		return err
+	}
+	if l.cut != nil {
+		l.cut() // Raft can have passed on some of these entries
+	}
+	return nil
 }
 
 var (
@@ -134,6 +198,28 @@ func (s *logStore) GetLog(index uint64, log *hraft.Log) error {
 	return decodeLog(val, log)
 }
 
+// hasAll says whether the log has every entry from one up to another.
+func (s *logStore) hasAll(from, to uint64) (bool, error) {
+	if from > to {
+		return true, nil
+	}
+	iter, err := s.pebble.NewIter(&pebbledb.IterOptions{LowerBound: logKey(from), UpperBound: logKeyPrefixEnd})
+	if err != nil {
+		return false, err
+	}
+	defer iter.Close()
+	for ok := iter.First(); ok; ok = iter.Next() {
+		if index, ok := indexFromKey(iter.Key()); !ok || index != from {
+			return false, iter.Error()
+		}
+		if from == to {
+			return true, iter.Error()
+		}
+		from++
+	}
+	return false, iter.Error()
+}
+
 func (s *logStore) StoreLog(log *hraft.Log) error {
 	enc, err := encodeLog(log)
 	if err != nil {
@@ -142,6 +228,8 @@ func (s *logStore) StoreLog(log *hraft.Log) error {
 	if s.stats != nil {
 		defer s.stats.Since(writestats.WAL, s.stats.Start())
 	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	return s.pebble.Set(logKey(log.Index), enc, s.options(log))
 }
 
@@ -191,7 +279,28 @@ func (s *logStore) StoreLogs(logs []*hraft.Log) error {
 	if s.stats != nil {
 		defer s.stats.Since(writestats.WAL, s.stats.Start())
 	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	return b.Commit(s.options(logs...))
+}
+
+// discard takes the whole log away, and changes what fill says with it. It waits for the disk.
+func (s *logStore) discard(fill func(*pebbledb.Batch) error) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	b := s.pebble.NewBatch()
+	defer b.Close()
+	if err := errors.Join(b.DeleteRange(logKeyPrefix, logKeyPrefixEnd, nil), fill(b)); err != nil {
+		return err
+	}
+	return b.Commit(pebbledb.Sync)
+}
+
+// locked calls a function while the log changes neither its beginning nor its end.
+func (s *logStore) locked(do func() error) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return do()
 }
 
 func (s *logStore) DeleteRange(min, max uint64) error {
@@ -209,15 +318,29 @@ func (s *logStore) DeleteRange(min, max uint64) error {
 			break
 		}
 	}
-	last, err := s.LastIndex()
-	if err != nil {
-		return err
-	}
-	if err := s.pebble.DeleteRange(logKey(min), endNext, s.write); err != nil {
-		return err
-	}
-	if s.cut != nil && max >= last {
+	last, err := s.deleteRange(logKey(min), endNext, max)
+	if err == nil && s.cut != nil && last > 0 && max >= last {
 		s.cut()
 	}
-	return nil
+	return err
+}
+
+// deleteRange returns the last index from before.
+func (s *logStore) deleteRange(from, to []byte, max uint64) (last uint64, err error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if last, err = s.LastIndex(); err != nil {
+		return 0, err
+	}
+	b := s.pebble.NewBatch()
+	defer b.Close()
+	if s.begins != nil && max < last {
+		if may, err := s.begins(b, max); err != nil || !may {
+			return last, err
+		}
+	}
+	if err := b.DeleteRange(from, to, nil); err != nil {
+		return 0, err
+	}
+	return last, b.Commit(s.write)
 }

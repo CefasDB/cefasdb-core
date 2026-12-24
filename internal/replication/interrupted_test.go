@@ -232,8 +232,7 @@ func TestCrashWhileTheStoreBeginsAgain(t *testing.T) {
 								if x.loading {
 									t.Error("the store refuses reads")
 								}
-								newest, _ := x.fsm.history.newest()
-								x.wantSettled(next >= newest.Index)
+								x.wantSettled(next >= x.fsm.history.base().Index)
 								if got, want := testContents(t, x.store), x.states()[next].rows; !maps.Equal(got, want) {
 									t.Errorf("the store has %v, want %v", got, want)
 								}

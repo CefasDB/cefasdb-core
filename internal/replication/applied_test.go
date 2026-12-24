@@ -2,6 +2,7 @@ package replication
 
 import (
 	"bytes"
+	"cmp"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -31,6 +32,7 @@ type replica struct {
 	said  bytes.Buffer
 
 	passed  uint64 // the last entry that Raft has passed on
+	label   place  // the last of them that Raft would use for a snapshot
 	batches int    // how many the store got
 	seen    int    // how many of them a reader could see come
 	loading bool
@@ -63,7 +65,7 @@ func (r *replica) ApplyCommittedBatch(repr, applied []byte) error {
 	return b.Commit(pebbledb.NoSync)
 }
 
-// testSnapshots keeps all snapshots, the newest first.
+// testSnapshots keeps all snapshots, in the order of the library: by term, then by index.
 type testSnapshots struct {
 	hraft.SnapshotStore
 	metas []*hraft.SnapshotMeta
@@ -74,11 +76,34 @@ func (s *testSnapshots) List() ([]*hraft.SnapshotMeta, error) { return s.metas, 
 
 func (s *testSnapshots) Open(id string) (*hraft.SnapshotMeta, io.ReadCloser, error) {
 	for _, meta := range s.metas {
-		if meta.ID == id {
+		if meta.ID == id && s.raw[id] != nil { // the library finds out if a file is damaged
 			return meta, io.NopCloser(bytes.NewReader(s.raw[id])), nil
 		}
 	}
 	return nil, nil, fmt.Errorf("no snapshot %s", id)
+}
+
+func (s *testSnapshots) Create(hraft.SnapshotVersion, uint64, uint64, hraft.Configuration, uint64, hraft.Transport) (hraft.SnapshotSink, error) {
+	return nil, nil
+}
+
+func (s *testSnapshots) add(meta *hraft.SnapshotMeta, raw []byte) {
+	s.metas = append([]*hraft.SnapshotMeta{meta}, s.metas...)
+	slices.SortStableFunc(s.metas, func(a, b *hraft.SnapshotMeta) int {
+		return cmp.Or(cmp.Compare(b.Term, a.Term), cmp.Compare(b.Index, a.Index))
+	})
+	s.raw[meta.ID] = raw
+}
+
+// emptiedLogs is a log that loses all its entries when somebody asks for the first.
+type emptiedLogs struct{ *logStore }
+
+func (l emptiedLogs) FirstIndex() (uint64, error) {
+	last, err := l.LastIndex()
+	if err == nil && last > 0 {
+		err = l.DeleteRange(1, last)
+	}
+	return 0, err
 }
 
 func newReplica(t *testing.T) *replica {
@@ -97,15 +122,16 @@ func (r *replica) start() bool {
 	if r.fsm.history, err = openHistory(logs, stable, snapshotStore{r.snaps}, r.store); err != nil {
 		r.t.Fatal(err)
 	}
-	logs.cut = func() { r.fsm.cuts.Add(1) }
+	logs.begins = r.fsm.losesBeginning
+	logs.cut = func() { r.fsm.lost(r.passed) }
 	goesOn, err := r.fsm.resume("n1")
 	if err != nil {
 		r.t.Fatal(err)
 	}
-	r.passed = 0
-	if newest, _ := r.fsm.history.newest(); newest.ID != "" {
-		if r.passed = newest.Index; !goesOn {
-			_, source, err := r.fsm.history.snaps.Open(newest.ID)
+	r.passed, r.label = 0, place{}
+	if base := r.fsm.history.base(); base.ID != "" {
+		if r.passed, r.label = base.Index, (place{base.Index, base.Term}); !goesOn {
+			_, source, err := r.fsm.history.snaps.Open(base.ID)
 			if err == nil {
 				err = r.fsm.Restore(source)
 			}
@@ -114,6 +140,7 @@ func (r *replica) start() bool {
 			}
 		}
 	}
+	r.fsm.history.begun.Store(true)
 	return goesOn
 }
 
@@ -150,6 +177,9 @@ func (r *replica) commit(to uint64) {
 		if err := r.logs.GetLog(r.passed, &entry); err != nil {
 			r.t.Fatalf("entry %d: %v", r.passed, err)
 		}
+		if entry.Type == hraft.LogCommand || entry.Type == hraft.LogBarrier {
+			r.label = placeOf(&entry)
+		}
 		if entry.Type == hraft.LogCommand {
 			if err, _ := r.fsm.Apply(&entry).(error); err != nil {
 				r.t.Fatalf("entry %d: %v", r.passed, err)
@@ -166,8 +196,8 @@ func (r *replica) crash(last uint64) {
 	}
 }
 
-// snapshot keeps the store as a snapshot that ends with an entry. It returns all snapshots.
-func (r *replica) snapshot(index, term uint64) *testSnapshots {
+// snapshot keeps the store as a snapshot that ends with an entry.
+func (r *replica) snapshot(index, term uint64) *hraft.SnapshotMeta {
 	r.t.Helper()
 	snap := r.store.NewSnapshot()
 	defer snap.Close()
@@ -178,10 +208,9 @@ func (r *replica) snapshot(index, term uint64) *testSnapshots {
 	if bytes.Contains(raw.Bytes(), storage.AppliedKey) {
 		r.t.Error("the snapshot has the mark of this store")
 	}
-	meta := &hraft.SnapshotMeta{Version: hraft.SnapshotVersionMax, ID: fmt.Sprint(index), Index: index, Term: term}
-	r.snaps.metas = append([]*hraft.SnapshotMeta{meta}, r.snaps.metas...)
-	r.snaps.raw[meta.ID] = raw.Bytes()
-	return r.snaps
+	meta := &hraft.SnapshotMeta{Version: hraft.SnapshotVersionMax, ID: fmt.Sprintf("%d-%d", term, index), Index: index, Term: term}
+	r.snaps.add(meta, raw.Bytes())
+	return meta
 }
 
 // want fails if the store is not what these entries of the log make, after some rows that
@@ -238,10 +267,64 @@ func (r *replica) wantSettled(want bool) {
 func (r *replica) wantDoubt(want bool) {
 	r.t.Helper()
 	r.wantSettled(!want)
-	_, err := r.fsm.Snapshot()
-	if refused := err != nil; refused != want {
+	if err := r.persists(); (err != nil) != want {
 		r.t.Errorf("snapshot: %v", err)
 	}
+}
+
+// persists says whether Raft can have a snapshot now. It is not kept.
+func (r *replica) persists() error { return r.persistsWith(members{}) }
+
+func (r *replica) persistsWith(m members) error {
+	snapshot, err := r.fsm.Snapshot()
+	if err != nil {
+		return err
+	}
+	defer snapshot.Release()
+	latest := r.fsm.history.latest.Load()
+	defer r.fsm.history.latest.Store(latest)
+	return snapshot.Persist(endingSink{new(droppedSink), r.label, m})
+}
+
+type droppedSink struct {
+	bytes.Buffer
+	hraft.SnapshotSink
+}
+
+func (s *droppedSink) Write(p []byte) (int, error) { return s.Buffer.Write(p) }
+func (*droppedSink) ID() string                    { return "dropped" }
+func (*droppedSink) Close() error                  { return nil }
+func (*droppedSink) Cancel() error                 { return nil }
+
+// wantNeedsRows fails if the store does not wait for the rows of another node.
+func (r *replica) wantNeedsRows() {
+	r.t.Helper()
+	r.wantSaid("rows of another voter")
+	if !r.fsm.needsRows() || !r.loading {
+		r.t.Errorf("the store asks for rows: %v, and refuses reads: %v", r.fsm.needsRows(), r.loading)
+	}
+	r.wantDoubt(true)
+	if m, err := readMark(r.store); err != nil || !m.lacks {
+		r.t.Errorf("the store has the mark %+v (%v), which does not say that it lacks rows", m, err)
+	}
+	r.said.Reset()
+	r.settle(r.lastIndex())
+	r.wantSaid("") // once is enough
+}
+
+// gets installs a snapshot of the leader, as Raft does.
+func (r *replica) gets(from *replica, index, term uint64) error {
+	r.t.Helper()
+	meta := from.snapshot(index, term)
+	r.snaps.add(meta, from.snaps.raw[meta.ID])
+	_, source, err := r.fsm.history.snaps.Open(meta.ID)
+	if err == nil {
+		err = r.fsm.Restore(source)
+	}
+	if err == nil {
+		r.passed, r.label = index, place{index, term}
+	}
+	return err
 }
 
 func (r *replica) wantSaid(want string) {
@@ -252,8 +335,12 @@ func (r *replica) wantSaid(want string) {
 }
 
 func configurationOf(voters ...hraft.ServerID) hraft.Configuration {
-	servers := []hraft.Server{{Suffrage: hraft.Nonvoter, ID: "reader", Address: "reader"}}
+	var servers []hraft.Server
 	for _, id := range voters {
+		if id == "reader" {
+			servers = append(servers, hraft.Server{Suffrage: hraft.Nonvoter, ID: id, Address: "reader"})
+			continue
+		}
 		servers = append(servers, hraft.Server{Suffrage: hraft.Voter, ID: id, Address: hraft.ServerAddress(id)})
 	}
 	return hraft.Configuration{Servers: servers}
@@ -334,7 +421,9 @@ func TestStoreFollowsItsLog(t *testing.T) {
 		r.start()
 		r.writes(1, 10, 1, 0)
 		r.commit(5)
-		r.snaps = tenWrites(t).snapshot(8, 1) // of all ten, which shows where the store comes from
+		ten := tenWrites(t)
+		ten.snapshot(8, 1) // of all ten, which shows where the store comes from
+		r.snaps = ten.snaps
 		r.batches = 0
 		if r.start() {
 			t.Error("the store lacks writes")
@@ -404,25 +493,51 @@ func TestStoreFollowsItsLog(t *testing.T) {
 		r.writes(1, 10, 1, 0)
 		r.commit(10)
 		r.crash(6)
-		before := testContents(t, r.store)
+		other := newReplica(t) // it has the row, too, and did not crash
+		if err := other.store.Set([]byte(testRows+"before"), binary.BigEndian.AppendUint64(nil, 7), nil); err != nil {
+			t.Fatal(err)
+		}
+		other.start()
+		other.writes(1, 6, 1, 0)
+		other.writes(7, 9, 2, 100)
+		other.commit(9)
 		r.start()
-		r.writes(7, 8, 2, 100)
-		r.batches = 0
-		r.commit(8)
-		r.want(2, before, 7, 8) // no snapshot has the row, so the store must stay
-		r.wantSaid("can differ")
+		r.writes(7, 9, 2, 100)
+		r.settle(8)
+		r.wantNeedsRows() // no snapshot has the row, and the log does not, either
+		r.said.Reset()
+		if err, _ := r.fsm.Apply(r.command(9, 2, 109)).(error); !errors.Is(err, errNeedsRows) {
+			t.Errorf("the next entry: %v", err)
+		}
+		r.wantSaid("") // it says that once
+		r.start()
+		if !r.loading {
+			t.Error("after another start, a reader sees a store that lacks rows")
+		}
+		r.settle(9)
+		r.wantNeedsRows()
+		if err := r.gets(other, 9, 2); err != nil {
+			t.Fatal(err)
+		}
+		if got, want := testContents(t, r.store), testContents(t, other.store); !maps.Equal(got, want) || r.loading {
+			t.Errorf("the store has %v, and refuses reads: %v; want %v", got, r.loading, want)
+		}
+		r.settle(9)
 		r.wantDoubt(false)
 
-		had := testContents(t, r.store)
-		r.crash(7)
+		// What the snapshot had is not in the log. So the log does not lead to it from the older one.
+		if least := r.fsm.history.least.Load(); least != 9 {
+			t.Errorf("the log is of use from entry %d, want 9", least)
+		}
+		r.writes(10, 12, 2, 100)
+		r.commit(12)
+		r.crash(10)
+		r.writes(11, 12, 3, 200)
+		had := testContents(t, other.store)
+		r.batches = 0
 		r.start()
-		r.noop(8, 3)
-		r.settle(8)
-		r.want(0, had, 1, 0) // the same without a command
-		r.wantSaid("can differ")
-		r.writes(9, 9, 3, 100)
-		r.commit(9)
-		r.want(1, had, 9, 9)
+		r.commit(12)
+		r.want(3, had, 10, 12)
 		r.wantDoubt(false)
 	})
 	t.Run("a store that gets such rows from a snapshot", func(t *testing.T) {
@@ -446,11 +561,8 @@ func TestStoreFollowsItsLog(t *testing.T) {
 		r.crash(6)
 		r.start()
 		r.writes(7, 10, 2, 100)
-		before := testContents(t, r.store)
-		r.batches = 0
-		r.commit(10)
-		r.want(1, before, 10, 10)
-		r.wantSaid("can differ")
+		r.settle(10)
+		r.wantNeedsRows()
 	})
 	t.Run("the lost end comes again", func(t *testing.T) {
 		r := lostEnd(t)
@@ -569,6 +681,8 @@ func TestStoreFollowsItsLog(t *testing.T) {
 		r.commit(2)
 		want("another log", 301, 302)
 		r.writes(3, 8, 1, 300)
+		r.commit(4)
+		r.snapshot(4, 1)
 		r.commit(8)
 		want("more of it", 303, 304, 305, 306, 307, 308)
 		r.crash(5)
@@ -745,11 +859,14 @@ func TestStoreFollowsItsLog(t *testing.T) {
 		r.crash(6)
 		r.batches = 0
 		r.start()
-		r.passed = 6 // Raft trusts the snapshot of 9, but the test wants to see the next entry
 		r.writes(7, 8, 2, 100)
-		r.commit(8)
+		r.settle(9)
 		before := map[string]uint64{"only/1": 1, "only/2": 2, "only/3": 3, "row/1": 1, "row/2": 2, "row/3": 3}
 		r.want(4, before, 4, 8)
+		r.wantDoubt(true) // Raft trusts the snapshot of 9, and will not pass on that entry
+		r.writes(9, 10, 2, 100)
+		r.commit(10)
+		r.want(2, before, 4, 10)
 		r.wantDoubt(false)
 	})
 	t.Run("a snapshot from long before the log", func(t *testing.T) {
@@ -767,12 +884,19 @@ func TestStoreFollowsItsLog(t *testing.T) {
 		r.crash(6)
 		r.start()
 		r.writes(7, 10, 2, 100)
-		before := testContents(t, r.store)
-		r.batches = 0
-		r.commit(10)
-		r.want(1, before, 10, 10)
-		r.wantSaid("can differ")
-		r.wantDoubt(false)
+		r.settle(10)
+		r.wantNeedsRows()
+
+		// The log gets the end that the store has, after all.
+		if err := r.logs.DeleteRange(7, 10); err != nil {
+			t.Fatal(err)
+		}
+		r.writes(7, 12, 1, 0)
+		r.settle(12)
+		if got := testContents(t, r.store); got["only/12"] != 12 || got["only/107"] != 0 || r.loading {
+			t.Errorf("the store has %v, and refuses reads: %v", got, r.loading)
+		}
+		r.wantSettled(true)
 	})
 	t.Run("the log begins after an entry without writes", func(t *testing.T) {
 		r := tenWrites(t)
@@ -895,19 +1019,81 @@ func TestStoreFollowsItsLog(t *testing.T) {
 		r.want(3, nil, 1, 13)
 		r.wantDoubt(false)
 	})
+	t.Run("the log loses only the last of the entries that wait", func(t *testing.T) {
+		r := tenWrites(t)
+		r.writes(11, 12, 1, 0)
+		waiting := []*hraft.Log{r.command(11, 1, 11), r.command(12, 1, 12)}
+		r.passed = 12
+		if err := r.logs.DeleteRange(12, 12); err != nil {
+			t.Fatal(err)
+		}
+		for _, entry := range waiting {
+			if err, _ := r.fsm.Apply(entry).(error); err != nil {
+				t.Fatal(err)
+			}
+		}
+		r.want(1, nil, 1, 11)
+		r.wantSettled(false)
+		r.writes(12, 13, 2, 100)
+		r.commit(13)
+		r.want(2, nil, 1, 13)
+		r.wantDoubt(false)
+	})
+	t.Run("the log loses all entries just when the store is compared with it", func(t *testing.T) {
+		r := tenWrites(t)
+		r.noop(11, 1)
+		if err := r.store.Delete(storage.AppliedKey, nil); err != nil { // an earlier version made it
+			t.Fatal(err)
+		}
+		r.start()
+		r.commit(5)
+		r.fsm.history.logs = emptiedLogs{r.logs}
+		r.settle(11)
+		r.wantSettled(false)
+		if !r.loading || r.fsm.needsRows() {
+			t.Errorf("the store refuses reads: %v, and asks for rows: %v", r.loading, r.fsm.needsRows())
+		}
+		r.fsm.history.logs = r.logs
+		r.writes(1, 11, 2, 100)
+		r.settle(11)
+		r.want(r.batches, nil, 1, 11)
+		r.wantSettled(true)
+	})
+	t.Run("the log loses all entries just when another term proves that some are lost", func(t *testing.T) {
+		r := tenWrites(t)
+		r.noop(11, 2)
+		r.fsm.lost(10)
+		before := testContents(t, r.store)
+		r.fsm.history.logs = emptiedLogs{r.logs}
+		r.batches = 0
+		r.settle(11)
+		r.wantSettled(false)
+		if got := testContents(t, r.store); !maps.Equal(got, before) || r.batches > 0 || r.loading {
+			t.Errorf("the store has %v after %d batches, and refuses reads: %v; want %v", got, r.batches, r.loading, before)
+		}
+	})
+	t.Run("a snapshot of the leader that is broken", func(t *testing.T) {
+		from, r := leaderWith(t, 30, 3), tenWrites(t)
+		meta := from.snapshot(30, 3)
+		raw := from.snaps.raw[meta.ID]
+		if err := r.fsm.Restore(openSnapshot{io.NopCloser(bytes.NewReader(raw[:len(raw)*2/3])), meta}); err == nil {
+			t.Error("the store has the snapshot")
+		}
+		if !r.loading {
+			t.Error("a reader sees a part of the snapshot")
+		}
+		r.writes(11, 12, 1, 0) // Raft goes on as if there had been none
+		r.commit(12)
+		r.want(12, nil, 1, 12)
+		r.wantDoubt(false)
+	})
 	t.Run("a snapshot from another node", func(t *testing.T) {
 		from := newReplica(t)
 		from.start()
 		from.writes(1, 30, 3, 200)
 		from.commit(30)
-		from.snapshot(30, 3)
 		r := tenWrites(t)
-		r.snaps.metas, r.snaps.raw = from.snaps.metas, from.snaps.raw
-		_, source, err := r.fsm.history.snaps.Open("30")
-		if err == nil {
-			err = r.fsm.Restore(source)
-		}
-		if err != nil {
+		if err := r.gets(from, 30, 3); err != nil {
 			t.Fatal(err)
 		}
 		if !r.start() {
@@ -955,6 +1141,7 @@ func TestStoreFollowsItsLog(t *testing.T) {
 		keeps  bool
 	}{
 		"the only voter":                          {voters: []hraft.ServerID{"n1"}, in: "log", keeps: true},
+		"the only voter, and a reader":            {voters: []hraft.ServerID{"n1", "reader"}, in: "log"},
 		"the only voter, by its snapshot":         {voters: []hraft.ServerID{"n1"}, in: "snapshot", keeps: true},
 		"one of two voters":                       {voters: []hraft.ServerID{"n1", "n2"}, in: "log"},
 		"one of two voters, by its snapshot":      {voters: []hraft.ServerID{"n2", "n1"}, in: "snapshot"},
@@ -1075,8 +1262,8 @@ func TestHistoryIsOnTheDisk(t *testing.T) {
 	id := r.fsm.history.log
 	forget()
 	r.start()
-	if got := r.fsm.history.log; got != id || !r.fsm.history.whole {
-		t.Errorf("the log has the ID %x (whole: %v), want %x", got, r.fsm.history.whole, id)
+	if got, least := r.fsm.history.log, r.fsm.history.least.Load(); got != id || least != 0 {
+		t.Errorf("the log has the ID %x, and is of use from entry %d, want %x and all of it", got, least, id)
 	}
 
 	if err := r.logs.StoreLog(&hraft.Log{Index: 1, Term: 1, Type: hraft.LogConfiguration, Data: hraft.EncodeConfiguration(configurationOf("n1"))}); err != nil {
@@ -1093,5 +1280,9 @@ func TestHistoryIsOnTheDisk(t *testing.T) {
 	forget()
 	if got, err := readMark(r.store); err != nil || got != want || got.index != 6 {
 		t.Errorf("the store has the mark %+v (%v), want %+v", got, err, want)
+	}
+	r.start()
+	if least := r.fsm.history.least.Load(); least != 7 {
+		t.Errorf("the log is of use from entry %d, want 7", least)
 	}
 }

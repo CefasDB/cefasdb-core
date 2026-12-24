@@ -40,6 +40,8 @@ type Config struct {
 	// AttachPebble below — the storage layer owns it.
 	Path string
 
+	// Group is what messages for the operator call this group, if the node has several.
+	Group     string
 	SelfID    string
 	BindAddr  string
 	Bootstrap bool
@@ -165,10 +167,13 @@ type DB struct {
 	payloadEncoder *raftPayloadEncoder
 
 	leaderCh chan bool
+	opened   chan struct{} // closed once raft is there
 	stopCh   chan struct{}
 
-	doubt    chan struct{} // the log has lost its end: see settleLoop
-	settling sync.WaitGroup
+	settling sync.WaitGroup // settleLoop, which must end before Raft
+	basing   sync.WaitGroup // baseLoop, which can wait for Raft
+	settled  chan struct{}  // see baseLoop
+	sent     rowsSent
 
 	// Apply coalescer: Replicate submits to applyCh; one loop pops
 	// requests, merges concurrent ones into a single pebble.Batch,
@@ -237,8 +242,9 @@ func Open(ctx context.Context, cfg Config, pdb *pebbledb.DB, raftStores ...*pebb
 		cfg:            cfg,
 		payloadEncoder: payloadEncoder,
 		leaderCh:       make(chan bool, 8),
+		opened:         make(chan struct{}),
 		stopCh:         make(chan struct{}),
-		doubt:          make(chan struct{}, 1),
+		settled:        make(chan struct{}, 1),
 		applyCh:        make(chan *applyReq, raftApplyChanBuf),
 		applyStopped:   make(chan struct{}),
 	}
@@ -258,19 +264,21 @@ func Open(ctx context.Context, cfg Config, pdb *pebbledb.DB, raftStores ...*pebb
 	}
 	d.fsm = newFSM(pdb, cfg.CommittedApplier)
 	d.fsm.out = asWriter(logOutput)
+	if cfg.Group != "" {
+		d.fsm.group = cfg.Group + ": "
+	}
 	d.snapshotStore = snaps
 	if d.fsm.history, err = openHistory(logs, stable, snaps, pdb); err != nil {
 		return nil, fmt.Errorf("raft log: %w", err)
 	}
-	logs.cut = func() {
-		d.fsm.cuts.Add(1)
-		select {
-		case d.doubt <- struct{}{}:
-		default:
-		}
+	logs.begins = d.fsm.losesBeginning
+	logs.cut = func() { // on the goroutine that passes on the entries
+		<-d.opened
+		d.fsm.lost(d.raft.AppliedIndex())
 	}
 
-	t := &transport{logs: logs, commitTimeout: cfg.commitTimeout()}
+	t := &transport{logs: logs, commitTimeout: cfg.commitTimeout(), needsRows: d.fsm.asksForRows, asked: d.askedForRows, corrects: d.fsm.history.corrects,
+		begins: func() { d.fsm.history.begun.Store(true) }}
 	if cfg.StreamLayer != nil {
 		// Multi-Raft: a shared MuxAcceptor provided this shard's
 		// StreamLayer. NewNetworkTransport drives raft's wire
@@ -322,15 +330,17 @@ func Open(ctx context.Context, cfg Config, pdb *pebbledb.DB, raftStores ...*pebb
 	if rcfg.NoSnapshotRestoreOnStart, err = d.fsm.resume(rcfg.LocalID); err != nil {
 		return nil, fmt.Errorf("resume the store: %w", err)
 	}
-	r, err := hraft.NewRaft(rcfg, d.fsm, logs, stable, snaps, t)
+	r, err := hraft.NewRaft(rcfg, d.fsm, raftLogs{logs, d.fsm, d.follows}, stable, offeredSnapshots{snaps, d.fsm}, t)
 	if err != nil {
 		return nil, fmt.Errorf("NewRaft: %w", err)
 	}
 	d.raft = r
+	close(d.opened)
 
 	go d.forwardLeaderChanges()
 	go d.applyLoop()
 	d.settling.Go(d.settleLoop)
+	d.basing.Go(d.baseLoop)
 
 	_ = ctx
 	return d, nil
@@ -374,11 +384,14 @@ func (d *DB) forwardLeaderChanges() {
 func (d *DB) settleLoop() {
 	said := ""
 	for {
-		for wait := 25 * time.Millisecond; d.fsm.inDoubt(); wait = min(2*wait, time.Second) {
+		for wait := 25 * time.Millisecond; d.fsm.inDoubt() || d.fsm.misled.Load() && d.IsLeader(); wait = min(2*wait, time.Second) {
 			err := d.fsm.settleNow(max(d.raft.CommitIndex(), d.raft.AppliedIndex()))
+			if d.fsm.mustNotLead() && d.IsLeader() {
+				err = d.giveUpLead()
+			}
 			if err != nil && err.Error() != said {
 				said = err.Error()
-				fmt.Fprintf(d.fsm.out, "raft: compare the store with the log: %v\n", err)
+				d.fsm.say("compare the store with the log: %v", err)
 			}
 			select {
 			case <-d.stopCh:
@@ -387,9 +400,13 @@ func (d *DB) settleLoop() {
 			}
 		}
 		select {
+		case d.settled <- struct{}{}:
+		default:
+		}
+		select {
 		case <-d.stopCh:
 			return
-		case <-d.doubt:
+		case <-d.fsm.doubt:
 		}
 	}
 }
@@ -411,6 +428,7 @@ func (d *DB) Close() error {
 			return fmt.Errorf("raft shutdown: %w", err)
 		}
 	}
+	d.basing.Wait()
 	if closer := d.trans; closer != nil {
 		_ = closer.Close()
 	}
@@ -576,6 +594,9 @@ func (d *DB) AddVoter(id, addr string, timeout time.Duration) error {
 	if !d.IsLeader() {
 		return ErrNotLeader
 	}
+	if err := d.waitForBase(timeout); err != nil {
+		return err
+	}
 	f := d.raft.AddVoter(hraft.ServerID(id), hraft.ServerAddress(addr), 0, timeout)
 	return f.Error()
 }
@@ -602,6 +623,13 @@ const maxTransferLag = 1024
 // CanLead returns nil if a follower has told this leader that it has nearly all of the
 // log, so that it could take over now, or an ErrFollowerBehind.
 func (d *DB) CanLead(id string) error {
+	if said := d.trans.lastHeard(hraft.ServerID(id)); said.needsRows && said.term == d.Term() {
+		return fmt.Errorf("%w: %s waits for the rows of another voter", ErrFollowerBehind, id)
+	}
+	return d.confirms(id)
+}
+
+func (d *DB) confirms(id string) error {
 	f, last := d.trans.follower(hraft.ServerID(id)), d.raft.LastIndex()
 	if f.term == d.Term() && !f.fails && f.has+maxTransferLag >= last {
 		return nil
@@ -617,7 +645,7 @@ func (d *DB) Voters() (all, answer []string) {
 			continue
 		}
 		all = append(all, string(s.ID))
-		if id := string(s.ID); id == d.cfg.SelfID || d.CanLead(id) == nil {
+		if id := string(s.ID); id == d.cfg.SelfID || d.confirms(id) == nil {
 			answer = append(answer, id)
 		}
 	}
@@ -700,7 +728,11 @@ func (d *DB) Barrier(timeout time.Duration) error {
 		}
 		// The store may have to change even if no command follows. A barrier does not reach it.
 		d.fsm.lead(d.raft.LastIndex())
-		return applyResult(d.raft.Apply(nil, timeout))
+		err := applyResult(d.raft.Apply(nil, timeout))
+		if errors.Is(err, errNeedsRows) {
+			return fmt.Errorf("%w: %w", ErrNotLeader, err) // soon: see giveUpLead
+		}
+		return err
 	}
 	return mapApplyError(d.raft.Barrier(timeout).Error())
 }

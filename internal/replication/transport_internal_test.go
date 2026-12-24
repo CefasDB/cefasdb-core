@@ -1,13 +1,18 @@
 package replication
 
 import (
+	"errors"
 	"io"
+	"reflect"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	hraft "github.com/hashicorp/raft"
 )
+
+// asItIs is for a node whose last snapshot is right.
+func asItIs(req *hraft.AppendEntriesRequest) *hraft.AppendEntriesRequest { return req }
 
 func openTCP(t *testing.T) *hraft.NetworkTransport {
 	t.Helper()
@@ -41,6 +46,150 @@ func TestCloseWaitsForAHeartbeat(t *testing.T) {
 	}
 }
 
+// TestFollowerAsksForRows: the answer to a heartbeat says that a follower needs rows, and Raft on
+// neither side sees that.
+func TestFollowerAsksForRows(t *testing.T) {
+	needs := false
+	answers := hraft.AppendEntriesResponse{Term: 3, LastLog: 20, Success: true}
+	events := make(chan string, 20)
+	follower := &transport{NetworkTransport: openTCP(t), needsRows: func() bool { return needs }, begins: func() { events <- "begins" }}
+	follower.SetHeartbeatHandler(func(rpc hraft.RPC) {
+		defer func() { events <- "heartbeat" }()
+		if answers.Term == 0 { // Raft has shut down
+			return
+		}
+		resp := answers
+		rpc.Respond(&resp, nil)
+	})
+	var asked []rowsRequest
+	tcp, err := hraft.NewTCPTransport("127.0.0.1:0", nil, 3, 300*time.Millisecond, io.Discard)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tcp.Close()
+	leader := &transport{NetworkTransport: tcp, corrects: asItIs, asked: func(r rowsRequest) { asked = append(asked, r) }}
+	send := func(req hraft.AppendEntriesRequest) (hraft.AppendEntriesResponse, error) {
+		var resp hraft.AppendEntriesResponse
+		req.RPCHeader = hraft.RPCHeader{Addr: []byte("leader")}
+		err := leader.AppendEntries("n2", follower.LocalAddr(), &req, &resp)
+		return resp, err
+	}
+	// The leader acts on the second request in a row: the first can be about to settle.
+	for i, step := range []struct{ needs, asks bool }{{false, false}, {true, false}, {true, true}, {true, true}, {false, false}, {true, false}, {false, false}} {
+		needs, asked = step.needs, nil
+		before := time.Now()
+		if resp, err := send(hraft.AppendEntriesRequest{Term: 3}); err != nil || !reflect.DeepEqual(resp, answers) {
+			t.Errorf("answer %d: Raft gets %+v (%v), want %+v", i, resp, err, answers)
+		}
+		if got := leader.lastHeard("n2"); got != (heard{term: 3, needsRows: needs, lastLog: 20}) {
+			t.Errorf("answer %d: the leader heard %+v", i, got)
+		}
+		switch {
+		case !step.asks && len(asked) > 0:
+			t.Errorf("answer %d: the leader is asked for rows: %+v", i, asked)
+		case step.asks && (len(asked) != 1 || asked[0].from != "n2" || asked[0].addr != follower.LocalAddr() || asked[0].lastLog != 20 ||
+			asked[0].heartbeat.Term != 3 || asked[0].sent.Before(before)):
+			t.Errorf("answer %d: the leader is asked for rows: %+v", i, asked)
+		}
+	}
+	needs, asked = true, nil
+	for _, term := range []uint64{3, 4, 4} { // the first one was for another leader
+		answers.Term = term
+		if _, err := send(hraft.AppendEntriesRequest{Term: term}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if len(asked) != 1 || asked[0].heartbeat.Term != 4 {
+		t.Errorf("a new leader is asked for rows: %+v", asked)
+	}
+	if got := leader.lastHeard("n3"); got != (heard{}) {
+		t.Errorf("the leader heard %+v from a node that said nothing", got)
+	}
+
+	asked = nil
+	answers = hraft.AppendEntriesResponse{Term: 5, LastLog: 20} // it knows a newer leader
+	if resp, err := send(hraft.AppendEntriesRequest{Term: 4}); err != nil || !reflect.DeepEqual(resp, answers) || len(asked) > 0 {
+		t.Errorf("Raft gets the answer %+v (%v), and the leader is asked for rows: %v", resp, err, asked)
+	}
+	answers = hraft.AppendEntriesResponse{}
+	if _, err := send(hraft.AppendEntriesRequest{Term: 4}); err == nil || len(asked) > 0 {
+		t.Errorf("a node that has shut down answers (%v), and asks for rows: %v", err, asked)
+	}
+	if got := <-events; got != "begins" {
+		t.Errorf("the first event is %q", got)
+	}
+
+	// With entries, the same answer means something else.
+	go func() {
+		for rpc := range follower.Consumer() {
+			rpc.Respond(&hraft.AppendEntriesResponse{Term: 3, NoRetryBackoff: true, LastLog: 7}, nil)
+		}
+	}()
+	leader.gave.note("n2", rowsAt{3, place{5, 3}})
+	for i, prev := range []uint64{4, 3} {
+		resp, err := send(hraft.AppendEntriesRequest{Term: 3, PrevLogEntry: prev, PrevLogTerm: 2, LeaderCommitIndex: 9})
+		if err != nil || !resp.NoRetryBackoff || len(asked) > 0 {
+			t.Errorf("Raft gets the answer %+v (%v), and the leader is asked for rows: %v", resp, err, asked)
+		}
+		if got, want := leader.follower("n2").refused, []uint64{5, 3}[i]; got != want {
+			t.Errorf("the follower refused entry %d, want %d: it was asked for the one where its rows end first", got, want)
+		}
+	}
+	if len(leader.gave.to) > 0 {
+		t.Error("the follower refused what comes after its rows, and the leader still relies on them")
+	}
+	if f := leader.follower("n2"); !f.fails || f.has != 3 {
+		t.Errorf("the leader takes the follower for %+v", f)
+	}
+}
+
+// TestRefusedEntries: a leader remembers how far it has gone back in its log for a follower, until that
+// takes some entries.
+func TestRefusedEntries(t *testing.T) {
+	follower := openTCP(t)
+	leader := &transport{NetworkTransport: openTCP(t), corrects: asItIs}
+	var answer error
+	resp := hraft.AppendEntriesResponse{Term: 3, LastLog: 20}
+	follower.SetHeartbeatHandler(func(rpc hraft.RPC) {
+		rpc.Respond(&hraft.AppendEntriesResponse{Term: 3, LastLog: 20, Success: true}, nil)
+	})
+	go func() {
+		for rpc := range follower.Consumer() {
+			given := resp
+			rpc.Respond(&given, answer)
+		}
+	}()
+	for i, step := range []struct {
+		term, prev uint64
+		takes      bool
+		fails      error
+		want       uint64
+	}{
+		{3, 0, true, nil, 0}, // a heartbeat
+		{3, 9, false, nil, 9},
+		{3, 8, false, nil, 8},
+		{3, 0, true, nil, 8},
+		{3, 7, false, errors.New("no answer"), 8},
+		{3, 7, true, nil, 0},
+		{3, 6, false, errors.New("no answer"), 0},
+		{4, 5, false, nil, 0}, // it has not heard of this follower in the new term
+		{4, 0, true, nil, 5},
+		{5, 0, true, nil, 0},
+	} {
+		resp.Success, answer = step.takes, step.fails
+		req := hraft.AppendEntriesRequest{RPCHeader: hraft.RPCHeader{Addr: []byte("leader")}, Term: step.term, PrevLogEntry: step.prev}
+		if step.prev > 0 {
+			req.LeaderCommitIndex = 1
+		}
+		if err := leader.AppendEntries("n2", follower.LocalAddr(), &req, new(hraft.AppendEntriesResponse)); (err != nil) != (step.fails != nil) {
+			t.Fatalf("step %d: %v", i, err)
+		}
+		if got := leader.lastHeard("n2").refused; got != step.want {
+			t.Errorf("step %d: the follower has refused entry %d, want %d", i, got, step.want)
+		}
+	}
+}
+
 // TestPipelineWithoutAReader sends on after raft stopped reading the responses, as
 // happens when a follower refuses entries.
 func TestPipelineWithoutAReader(t *testing.T) {
@@ -50,7 +199,7 @@ func TestPipelineWithoutAReader(t *testing.T) {
 			rpc.Respond(&hraft.AppendEntriesResponse{Success: false}, nil)
 		}
 	}()
-	p, err := (&transport{NetworkTransport: leader}).AppendEntriesPipeline("follower", follower.LocalAddr())
+	p, err := (&transport{NetworkTransport: leader, corrects: asItIs}).AppendEntriesPipeline("follower", follower.LocalAddr())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -114,6 +263,41 @@ func (fakeAnswer) Response() *hraft.AppendEntriesResponse {
 	return &hraft.AppendEntriesResponse{Term: 1, Success: true}
 }
 
+// TestFollowersGetTheRightTerm: Raft may take the term of the entry before a request from a snapshot
+// with lost writes. See history.corrects.
+func TestFollowersGetTheRightTerm(t *testing.T) {
+	follower, got := openTCP(t), make(chan uint64, 1)
+	go func() {
+		for rpc := range follower.Consumer() {
+			got <- rpc.Command.(*hraft.AppendEntriesRequest).PrevLogTerm
+			rpc.Respond(&hraft.AppendEntriesResponse{Term: 9, Success: true}, nil)
+		}
+	}()
+	leader := &transport{NetworkTransport: openTCP(t), logs: hraft.NewInmemStore(), corrects: func(req *hraft.AppendEntriesRequest) *hraft.AppendEntriesRequest {
+		right := *req
+		right.PrevLogTerm = 8
+		return &right
+	}}
+	req := &hraft.AppendEntriesRequest{RPCHeader: hraft.RPCHeader{Addr: []byte("leader")}, Term: 9, PrevLogEntry: 5, PrevLogTerm: 3, Entries: []*hraft.Log{{Index: 6, Term: 9}}}
+	if err := leader.AppendEntries("n2", follower.LocalAddr(), req, new(hraft.AppendEntriesResponse)); err != nil {
+		t.Fatal(err)
+	}
+	if term := <-got; term != 8 {
+		t.Errorf("the follower gets term %d", term)
+	}
+	p, err := leader.AppendEntriesPipeline("n2", follower.LocalAddr())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+	if _, err := p.AppendEntries(req, new(hraft.AppendEntriesResponse)); err != nil {
+		t.Fatal(err)
+	}
+	if term := <-got; term != 8 {
+		t.Errorf("the follower gets term %d in a pipeline", term)
+	}
+}
+
 // TestPipelineThatIsTooSlow: raft leaves a pipeline after an answer without success. It gets
 // one for the first request that the follower would have got earlier without the pipeline.
 func TestPipelineThatIsTooSlow(t *testing.T) {
@@ -123,7 +307,7 @@ func TestPipelineThatIsTooSlow(t *testing.T) {
 		t.Fatal(err)
 	}
 	inner, took := fakePipeline{make(chan hraft.AppendFuture)}, time.Duration(0)
-	p := &pipeline{AppendPipeline: inner, logs: logs, near: time.Minute, responses: make(chan hraft.AppendFuture), closed: make(chan struct{})}
+	p := &pipeline{AppendPipeline: inner, logs: logs, corrects: asItIs, near: time.Minute, responses: make(chan hraft.AppendFuture), closed: make(chan struct{})}
 	defer p.Close()
 	noted := 0
 	go p.pass(inner.answers, func(f hraft.AppendFuture) {
