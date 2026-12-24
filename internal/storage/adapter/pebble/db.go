@@ -312,7 +312,11 @@ func (d *DB) AttachStreamRetentionResolver(fn func(table string) int64) {
 // onto this DB. After this call every Set / Delete / CommitBatch flows
 // through r.Replicate instead of the local coalescer. Reads stay local.
 // Must be called before any concurrent writes are in flight.
-func (d *DB) AttachReplicator(r Replicator) { d.repl = r }
+func (d *DB) AttachReplicator(r Replicator) {
+	d.stopRetentionLoop() // it runs since Open, and asks r who leads
+	d.repl = r
+	d.startRetentionLoop()
+}
 
 // RejectWrites flips this handle into drain mode. New caller-facing
 // writes fail fast, while ApplyCommittedBatch continues to accept

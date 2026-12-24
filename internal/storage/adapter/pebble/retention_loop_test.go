@@ -113,6 +113,38 @@ func TestRetentionLoopShutdownIsClean(t *testing.T) {
 	}
 }
 
+// TestReplicatorComesWhileTheLoopRuns: the loop starts with the store, and Raft comes later. From
+// then on the loop must leave the cleanup to the leader. It is the race detector that checks how
+// the loop hears of it.
+func TestReplicatorComesWhileTheLoopRuns(t *testing.T) {
+	db := openChangeLogTestDBWithOptions(t, Options{
+		ChangeLogMode:   ChangeLogModeStreamsOnly,
+		StreamRetention: StreamRetentionOptions{Retention: time.Millisecond, Interval: time.Millisecond},
+	})
+	time.Sleep(5 * time.Millisecond)
+	raft := lead(db, 1)
+	raft.follows.Store(true)
+	td := streamTestTable()
+	b := db.Batch()
+	defer b.Close()
+	change := newChangeRecord(td, ChangePut, types.Item{"id": streamS("old")}, nil, types.Item{"id": streamS("old")})
+	change.UnixNano = time.Now().Add(-time.Second).UnixNano()
+	if _, err := db.appendChangeRecord(b, change); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.ApplyCommittedBatch(b.Repr(), nil); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(20 * time.Millisecond)
+	if _, ok, err := db.loadStreamRetentionState(td.Name); ok || err != nil {
+		t.Errorf("a follower removes entries by itself, error %v", err)
+	}
+	raft.follows.Store(false)
+	if err := waitForRetentionState(db, td.Name, 2*time.Second); err != nil {
+		t.Error(err)
+	}
+}
+
 func TestTrackStreamTableDedupes(t *testing.T) {
 	db := openChangeLogTestDBWithOptions(t, Options{
 		StreamRetention: StreamRetentionOptions{Interval: -1},
