@@ -316,7 +316,8 @@ func Open(ctx context.Context, cfg Config, pdb *pebbledb.DB, raftStores ...*pebb
 	rcfg.LogOutput = asWriter(logOutput)
 
 	if cfg.Bootstrap {
-		hasState, err := hraft.HasExistingState(logs, stable, snaps)
+		begun := firstTerm{stable}
+		hasState, err := hraft.HasExistingState(logs, begun, snaps)
 		if err != nil {
 			return nil, fmt.Errorf("HasExistingState: %w", err)
 		}
@@ -333,7 +334,7 @@ func Open(ctx context.Context, cfg Config, pdb *pebbledb.DB, raftStores ...*pebb
 					Address:  hraft.ServerAddress(addr),
 				})
 			}
-			if err := hraft.BootstrapCluster(rcfg, logs, stable, snaps, t, configuration); err != nil {
+			if err := hraft.BootstrapCluster(rcfg, logs, begun, snaps, t, configuration); err != nil {
 				return nil, fmt.Errorf("BootstrapCluster: %w", err)
 			}
 		}
@@ -364,6 +365,19 @@ func Open(ctx context.Context, cfg Config, pdb *pebbledb.DB, raftStores ...*pebb
 
 	_ = ctx
 	return d, nil
+}
+
+// firstTerm lets Raft create a group although the node is in term 1. hraft.BootstrapCluster writes this term, and then who the
+// members are. If a crash comes in between, Raft would take the group for one that is there, and wait for a leader who
+// knows the members.
+type firstTerm struct{ *stableStore }
+
+func (s firstTerm) GetUint64(key []byte) (uint64, error) {
+	term, err := s.stableStore.GetUint64(key)
+	if term == 1 {
+		term = 0
+	}
+	return term, err
 }
 
 func asWriter(w interface{ Write(p []byte) (int, error) }) *osFileLike {

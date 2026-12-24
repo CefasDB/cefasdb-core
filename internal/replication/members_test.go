@@ -194,3 +194,51 @@ func TestNextLeadKeepsTheMembers(t *testing.T) {
 		t.Error(s.failed)
 	}
 }
+
+// TestCrashDuringTheFirstStart: Raft creates a group with two writes, and a crash comes in between. The next start must
+// finish that, or else nobody ever leads.
+func TestCrashDuringTheFirstStart(t *testing.T) {
+	for _, voters := range []int{1, 3} {
+		t.Run(fmt.Sprintf("%d voters", voters), func(t *testing.T) {
+			t.Parallel()
+			addrs := freeAddrs(t, voters)
+			g := &group{t: t}
+			for i := range voters {
+				s := &testServer{t: t, id: fmt.Sprintf("n%d", i), dir: t.TempDir(), addrs: addrs}
+				s.start(func() { // what the first start has left
+					logs, stable := newRaftStores(s.log.Raw(), true)
+					_, err := openHistory(logs, stable, &testSnapshots{}, s.store.Raw())
+					if err := errors.Join(err, stable.SetUint64([]byte("CurrentTerm"), 1)); err != nil {
+						t.Fatal(err)
+					}
+				})
+				defer s.stop()
+				g.all = append(g.all, s)
+			}
+			g.write(3, g.all...)
+			g.same("after the first start")
+			for _, s := range g.all {
+				if got := len(s.voters()); got != voters {
+					t.Errorf("%s knows %d voters", s.id, got)
+				}
+			}
+		})
+	}
+}
+
+// TestNoSecondGroup: a node has heard of a leader, but it does not have an entry of the group yet. It must not create a
+// group of its own.
+func TestNoSecondGroup(t *testing.T) {
+	t.Parallel()
+	s := &testServer{t: t, id: "n0", dir: t.TempDir(), addrs: freeAddrs(t, 1)}
+	s.start(func() {
+		_, stable := newRaftStores(s.log.Raw(), true)
+		if err := stable.SetUint64([]byte("CurrentTerm"), 2); err != nil {
+			t.Fatal(err)
+		}
+	})
+	defer s.stop()
+	if last := s.raft.raft.LastIndex(); last > 0 || len(s.voters()) > 0 {
+		t.Errorf("the node has created a group of %v, and has entry %d", s.voters(), last)
+	}
+}
