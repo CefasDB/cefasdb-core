@@ -56,6 +56,7 @@ func (c *replicatedCluster) lead(t *testing.T, shard uint32, want *multiRaftServ
 
 func (c *replicatedCluster) createTable(t *testing.T, td *cefaspb.TableDescriptor) {
 	t.Helper()
+	c.lead(t, 0, c.nodes[0]) // on a busy computer another one can have been faster
 	if _, err := c.nodes[0].server.CreateTable(context.Background(), &cefaspb.CreateTableRequest{Descriptor_: td}); err != nil {
 		t.Fatal(err)
 	}
