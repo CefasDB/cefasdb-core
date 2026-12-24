@@ -508,7 +508,7 @@ func TestEachPartAgain(t *testing.T) {
 		var mu sync.Mutex
 		read, start := map[uint32]int{}, time.Now()
 		err := m.EachPart(ctx, parallel, func(_ context.Context, sh *Shard, _ pebble.Part) error {
-			if sh.ID == 1 && time.Since(start) < 2*m.routeWait {
+			if sh.ID == 1 && time.Since(start) < 5*time.Second {
 				return pebble.ErrLoading
 			}
 			mu.Lock()

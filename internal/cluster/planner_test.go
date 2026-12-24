@@ -19,6 +19,7 @@ import (
 	"github.com/CefasDb/cefasdb/internal/spatial"
 	"github.com/CefasDb/cefasdb/internal/storage"
 	pebble "github.com/CefasDb/cefasdb/internal/storage/adapter/pebble"
+	"github.com/CefasDb/cefasdb/internal/testutil/ports"
 	"github.com/CefasDb/cefasdb/internal/testutil/wait"
 	"github.com/CefasDb/cefasdb/pkg/types"
 )
@@ -645,7 +646,7 @@ func TestApplyPlacementPreparesSplitWithRaft(t *testing.T) {
 	if testing.Short() {
 		t.Skip("short")
 	}
-	addr := pickPort(t)
+	addr := ports.Free(t)
 	mgr, err := cluster.Open(context.Background(), cluster.Config{
 		Root:          t.TempDir(),
 		Shards:        1,

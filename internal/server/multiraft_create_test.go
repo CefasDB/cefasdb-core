@@ -22,6 +22,7 @@ import (
 	"github.com/CefasDb/cefasdb/internal/cluster"
 	"github.com/CefasDb/cefasdb/internal/server"
 	pebble "github.com/CefasDb/cefasdb/internal/storage/adapter/pebble"
+	"github.com/CefasDb/cefasdb/internal/testutil/ports"
 	cefaspb "github.com/CefasDb/cefasdb/pkg/protocol"
 )
 
@@ -246,9 +247,9 @@ func startMultiRaftServerNodes(t *testing.T, nodeCount, shards, replicationFacto
 	for i := 0; i < nodeCount; i++ {
 		id := fmt.Sprintf("n%d", i)
 		ids[i] = id
-		raftAddrs[id] = reserveLocalAddr(t)
-		grpcAddrs[id] = reserveLocalAddr(t)
-		httpAddrs[id] = "http://" + reserveLocalAddr(t)
+		raftAddrs[id] = ports.Free(t)
+		grpcAddrs[id] = ports.Free(t)
+		httpAddrs[id] = "http://" + ports.Free(t)
 	}
 
 	nodes := make([]*multiRaftServerNode, 0, nodeCount)
@@ -299,19 +300,6 @@ func waitShardLeader(t *testing.T, nodes []*multiRaftServerNode, shardID uint32)
 	}
 	t.Fatalf("no leader elected for shard %d", shardID)
 	return nil
-}
-
-func reserveLocalAddr(t *testing.T) string {
-	t.Helper()
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("listen: %v", err)
-	}
-	addr := ln.Addr().String()
-	if err := ln.Close(); err != nil {
-		t.Fatalf("close listener: %v", err)
-	}
-	return addr
 }
 
 func waitCatalogTable(t *testing.T, nodeID string, db *pebble.DB, table string) {

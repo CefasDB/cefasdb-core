@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"io"
 	"maps"
-	"net"
 	"reflect"
 	"slices"
 	"strings"
@@ -19,6 +18,7 @@ import (
 	craft "github.com/CefasDb/cefasdb/internal/replication"
 	"github.com/CefasDb/cefasdb/internal/storage"
 	pebble "github.com/CefasDb/cefasdb/internal/storage/adapter/pebble"
+	"github.com/CefasDb/cefasdb/internal/testutil/ports"
 	"github.com/CefasDb/cefasdb/internal/testutil/random"
 )
 
@@ -38,13 +38,7 @@ func raftConfigs(t *testing.T, count, shards, replicationFactor int) (cfgs []Con
 	t.Helper()
 	peers := make(map[string]string)
 	for i := range count {
-		l, err := net.Listen("tcp", "127.0.0.1:0")
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer l.Close()
-		peers[fmt.Sprintf("n%d", i)] = l.Addr().String()
-		_ = l.Close()
+		peers[fmt.Sprintf("n%d", i)] = ports.Free(t)
 	}
 	for i := range count {
 		cfgs = append(cfgs, Config{
@@ -55,9 +49,9 @@ func raftConfigs(t *testing.T, count, shards, replicationFactor int) (cfgs []Con
 			MuxAddr:           peers[fmt.Sprintf("n%d", i)],
 			Peers:             peers,
 			Bootstrap:         i == 0 || replicationFactor > 0,
-			HeartbeatMS:       100,
-			ElectionMS:        300,
-			LeaderLeaseMS:     100,
+			HeartbeatMS:       200,
+			ElectionMS:        400,
+			LeaderLeaseMS:     200,
 			CommitMS:          10,
 			ApplyTimeout:      2 * time.Second,
 			LogOutput:         io.Discard,

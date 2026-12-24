@@ -23,6 +23,7 @@ import (
 	hraft "github.com/hashicorp/raft"
 
 	pebble "github.com/CefasDb/cefasdb/internal/storage/adapter/pebble"
+	"github.com/CefasDb/cefasdb/internal/testutil/ports"
 	"github.com/CefasDb/cefasdb/internal/testutil/random"
 )
 
@@ -137,12 +138,7 @@ func freeAddrs(t testing.TB, n int) map[string]string {
 	t.Helper()
 	addrs := map[string]string{}
 	for i := range n {
-		l, err := net.Listen("tcp", "127.0.0.1:0")
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer l.Close()
-		addrs[fmt.Sprintf("n%d", i)] = l.Addr().String()
+		addrs[fmt.Sprintf("n%d", i)] = ports.Free(t)
 	}
 	return addrs
 }
@@ -189,7 +185,7 @@ func (s *testServer) start(between func()) {
 	}
 	raft, err := Open(context.Background(), Config{
 		Path: filepath.Join(s.dir, "raft"), SelfID: s.id, BindAddr: s.addrs[s.id], StreamLayer: s.line, PeerAddrs: s.addrs, Bootstrap: true,
-		CommittedApplier: steps{s.store, midway}, HeartbeatMS: 60, ElectionMS: 60, LeaderLeaseMS: 50, CommitMS: 5, LogOutput: said{s},
+		CommittedApplier: steps{s.store, midway}, HeartbeatMS: 200, ElectionMS: 200, LeaderLeaseMS: 150, CommitMS: 5, LogOutput: said{s},
 	}, s.store.Raw(), s.log.Raw())
 	if err != nil {
 		s.t.Fatal(err)

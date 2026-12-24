@@ -63,7 +63,7 @@ func TestTransferToANodeThatIsDown(t *testing.T) {
 	}
 	close(stop)
 	attempts.Wait()
-	if limit := 500 * time.Millisecond; slowest > limit {
+	if limit := 2 * time.Second; slowest > limit { // without the check, a write waits for a new election
 		t.Errorf("a write took %v, want at most %v", slowest, limit)
 	}
 }

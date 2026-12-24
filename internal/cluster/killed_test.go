@@ -49,6 +49,7 @@ func killed(t *testing.T, nodes, shards int, live func(c *raftNodes, die func())
 	}
 	for i := range cfgs {
 		cfgs[i].LogOutput = nil
+		cfgs[i].HeartbeatMS, cfgs[i].ElectionMS, cfgs[i].LeaderLeaseMS = 300, 500, 300 // the lead should stay where it is
 	}
 	raw, err := json.Marshal(cfgs)
 	if err != nil {
@@ -283,23 +284,45 @@ func TestKilledAfterAChangeOfTheCatalog(t *testing.T) {
 			}
 			return first
 		}
+		// asLeader repeats what only the leader of all shards can do: it can lose the lead.
+		asLeader := func(t *testing.T, c *raftNodes, what string, do func() error) {
+			t.Helper()
+			eventually(t, what, func() error {
+				if nodes > 0 {
+					c.lead(t, 0, 0, 1)
+				}
+				return do()
+			})
+		}
+		create := func(t *testing.T, c *raftNodes, cat *catalog.Catalog) {
+			t.Helper()
+			asLeader(t, c, "create the view", func() error {
+				if _, ok := cat.DerivedTable("kinds"); ok {
+					return nil
+				}
+				_, err := cat.CreateView(types.MaterializedViewDescriptor{
+					Name: "kinds", BaseTable: "events", KeySchema: types.KeySchema{PK: "kind", SK: "id"}, RefreshPolicy: types.RefreshPolicy{Mode: types.RefreshModeEager},
+				})
+				return err
+			})
+		}
 		build := func(t *testing.T, c *raftNodes, cat *catalog.Catalog, at func(string)) {
 			t.Helper()
-			table, err := cat.StartRebuild("kinds")
-			if err == nil {
+			asLeader(t, c, "build the view", func() error {
+				table, err := cat.StartRebuild("kinds")
+				if err != nil {
+					return err
+				}
 				at("begun")
-				err = c.nodes[0].EachPart(context.Background(), true, func(ctx context.Context, sh *Shard, part pebble.Part) error {
+				if err := c.nodes[0].EachPart(context.Background(), true, func(ctx context.Context, sh *Shard, part pebble.Part) error {
 					_, err := sh.Storage.Part(part).BuildDerived(ctx, table)
 					return err
-				})
-			}
-			if err == nil {
+				}); err != nil {
+					return err
+				}
 				at("built")
-				err = cat.EndRebuild(table, 0, nil)
-			}
-			if err != nil {
-				t.Fatal(err)
-			}
+				return cat.EndRebuild(table, 0, nil)
+			})
 		}
 		for _, step := range []string{"created", "begun", "built", "done", "written", "dropped"} {
 			t.Run(fmt.Sprintf("%d with Raft/%s", nodes, step), func(t *testing.T) {
@@ -321,11 +344,7 @@ func TestKilledAfterAChangeOfTheCatalog(t *testing.T) {
 					}
 					write(1)
 					c.toDisk(t)
-					if _, err := cat.CreateView(types.MaterializedViewDescriptor{
-						Name: "kinds", BaseTable: "events", KeySchema: types.KeySchema{PK: "kind", SK: "id"}, RefreshPolicy: types.RefreshPolicy{Mode: types.RefreshModeEager},
-					}); err != nil {
-						t.Fatal(err)
-					}
+					create(t, c, cat)
 					at("created")
 					build(t, c, cat, at)
 					at("done")
@@ -352,11 +371,7 @@ func TestKilledAfterAChangeOfTheCatalog(t *testing.T) {
 				case ok == (step == "dropped"):
 					t.Fatalf("there is a view: %v", ok)
 				case !ok:
-					if _, err := cat.CreateView(types.MaterializedViewDescriptor{
-						Name: "kinds", BaseTable: "events", KeySchema: types.KeySchema{PK: "kind", SK: "id"}, RefreshPolicy: types.RefreshPolicy{Mode: types.RefreshModeEager},
-					}); err != nil {
-						t.Fatal(err)
-					}
+					create(t, c, cat)
 				case (view.Built == view.Generation) != (step == "done" || step == "written"):
 					t.Errorf("the view is %+v", view.Derivation)
 				}

@@ -106,6 +106,8 @@ func TestLaneExecutor_NoLevelStarves(t *testing.T) {
 	for _, shares := range []int{1, 4} {
 		l := newLaneExecutor("test", 2, 64)
 		served := map[string]*atomic.Int64{types.DefaultServiceLevelName: {}, "named": {}}
+		const turns = 2000 // the last jobs run when nobody else waits any more, so they do not count
+		var turn atomic.Int64
 		stop := make(chan struct{})
 		var wg sync.WaitGroup
 		for name, n := range served {
@@ -118,7 +120,12 @@ func TestLaneExecutor_NoLevelStarves(t *testing.T) {
 						default:
 						}
 						if err := l.submitSL(name, shares, func() error {
-							n.Add(1)
+							switch i := turn.Add(1); {
+							case i < turns:
+								n.Add(1)
+							case i == turns:
+								close(stop)
+							}
 							time.Sleep(100 * time.Microsecond)
 							return nil
 						}); err != nil {
@@ -129,8 +136,6 @@ func TestLaneExecutor_NoLevelStarves(t *testing.T) {
 				})
 			}
 		}
-		time.Sleep(300 * time.Millisecond)
-		close(stop)
 		wg.Wait()
 		l.Close()
 		byDefault, named := float64(served[types.DefaultServiceLevelName].Load()), float64(served["named"].Load())
