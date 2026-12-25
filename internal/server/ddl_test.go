@@ -454,8 +454,16 @@ func TestViewsDuringAnUpgrade(t *testing.T) {
 	if took := time.Since(begin); took > 4*time.Second {
 		t.Errorf("the changes take %s: they wait for the leader of shard 1, but it is of an earlier version", took)
 	}
-	for until := time.Now().Add(10 * time.Second); c.nodes[1].cat.Clock() < c.nodes[0].cat.Clock() && time.Now().Before(until); {
-		time.Sleep(time.Millisecond) // nobody waits for the catalog of an earlier version
+	// Nobody waits for the catalog of an earlier version. And the reads below ask each node directly, so they do not
+	// wait for its catalog as a request over gRPC does: on a slow computer a node did not know the index yet.
+	for until := time.Now().Add(10 * time.Second); time.Now().Before(until); time.Sleep(time.Millisecond) {
+		newest := c.nodes[0].cat.Clock()
+		for _, node := range c.nodes {
+			newest = max(newest, node.cat.Clock())
+		}
+		if !slices.ContainsFunc(c.nodes, func(n *multiRaftServerNode) bool { return n.cat.Clock() < newest }) {
+			break
+		}
 	}
 	put(20, 40)
 	for _, node := range c.nodes {
