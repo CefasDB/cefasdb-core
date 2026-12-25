@@ -596,9 +596,10 @@ func main() {
 	}
 	apiSrv.Routes(mux)
 
+	requests := &bootstrapserver.Requests{}
 	srv := &http.Server{
 		Addr:              cfg.HTTP.Addr,
-		Handler:           mux,
+		Handler:           requests.HTTP(mux),
 		ReadHeaderTimeout: 5 * time.Second,
 	}
 
@@ -695,22 +696,18 @@ func main() {
 
 	ctx, cancel := context.WithTimeout(context.Background(), cfg.Lifecycle.ShutdownGracePeriod)
 	defer cancel()
-	_ = srv.Shutdown(ctx)
+	// The stores close when this function returns, and a request that reads a closed store panics. So the
+	// requests that are cancelled after the grace period get a moment to end.
+	const late = 5 * time.Second
+	if !bootstrapserver.StopHTTP(ctx, srv, requests, late) {
+		logger.Warn("shutdown: HTTP requests still run", "after", late)
+	}
 	_ = server.ShutdownPprof(ctx, pprofSrv)
 	if gsrvImpl != nil {
 		gsrvImpl.StopMVScheduler()
 	}
-	if gsrv != nil {
-		done := make(chan struct{})
-		go func() {
-			gsrv.GracefulStop()
-			close(done)
-		}()
-		select {
-		case <-done:
-		case <-ctx.Done():
-			gsrv.Stop()
-		}
+	if gsrv != nil && !bootstrapserver.StopGRPC(ctx, gsrv, late) {
+		logger.Warn("shutdown: gRPC requests still run", "after", late)
 	}
 }
 

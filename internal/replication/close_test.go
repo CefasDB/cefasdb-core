@@ -440,3 +440,25 @@ func TestLeaderLeavesTheGroup(t *testing.T) {
 	leader.stop()
 	g.write(3, rest...)
 }
+
+// TestLogAfterTheShutdown: with each lead, Raft starts a goroutine that looks at the oldest entry of the log every
+// ten seconds, and its shutdown does not wait for that one. So the log can be asked when its store is closed. It
+// must answer with an error then: Pebble panics.
+func TestLogAfterTheShutdown(t *testing.T) {
+	t.Parallel()
+	s := &testServer{t: t, id: "n0", dir: t.TempDir(), addrs: freeAddrs(t, 1)}
+	s.start(nil)
+	if err := waitUntil(func() error { return s.write(1) }); err != nil {
+		t.Fatal(err)
+	}
+	d := s.raft
+	asked := raftLogs{d.logs, d.fsm, d.is} // what Raft has
+	s.stop()
+	if first, err := asked.FirstIndex(); !errors.Is(err, errLogClosed) {
+		t.Errorf("the first entry of a closed log is %d, error %v", first, err)
+	}
+	var entry hraft.Log
+	if err := asked.GetLog(1, &entry); !errors.Is(err, errLogClosed) {
+		t.Errorf("entry 1 of a closed log: error %v", err)
+	}
+}

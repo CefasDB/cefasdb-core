@@ -111,10 +111,11 @@ crosses a shard.
 - #535 / #537 — cross-shard cascade plumbing reused for the write
   hook.
 
-## 2026-12-23 amendment (proposed): an entry stays with its base row
+## 2026-12-23 amendment (accepted 2026-12-25): an entry stays with its base row
 
 This replaces decisions 3 and 4 and the gates of phases 2 and 3 above. It turns an accepted
-decision around, so it needs its own approval.
+decision around, so it needed its own approval. The maintainer gave it on 2026-12-25, after the
+code was merged with #624.
 
 ### What was wrong
 

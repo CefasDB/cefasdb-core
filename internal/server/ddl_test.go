@@ -251,8 +251,8 @@ func TestTablesOfAnUpgrade(t *testing.T) {
 	}
 	learns := func(what string) {
 		t.Helper()
-		// A new leader asks the nodes at once, and gives them a second. If one is late, as on a slow computer, the
-		// leader asks again half a minute later.
+		// The leader of shard 0 asks the nodes every second until all have answered, and gives them a second each
+		// time. On a slow computer a node that has just started can be late many times in a row.
 		for deadline := time.Now().Add(45 * time.Second); time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
 			db := catalogStore()
 			if db.ReadBarrierCtx(ctx, time.Second) != nil { // a new leader can still have what forget took
@@ -454,8 +454,16 @@ func TestViewsDuringAnUpgrade(t *testing.T) {
 	if took := time.Since(begin); took > 4*time.Second {
 		t.Errorf("the changes take %s: they wait for the leader of shard 1, but it is of an earlier version", took)
 	}
-	for until := time.Now().Add(10 * time.Second); c.nodes[1].cat.Clock() < c.nodes[0].cat.Clock() && time.Now().Before(until); {
-		time.Sleep(time.Millisecond) // nobody waits for the catalog of an earlier version
+	// Nobody waits for the catalog of an earlier version. And the reads below ask each node directly, so they do not
+	// wait for its catalog as a request over gRPC does: on a slow computer a node did not know the index yet.
+	for until := time.Now().Add(10 * time.Second); time.Now().Before(until); time.Sleep(time.Millisecond) {
+		newest := c.nodes[0].cat.Clock()
+		for _, node := range c.nodes {
+			newest = max(newest, node.cat.Clock())
+		}
+		if !slices.ContainsFunc(c.nodes, func(n *multiRaftServerNode) bool { return n.cat.Clock() < newest }) {
+			break
+		}
 	}
 	put(20, 40)
 	for _, node := range c.nodes {
