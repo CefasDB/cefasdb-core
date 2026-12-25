@@ -769,8 +769,12 @@ func TestLongEndIsLost(t *testing.T) {
 		t.Fatalf("move the lead to %s: %v", third.id, err)
 	}
 	moved := time.Now()
-	if log, applied := third.raft.raft.LastIndex(), third.raft.raft.AppliedIndex(); log+lost/2 > applied {
-		t.Fatalf("the log of %s goes up to %d, and Raft has applied %d", third.id, log, applied)
+	// It began to lead with a log that had lost the long end: the entries in the middle of that are gone, or are
+	// some without effect that the node has put in their place. The end of the log does not show that any more,
+	// because Raft goes on after the last entry that it has applied.
+	middle, entry := third.raft.raft.AppliedIndex()-lost/2, hraft.Log{}
+	if err := newLogStore(third.log.Raw(), nil).GetLog(middle, &entry); !errors.Is(err, hraft.ErrLogNotFound) && (err != nil || entry.Type != hraft.LogNoop) {
+		t.Fatalf("%s still has entry %d of the long end, of type %v and term %d, error %v", third.id, middle, entry.Type, entry.Term, err)
 	}
 	write(all)
 	if took := time.Since(moved); took > 5*time.Second {
