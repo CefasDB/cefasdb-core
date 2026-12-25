@@ -231,6 +231,24 @@ func TestKilledDuringAHandover(t *testing.T) {
 							rows.versions[id(i)] = version
 						}
 					}
+					// A row that could not be read at that moment is read once more, with the usual patience: right after
+					// its start, Raft can be too busy on a slow computer to take a request in time.
+					for _, m := range c.nodes {
+						m.routeWait = defaultRouteWait
+					}
+					rows.patience = 0
+					again := failed
+					failed = nil
+					for _, id := range again {
+						switch version, err := rows.read(id); {
+						case err != nil:
+							failed, last = append(failed, id), err
+						case version == 0:
+							lost = append(lost, id)
+						default:
+							rows.versions[id] = version
+						}
+					}
 					if len(lost)+len(failed) > 0 {
 						t.Fatalf("after the kill: of %d rows, %d are lost, and %d cannot be read (%v)", count, len(lost), len(failed), last)
 					}

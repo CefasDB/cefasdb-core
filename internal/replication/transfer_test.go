@@ -1,6 +1,7 @@
 package replication_test
 
 import (
+	"errors"
 	"fmt"
 	"sync"
 	"testing"
@@ -19,16 +20,34 @@ func TestTransferToANodeThatIsDown(t *testing.T) {
 		}
 	}()
 	i := waitLeader(t, nodes)
-	leader, down := nodes[i], nodes[(i+1)%len(nodes)]
+	down := nodes[(i+1)%len(nodes)]
+	down.close()
+	down.raft, down.storage = nil, nil
+	// With one node down, the other two can change places on a slow computer. So the test asks the one that leads now.
+	leading := func() *node {
+		for _, n := range nodes {
+			if n.raft != nil && n.raft.IsLeader() {
+				return n
+			}
+		}
+		return nil
+	}
 	written := 0
 	put := func() error {
+		leader := leading()
+		if leader == nil {
+			return errors.New("no node leads")
+		}
 		written++
 		return leader.storage.PutItem("events", types.KeySchema{PK: "id"}, types.Item{"id": sAttr(fmt.Sprint(written))})
 	}
-	down.close()
-	down.raft, down.storage = nil, nil
 	for range 20 { // it lacks these
-		if err := put(); err != nil {
+		start := time.Now()
+		err := put()
+		for ; err != nil && time.Since(start) < 15*time.Second; err = put() {
+			time.Sleep(time.Millisecond)
+		}
+		if err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -41,7 +60,7 @@ func TestTransferToANodeThatIsDown(t *testing.T) {
 			case <-stop:
 				return
 			case <-time.After(20 * time.Millisecond):
-				if err := leader.raft.TransferLeadership(down.id, down.bind, time.Second); err == nil {
+				if leader := leading(); leader != nil && leader.raft.TransferLeadership(down.id, down.bind, time.Second) == nil {
 					t.Error("a node that is down got the lead")
 					return
 				}

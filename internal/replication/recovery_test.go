@@ -321,7 +321,12 @@ func TestLeaderWithAPartOfTheRows(t *testing.T) {
 	g.write(10, g.all...)
 	leader := g.leader(g.all...)
 	others := slices.DeleteFunc(slices.Clone(g.all), func(s *testServer) bool { return s == leader })
+	// A leader sends its rows at once to a follower that needs them. On a slow computer it had done so before the test
+	// saw that they needed them, and so before it lost a part of its own. So it sends none until then.
 	for _, s := range others {
+		if !leader.raft.sent.begin(rowsRequest{from: hraft.ServerID(s.id), sent: time.Now()}) {
+			t.Fatal("somebody has asked for rows already")
+		}
 		s.raft.LosesRowsForTest()
 	}
 	g.hearsThatTheyNeedRows(leader, others)
@@ -329,6 +334,9 @@ func TestLeaderWithAPartOfTheRows(t *testing.T) {
 	leader.raft.fsm.last = mark{}
 	leader.raft.fsm.mu.Unlock()
 	leader.raft.LosesRowsForTest()
+	for _, s := range others {
+		leader.raft.sent.end(hraft.ServerID(s.id), errNoNeed)
+	}
 	g.same("nobody writes")
 	g.write(5, g.all...)
 	g.same("in the end")

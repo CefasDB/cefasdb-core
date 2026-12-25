@@ -417,7 +417,10 @@ func TestLeaderKeepsNothingAlone(t *testing.T) {
 	g.write(10, g.all...)
 	leader := g.leader(g.all...)
 	others := slices.DeleteFunc(slices.Clone(g.all), func(s *testServer) bool { return s == leader })
-	for _, s := range others {
+	for _, s := range others { // the leader sends them none before it has lost its own: see TestLeaderWithAPartOfTheRows
+		if !leader.raft.sent.begin(rowsRequest{from: hraft.ServerID(s.id), sent: time.Now()}) {
+			t.Fatal("somebody has asked for rows already")
+		}
 		s.raft.LosesRowsForTest()
 	}
 	g.hearsThatTheyNeedRows(leader, others)
@@ -436,6 +439,9 @@ func TestLeaderKeepsNothingAlone(t *testing.T) {
 		<-hangs
 	}
 	leader.raft.LosesRowsForTest()
+	for _, s := range others {
+		leader.raft.sent.end(hraft.ServerID(s.id), errNoNeed)
+	}
 	for until := time.Now().Add(2 * time.Second); time.Now().Before(until); time.Sleep(5 * time.Millisecond) {
 		if got := leader.lastWrite(); got != 0 {
 			t.Fatalf("%s answers with write %d: %s", leader.id, got, leader.state())
