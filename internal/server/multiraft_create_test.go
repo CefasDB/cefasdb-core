@@ -176,6 +176,7 @@ func TestMultiRaftCreateTableReplicatesMetadataShard(t *testing.T) {
 	}()
 	assertRemoteDataShardsStayClosed(t, nodes)
 
+	waitHints(t, nodes)
 	leader := waitShardLeader(t, nodes, 0)
 	done := make(chan error, 1)
 	go func() {
@@ -300,6 +301,30 @@ func waitShardLeader(t *testing.T, nodes []*multiRaftServerNode, shardID uint32)
 	}
 	t.Fatalf("no leader elected for shard %d", shardID)
 	return nil
+}
+
+// waitHints waits until every shard is led by the voter that the placement hints at. The nodes move
+// the leads there after their start, and a leader refuses writes while it gives its lead away. So a
+// test that began before would get "not leader" by chance, more often on a slow computer. Leads that a
+// test moves afterwards stay where it puts them.
+func waitHints(t *testing.T, nodes []*multiRaftServerNode) {
+	t.Helper()
+	settled := func() bool {
+		for _, node := range nodes {
+			for _, sh := range node.manager.Shards() {
+				if sh.Raft == nil || !sh.State.Routable() || len(sh.Voters) < 2 || !slices.Contains(sh.Voters, sh.LeaderHint) {
+					continue
+				}
+				if leader, _ := sh.Raft.LeaderInfo(); leader != sh.LeaderHint {
+					return false
+				}
+			}
+		}
+		return true
+	}
+	for deadline := time.Now().Add(10 * time.Second); !settled() && time.Now().Before(deadline); {
+		time.Sleep(10 * time.Millisecond) // a test that needs a lead somewhere says so itself
+	}
 }
 
 func waitCatalogTable(t *testing.T, nodeID string, db *pebble.DB, table string) {

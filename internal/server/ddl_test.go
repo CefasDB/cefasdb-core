@@ -296,7 +296,7 @@ func TestTablesOfAnUpgrade(t *testing.T) {
 			}
 			got, err := node.server.DescribeTable(ctx, &cefaspb.DescribeTableRequest{Name: name})
 			for deadline := time.Now().Add(10 * time.Second); err != nil; time.Sleep(5 * time.Millisecond) {
-				if !notYet(err) || time.Now().After(deadline) {
+				if !notYet(err) && !notNow(err) || time.Now().After(deadline) { // a node that was just started can still load its rows
 					t.Fatal(err)
 				}
 				got, err = node.server.DescribeTable(ctx, &cefaspb.DescribeTableRequest{Name: name})

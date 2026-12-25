@@ -33,6 +33,7 @@ func newReplicatedCluster(t *testing.T, dataShards int) *replicatedCluster {
 			_ = node.manager.Close()
 		})
 	}
+	waitHints(t, c.nodes) // or else the nodes would move a lead once more, after the test did
 	for shard := range dataShards + 1 {
 		c.lead(t, uint32(shard), c.nodes[0])
 	}
