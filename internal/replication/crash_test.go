@@ -743,9 +743,22 @@ func TestLongEndIsLost(t *testing.T) {
 	write(two)
 	third.line.cut(false)
 	begin := time.Now()
-	onLeader(two, "move the lead", func(s *testServer) error {
-		return s.raft.raft.LeadershipTransferToServer(hraft.ServerID(third.id), hraft.ServerAddress(addrs[third.id])).Error()
-	})
+	// One attempt can end without an error and without the lead for the third: a leader that has only just
+	// begun, for instance after an election on a slow computer, sends it no entries first. The third then
+	// still has the long end, and nobody votes for it.
+	if err := waitUntil(func() error {
+		for _, s := range two {
+			if s.raft.IsLeader() {
+				_ = s.raft.raft.LeadershipTransferToServer(hraft.ServerID(third.id), hraft.ServerAddress(addrs[third.id])).Error()
+			}
+		}
+		if third.raft.raft.State() != hraft.Leader {
+			return errors.New("it does not lead yet")
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("move the lead to %s: %v", third.id, err)
+	}
 	moved := time.Now()
 	if log, applied := third.raft.raft.LastIndex(), third.raft.raft.AppliedIndex(); log+lost/2 > applied {
 		t.Fatalf("the log of %s goes up to %d, and Raft has applied %d", third.id, log, applied)
