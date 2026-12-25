@@ -474,14 +474,36 @@ func TestFastViewsFollowTheLog(t *testing.T) {
 				})
 			}
 			var fromLog, rebuilt, idsFromLog atomic.Int64
+			// Each rebuild gives a view another generation. The test counts those that it has seen for each view: what
+			// one call of refresh sees before and after it was one rebuild short once, on a slow computer.
+			var seeing sync.Mutex
+			generations := map[string]map[uint64]bool{}
+			sees := func(view string, generation uint64) {
+				seeing.Lock()
+				defer seeing.Unlock()
+				if generations[view] == nil {
+					generations[view] = map[uint64]bool{}
+				}
+				generations[view][generation] = true
+			}
+			rebuilds := func() (sum int64) {
+				seeing.Lock()
+				defer seeing.Unlock()
+				for _, seen := range generations {
+					sum += int64(len(seen)) - 1 // the first one is that of the new view
+				}
+				return sum
+			}
 			refresh := func(view string) {
 				before, _ := srv.cat.DerivedTable(view)
+				sees(view, before.Generation)
 				cursor, _ := srv.readMVCursor(view)
 				now, _ := srv.db.CurrentChangeIndex()
 				if _, err := srv.refreshFast(ctx, view); err != nil {
 					t.Error(err)
 				}
 				after, _ := srv.cat.DerivedTable(view)
+				sees(view, after.Generation)
 				switch {
 				case after.Generation > before.Generation:
 					rebuilt.Add(1)
@@ -570,9 +592,9 @@ func TestFastViewsFollowTheLog(t *testing.T) {
 				}
 				check(fmt.Sprintf("after round %d", round))
 			}
-			t.Logf("%d and %d refreshes from the log, %d rebuilds, %d trims", fromLog.Load(), idsFromLog.Load(), rebuilt.Load(), trims.Load())
+			t.Logf("%d and %d refreshes from the log, %d rebuilds, of which the calls saw %d, %d trims", fromLog.Load(), idsFromLog.Load(), rebuilds(), rebuilt.Load(), trims.Load())
 			var expected bool
-			switch owners, ids, all := fromLog.Load(), idsFromLog.Load(), rebuilt.Load(); images {
+			switch owners, ids, all := fromLog.Load(), idsFromLog.Load(), rebuilds(); images {
 			case none, off:
 				expected = owners == 0 && ids == 0
 			case types.StreamViewTypeNewAndOldImages, types.StreamViewTypeOldImage:

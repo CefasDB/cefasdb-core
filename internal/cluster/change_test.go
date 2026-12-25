@@ -107,27 +107,38 @@ func TestCloseDuringAHandover(t *testing.T) {
 				}
 				return nil
 			}
-			ended := make(chan error, 2)
+			running, waiting := make(chan error, 1), make(chan error, 1)
 			go func() {
 				_, err := m.FinalizeSplit(context.Background(), SplitFinalizeRequest{ParentShardID: 1, ChildShardID: child})
-				ended <- err
+				running <- err
 			}()
 			<-reached
+			// The other change has its plan, and waits for its turn. To make the plan it reads a store, so it must
+			// have done so before the manager closes: on a slow computer the plan came after that, and a store that
+			// is closed panics.
+			plan, err := m.PlanPlacement(placement.PlacementPlanRequest{Operation: placement.PlacementOperationSplit, ShardID: 0})
+			if err != nil {
+				t.Fatal(err)
+			}
 			go func() {
-				_, err := applySplit(m, 0)
-				ended <- err
+				_, err := m.ApplyPlacement(context.Background(), placement.PlacementApplyRequest{Plan: plan})
+				waiting <- err
 			}()
 			if err := m.Close(); err != nil {
 				t.Fatal(err)
 			}
-			for range 2 {
+			for _, change := range []struct {
+				what  string
+				ended chan error
+				may   bool // come to its end: Close waits for the change that is running, and the last step has no other
+			}{{"the change that was running", running, step == phaseCleanup}, {"the change that waited", waiting, false}} {
 				select {
-				case err := <-ended:
-					if err == nil {
-						t.Error("a change succeeds on a closed manager")
+				case err := <-change.ended:
+					if err == nil && !change.may {
+						t.Errorf("%s succeeds on a closed manager", change.what)
 					}
 				case <-time.After(10 * time.Second):
-					t.Fatal("a change does not end")
+					t.Fatalf("%s does not end", change.what)
 				}
 			}
 

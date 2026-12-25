@@ -251,7 +251,9 @@ func TestTablesOfAnUpgrade(t *testing.T) {
 	}
 	learns := func(what string) {
 		t.Helper()
-		for deadline := time.Now().Add(15 * time.Second); time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
+		// A new leader asks the nodes at once, and gives them a second. If one is late, as on a slow computer, the
+		// leader asks again half a minute later.
+		for deadline := time.Now().Add(45 * time.Second); time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
 			db := catalogStore()
 			if db.ReadBarrierCtx(ctx, time.Second) != nil { // a new leader can still have what forget took
 				continue
@@ -296,7 +298,7 @@ func TestTablesOfAnUpgrade(t *testing.T) {
 			}
 			got, err := node.server.DescribeTable(ctx, &cefaspb.DescribeTableRequest{Name: name})
 			for deadline := time.Now().Add(10 * time.Second); err != nil; time.Sleep(5 * time.Millisecond) {
-				if !notYet(err) || time.Now().After(deadline) {
+				if !notYet(err) && !notNow(err) || time.Now().After(deadline) { // a node that was just started can still load its rows
 					t.Fatal(err)
 				}
 				got, err = node.server.DescribeTable(ctx, &cefaspb.DescribeTableRequest{Name: name})

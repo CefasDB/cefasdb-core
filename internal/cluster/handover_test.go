@@ -23,6 +23,7 @@ import (
 	pebble "github.com/CefasDb/cefasdb/internal/storage/adapter/pebble"
 	"github.com/CefasDb/cefasdb/internal/testutil/random"
 	"github.com/CefasDb/cefasdb/pkg/types"
+	hraft "github.com/hashicorp/raft"
 )
 
 // A mover is one of the ways to give a part of a shard to a new one.
@@ -184,7 +185,8 @@ func (r *testRows) onLeader(id string, do func(db *pebble.DB) error) error {
 				return err
 			}
 		}
-		if len(r.nodes) == 1 && !Moving(err) {
+		// Right after its start, Raft can be too busy on a slow computer to take a request in time.
+		if len(r.nodes) == 1 && !Moving(err) && !errors.Is(err, hraft.ErrEnqueueTimeout) {
 			return err
 		}
 	}
@@ -386,7 +388,7 @@ func (r *testRows) recreate(m *Manager) error {
 	if err != nil {
 		return err
 	}
-	if err := cat.DropSharded(r.td.Name); err != nil {
+	if err := cat.DropSharded(r.td.Name); err != nil && !errors.Is(err, types.ErrTableNotFound) { // or an attempt before has dropped it
 		return err
 	}
 	r.mu.Lock()

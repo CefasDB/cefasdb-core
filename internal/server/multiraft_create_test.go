@@ -151,7 +151,9 @@ func (n *multiRaftServerNode) serveGRPC(t *testing.T) (stop func()) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	srv := grpc.NewServer(append(append(slices.Clone(n.guards), server.WaitForCatalog(n.cat)...), grpc.StreamInterceptor(func(srv any, stream grpc.ServerStream, _ *grpc.StreamServerInfo, handler grpc.StreamHandler) error {
+	// Stop waits for the requests that still run, which end because it cancels them. The node closes its stores
+	// right after that, and a request that reads a closed store panics.
+	srv := grpc.NewServer(append(append(slices.Clone(n.guards), server.WaitForCatalog(n.cat)...), grpc.WaitForHandlers(true), grpc.StreamInterceptor(func(srv any, stream grpc.ServerStream, _ *grpc.StreamServerInfo, handler grpc.StreamHandler) error {
 		return handler(srv, &peerStream{ServerStream: stream, node: n})
 	}), grpc.UnaryInterceptor(func(ctx context.Context, req any, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {
 		if n.older.Load() && info.FullMethod == cefaspb.Replica_ChangePart_FullMethodName {
@@ -176,6 +178,7 @@ func TestMultiRaftCreateTableReplicatesMetadataShard(t *testing.T) {
 	}()
 	assertRemoteDataShardsStayClosed(t, nodes)
 
+	waitHints(t, nodes)
 	leader := waitShardLeader(t, nodes, 0)
 	done := make(chan error, 1)
 	go func() {
@@ -265,10 +268,11 @@ func startMultiRaftServerNodes(t *testing.T, nodeCount, shards, replicationFacto
 			PeerHTTPAddrs:     httpAddrs,
 			PeerGRPCAddrs:     grpcAddrs,
 			Bootstrap:         true,
-			// Shorter ones make the leaders give up all the time on a busy machine.
-			HeartbeatMS:   200,
-			ElectionMS:    400,
-			LeaderLeaseMS: 200,
+			// Shorter ones make the leaders give up on a busy machine: with 200 ms the CI, which runs four
+			// packages with the race detector on four processors, lost a leader in every third run.
+			HeartbeatMS:   500,
+			ElectionMS:    1000,
+			LeaderLeaseMS: 500,
 			CommitMS:      10,
 			ApplyTimeout:  2 * time.Second,
 			LogOutput:     node.log,
@@ -300,6 +304,30 @@ func waitShardLeader(t *testing.T, nodes []*multiRaftServerNode, shardID uint32)
 	}
 	t.Fatalf("no leader elected for shard %d", shardID)
 	return nil
+}
+
+// waitHints waits until every shard is led by the voter that the placement hints at. The nodes move
+// the leads there after their start, and a leader refuses writes while it gives its lead away. So a
+// test that began before would get "not leader" by chance, more often on a slow computer. Leads that a
+// test moves afterwards stay where it puts them.
+func waitHints(t *testing.T, nodes []*multiRaftServerNode) {
+	t.Helper()
+	settled := func() bool {
+		for _, node := range nodes {
+			for _, sh := range node.manager.Shards() {
+				if sh.Raft == nil || !sh.State.Routable() || len(sh.Voters) < 2 || !slices.Contains(sh.Voters, sh.LeaderHint) {
+					continue
+				}
+				if leader, _ := sh.Raft.LeaderInfo(); leader != sh.LeaderHint {
+					return false
+				}
+			}
+		}
+		return true
+	}
+	for deadline := time.Now().Add(10 * time.Second); !settled() && time.Now().Before(deadline); {
+		time.Sleep(10 * time.Millisecond) // a test that needs a lead somewhere says so itself
+	}
 }
 
 func waitCatalogTable(t *testing.T, nodeID string, db *pebble.DB, table string) {

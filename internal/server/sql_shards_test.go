@@ -450,6 +450,7 @@ func TestSQLWithShardsOnOtherNodes(t *testing.T) {
 	for shard := range uint32(4) {
 		waitShardLeader(t, nodes, shard)
 	}
+	waitHints(t, nodes)
 	// Every node has shard 0, and its leader can change while the cluster
 	// starts. The other shards have one replica.
 	onLeader := func(shard uint32, do func(leader *multiRaftServerNode) error) {

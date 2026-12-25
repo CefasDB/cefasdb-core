@@ -119,7 +119,14 @@ func (g *group) transfer(to *testServer) {
 		if to.raft.IsLeader() {
 			return nil
 		}
-		err := g.leader(g.all...).raft.raft.LeadershipTransferToServer(hraft.ServerID(to.id), hraft.ServerAddress(to.addrs[to.id])).Error()
+		// This is the call of the library, which also gives the lead to a node that the servers would not choose:
+		// some tests want that. But it can end with a leader that refuses all writes for good, if it reaches the
+		// node late and loses the lead meanwhile. So the leader first waits a little until it has heard from the node.
+		leader := g.leader(g.all...)
+		for until := time.Now().Add(2 * time.Second); leader.raft.confirms(to.id) != nil && time.Now().Before(until); {
+			time.Sleep(5 * time.Millisecond)
+		}
+		err := leader.raft.raft.LeadershipTransferToServer(hraft.ServerID(to.id), hraft.ServerAddress(to.addrs[to.id])).Error()
 		return cmp.Or(err, ErrNotLeader) // it leads a moment later
 	}); err != nil {
 		g.t.Fatalf("%s does not get the lead: %v", to.id, err)
@@ -314,7 +321,12 @@ func TestLeaderWithAPartOfTheRows(t *testing.T) {
 	g.write(10, g.all...)
 	leader := g.leader(g.all...)
 	others := slices.DeleteFunc(slices.Clone(g.all), func(s *testServer) bool { return s == leader })
+	// A leader sends its rows at once to a follower that needs them. On a slow computer it had done so before the test
+	// saw that they needed them, and so before it lost a part of its own. So it sends none until then.
 	for _, s := range others {
+		if !leader.raft.sent.begin(rowsRequest{from: hraft.ServerID(s.id), sent: time.Now()}) {
+			t.Fatal("somebody has asked for rows already")
+		}
 		s.raft.LosesRowsForTest()
 	}
 	g.hearsThatTheyNeedRows(leader, others)
@@ -322,6 +334,9 @@ func TestLeaderWithAPartOfTheRows(t *testing.T) {
 	leader.raft.fsm.last = mark{}
 	leader.raft.fsm.mu.Unlock()
 	leader.raft.LosesRowsForTest()
+	for _, s := range others {
+		leader.raft.sent.end(hraft.ServerID(s.id), errNoNeed)
+	}
 	g.same("nobody writes")
 	g.write(5, g.all...)
 	g.same("in the end")
@@ -366,10 +381,14 @@ func TestNobodyHasTheRows(t *testing.T) {
 				f.mu.Unlock()
 				s.raft.LosesRowsForTest()
 			}
+			if !leader.raft.sent.begin(rowsRequest{from: hraft.ServerID(second.id), sent: time.Now()}) {
+				t.Fatal("somebody has asked for rows already") // it gets none before the leader has lost its own: see TestLeaderWithAPartOfTheRows
+			}
 			loses(silent)
 			loses(second)
 			hears(second, true)
 			loses(leader)
+			leader.raft.sent.end(hraft.ServerID(second.id), errNoNeed)
 			if err := waitUntil(func() error {
 				if !waits.Load() {
 					return errors.New("the leader does not say what it waits for")
@@ -786,7 +805,9 @@ func TestLogBeginsAfterTheSnapshot(t *testing.T) {
 	g.same("nobody writes")
 	g.write(5, g.all...)
 	g.same("in the end")
-	if got := third.raft.fsm.installs.Load(); got != 0 {
+	// It needs none. But in the first moment after its start, before Raft has said that the node follows, the node does
+	// not answer for the entry before its log. If the leader comes right then, it sends one snapshot, and no more.
+	if got := third.raft.fsm.installs.Load(); got > 1 {
 		t.Errorf("%s got %d snapshots, but its own is as good as that of the leader", third.id, got)
 	}
 }

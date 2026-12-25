@@ -43,6 +43,9 @@ func newTestCluster(t *testing.T, nodes, shards, replicationFactor int, expires 
 	for shard := range shards {
 		waitShardLeader(t, c.nodes, uint32(shard))
 	}
+	if nodes > 0 {
+		waitHints(t, c.nodes)
+	}
 	return c
 }
 

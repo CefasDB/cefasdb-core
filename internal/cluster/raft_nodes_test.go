@@ -49,12 +49,13 @@ func raftConfigs(t *testing.T, count, shards, replicationFactor int) (cfgs []Con
 			MuxAddr:           peers[fmt.Sprintf("n%d", i)],
 			Peers:             peers,
 			Bootstrap:         i == 0 || replicationFactor > 0,
-			HeartbeatMS:       200,
-			ElectionMS:        400,
-			LeaderLeaseMS:     200,
-			CommitMS:          10,
-			ApplyTimeout:      2 * time.Second,
-			LogOutput:         io.Discard,
+			// Shorter ones make the leaders give up on a busy machine: see startMultiRaftServerNodes.
+			HeartbeatMS:   500,
+			ElectionMS:    1000,
+			LeaderLeaseMS: 500,
+			CommitMS:      10,
+			ApplyTimeout:  2 * time.Second,
+			LogOutput:     io.Discard,
 		})
 	}
 	return cfgs
@@ -560,9 +561,10 @@ func TestDropAfterTheSealOnAnotherNode(t *testing.T) {
 				}
 				return nil
 			})
-			if err := rows.recreate(next); err != nil {
-				t.Fatal(err)
-			}
+			eventually(t, "the new table", func() error { // with one node down, the other two can lose a lead on a slow computer
+				c.lead(t, 1, 0, 1, to)
+				return rows.recreate(next)
+			})
 			rows.check(t, "after the new table")
 			rows.change(t, 2)
 			rows.check(t, "after more writes")

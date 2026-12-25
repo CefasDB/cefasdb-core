@@ -216,6 +216,9 @@ func (s *testServer) start(between func()) {
 
 func (s *testServer) stop() {
 	s.t.Helper()
+	if s.raft == nil {
+		return // it has crashed or stopped before: a test that fails then stops all its servers, and a store panics if it closes twice
+	}
 	s.readNoMore()
 	if err := errors.Join(s.raft.Close(), s.log.Close(), s.store.Close()); err != nil {
 		s.t.Fatal(err)
@@ -624,13 +627,19 @@ func TestTermIsUsedOnce(t *testing.T) {
 				write(all, 5)
 				toDisk(all...)
 				before := third.raft.Term()
-				for _, s := range all {
-					if s.raft.IsLeader() {
-						if err := s.raft.raft.LeadershipTransfer().Error(); err != nil {
-							t.Fatal(err)
+				if err := waitUntil(func() error { // one attempt can fail on a slow computer
+					for i, s := range all {
+						if s.raft.IsLeader() && s.raft.Term() == before {
+							next := all[(i+1)%len(all)]
+							_ = s.raft.TransferLeadership(next.id, addrs[next.id], time.Second)
 						}
-						break
 					}
+					if third.raft.Term() == before {
+						return errors.New("there is no new term yet")
+					}
+					return nil
+				}); err != nil {
+					t.Fatal(err)
 				}
 				write(all, 10)
 				if third.raft.Term() == before {
@@ -676,6 +685,19 @@ func TestTermIsUsedOnce(t *testing.T) {
 // for new entries until the log is as long as before.
 func TestLongEndIsLost(t *testing.T) {
 	t.Parallel()
+	// The two voters lose the long end only if no leader changes while it is written: with a new vote their logs
+	// wait for the disk, and a crash takes nothing. On a slow computer a leader does change now and then, and
+	// there is nothing to test.
+	for range 5 {
+		if longEndIsLost(t) {
+			return
+		}
+	}
+	t.Fatal("no two voters ever lost the long end of their logs")
+}
+
+// longEndIsLost returns false if the voters lost nothing, so that the test has to begin again.
+func longEndIsLost(t *testing.T) bool {
 	const lost = 8000
 	addrs := freeAddrs(t, 3)
 	all := make([]*testServer, len(addrs))
@@ -743,12 +765,30 @@ func TestLongEndIsLost(t *testing.T) {
 	write(two)
 	third.line.cut(false)
 	begin := time.Now()
-	onLeader(two, "move the lead", func(s *testServer) error {
-		return s.raft.raft.LeadershipTransferToServer(hraft.ServerID(third.id), hraft.ServerAddress(addrs[third.id])).Error()
-	})
+	// The leader hands the lead over as the servers do it: once it has heard that the third has its log. The
+	// call of the library alone reports success also if the leader stops leading for another reason before
+	// that, as on a slow computer. The third then still has the long end, and nobody votes for it.
+	if err := waitUntil(func() error {
+		for _, s := range two {
+			if s.raft.IsLeader() {
+				_ = s.raft.TransferLeadership(third.id, addrs[third.id], time.Second)
+			}
+		}
+		if third.raft.raft.State() != hraft.Leader {
+			return errors.New("it does not lead yet")
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("move the lead to %s: %v", third.id, err)
+	}
 	moved := time.Now()
-	if log, applied := third.raft.raft.LastIndex(), third.raft.raft.AppliedIndex(); log+lost/2 > applied {
-		t.Fatalf("the log of %s goes up to %d, and Raft has applied %d", third.id, log, applied)
+	// It began to lead with a log that had lost the long end: the entries in the middle of that are gone, or are
+	// some without effect that the node has put in their place. The end of the log does not show that any more,
+	// because Raft goes on after the last entry that it has applied.
+	middle, entry := third.raft.raft.AppliedIndex()-lost/2, hraft.Log{}
+	if err := newLogStore(third.log.Raw(), nil).GetLog(middle, &entry); !errors.Is(err, hraft.ErrLogNotFound) && (err != nil || entry.Type != hraft.LogNoop) {
+		t.Logf("%s still has entry %d of the long end, of type %v and term %d, error %v: the others have not lost it", third.id, middle, entry.Type, entry.Term, err)
+		return false
 	}
 	write(all)
 	if took := time.Since(moved); took > 5*time.Second {
@@ -761,6 +801,7 @@ func TestLongEndIsLost(t *testing.T) {
 			t.Errorf("%s and %s are not the same", s.id, all[0].id)
 		}
 	}
+	return true
 }
 
 // TestKilledVoters kills some of three voters, or all. A write must survive if a majority
@@ -973,20 +1014,18 @@ func TestKilledVoters(t *testing.T) {
 					t.Logf("%s: %s hears of nothing up to write %d", what, away.id, n)
 					away.line.cut(false)
 					if rng.IntN(2) == 0 {
-						if err := waitUntil(func() error {
+						// The lead is offered to the node that was away, as the servers do it: once the leader has heard
+						// that the node has its log. It need not come to that, for instance if the node waits for rows.
+						// The call of the library alone begins at once. If the leader reaches the node late, and loses
+						// the lead meanwhile, it refuses all writes for good when it leads again.
+						for until := time.Now().Add(5 * time.Second); !away.raft.IsLeader() && time.Now().Before(until); time.Sleep(5 * time.Millisecond) {
 							for _, s := range all {
-								if s.raft.IsLeader() && s != away {
-									return s.raft.raft.LeadershipTransferToServer(hraft.ServerID(away.id), hraft.ServerAddress(addrs[away.id])).Error()
+								if s != away && s.raft.IsLeader() {
+									_ = s.raft.TransferLeadership(away.id, addrs[away.id], time.Second)
 								}
 							}
-							if !away.raft.IsLeader() {
-								return errors.New("no leader")
-							}
-							return nil
-						}); err != nil {
-							t.Fatalf("%s: %s does not lead: %v", what, away.id, err)
 						}
-						write(what + ", led by " + away.id)
+						write(what + ", after the lead was offered to " + away.id)
 					}
 				}
 				if rng.IntN(2) == 0 {
