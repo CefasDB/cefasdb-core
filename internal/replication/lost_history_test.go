@@ -1184,6 +1184,22 @@ func TestMembersOfTheGroup(t *testing.T) {
 			t.Error("Raft goes by a change that is lost, and nobody hears of it")
 		}
 	})
+	t.Run("the log has entries from long before the snapshot", func(t *testing.T) {
+		// An earlier version left them there when it got the snapshot of the leader, which knows a later change.
+		r := newReplica(t)
+		r.start()
+		store(r, change(1, 8, "n1"))
+		r.writes(2, 4, 8, 0)
+		r.writes(21, 22, 8, 0)
+		meta := r.snapshot(20, 8)
+		meta.Configuration, meta.ConfigurationIndex = configurationOf("n1", "n2", "n3"), 15
+		if err := r.fsm.history.begins(); err != nil {
+			t.Fatal(err)
+		}
+		if got := r.fsm.history.base(); got.ID != meta.ID || got.ConfigurationIndex != 15 || !(members{Configuration: got.Configuration}).are(meta.Configuration) {
+			t.Errorf("Raft begins with the snapshot %q and the members %v of entry %d", got.ID, got.Configuration.Servers, got.ConfigurationIndex)
+		}
+	})
 	t.Run("those after an entry", func(t *testing.T) {
 		r := newReplica(t)
 		r.start()
@@ -1496,6 +1512,24 @@ func TestBeginningOfTheLog(t *testing.T) {
 		r.wantNeedsRows()
 		if got := testContents(t, r.store); maps.Equal(got, want) || !r.loading {
 			t.Errorf("the store has %v, and refuses reads: %v", got, r.loading)
+		}
+	})
+	t.Run("the lost one ends long before", func(t *testing.T) {
+		r := lostSnapshot(t)
+		r.snapshot(12, 2)
+		if err := r.logs.DeleteRange(1, 11); err != nil {
+			t.Fatal(err)
+		}
+		if got := first(r); got != 12 {
+			t.Errorf("the log begins with entry %d, want 12", got)
+		}
+		for range 2 { // the entry right before the log says nothing about it
+			for _, snapshot := range r.snaps.metas {
+				if usable, err := r.fsm.history.usable(*snapshot); err != nil || usable != (snapshot.Index == 12) {
+					t.Errorf("the snapshot of entry %d is of use: %v (%v)", snapshot.Index, usable, err)
+				}
+			}
+			r.start()
 		}
 	})
 	t.Run("the snapshot does not reach that far", func(t *testing.T) {

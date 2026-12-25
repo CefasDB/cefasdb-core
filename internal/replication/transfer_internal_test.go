@@ -67,4 +67,32 @@ func TestCanLead(t *testing.T) {
 			t.Errorf("%s: the transfer took %v", c.name, took)
 		}
 	}
+
+	// A node that needs rows, or members of the group, would only give the lead back. It gets it if this one needs more.
+	d.trans.setFollower("needs", ready)
+	for _, c := range []struct {
+		misled bool // this node goes by the wrong members itself
+		said   heard
+		can    bool
+	}{
+		{false, heard{term: term, needs: noNeed}, true},
+		{false, heard{term: term, needs: needMembers}, false},
+		{false, heard{term: term, needs: needRows}, false},
+		{false, heard{term: term - 1, needs: needRows}, true},
+		{true, heard{term: term, needs: noNeed}, true},
+		{true, heard{term: term, needs: needMembers}, false},
+		{true, heard{term: term, needs: needRows}, false},
+	} {
+		d.fsm.misled.Store(c.misled)
+		d.trans.mu.Lock()
+		if d.trans.heard == nil {
+			d.trans.heard = make(map[hraft.ServerID]heard)
+		}
+		d.trans.heard["needs"] = c.said
+		d.trans.mu.Unlock()
+		if err := d.CanLead("needs"); (err == nil) != c.can || err != nil && !errors.Is(err, ErrFollowerBehind) {
+			t.Errorf("this node goes by the wrong members: %v, the other one has said %+v: %v, want can=%v", c.misled, c.said, err, c.can)
+		}
+	}
+	d.fsm.misled.Store(false)
 }

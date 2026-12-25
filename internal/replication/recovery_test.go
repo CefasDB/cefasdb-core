@@ -202,6 +202,29 @@ func TestSnapshotOfTheLostEnd(t *testing.T) {
 	}
 }
 
+// TestSettledInAQuietGroup: the third voter gets the rows of the leader, and nobody writes after that. Raft passes on
+// nothing there before the group has as many entries again as it had before the crash. So the leader makes its log that
+// long. Otherwise the store of the third would stay in doubt, and the node would take no snapshot.
+func TestSettledInAQuietGroup(t *testing.T) {
+	t.Parallel()
+	g := startGroup(t, 60, false)
+	two, third := g.loseEnd(80, 30)
+	for _, s := range two {
+		s.start(nil)
+	}
+	g.write(5, two...)
+	third.line.cut(false)
+	g.same("after the crash")
+	if err := waitUntil(func() error {
+		if third.raft.fsm.inDoubt() {
+			return errors.New(third.state())
+		}
+		return nil
+	}); err != nil {
+		t.Error(err)
+	}
+}
+
 // needsRows returns a node that needs the rows of the two others, and the leader of these. They do
 // not send any before the test ends what they believe to be sending.
 func (g *group) needsRows() (leader, third *testServer, two []*testServer) {
@@ -281,6 +304,27 @@ func TestLeaderWithoutRows(t *testing.T) {
 	if got := third.raft.fsm.installs.Load(); got != installs {
 		t.Errorf("%s got %d snapshots, want %d", third.id, got, installs)
 	}
+}
+
+// TestLeaderWithAPartOfTheRows: the stores of all voters need the rows of another one. That of the leader has only a part
+// of a snapshot, so it cannot keep what it has. The others have more, and one of them must get the lead.
+func TestLeaderWithAPartOfTheRows(t *testing.T) {
+	t.Parallel()
+	g := startGroup(t, 0, false)
+	g.write(10, g.all...)
+	leader := g.leader(g.all...)
+	others := slices.DeleteFunc(slices.Clone(g.all), func(s *testServer) bool { return s == leader })
+	for _, s := range others {
+		s.raft.LosesRowsForTest()
+	}
+	g.hearsThatTheyNeedRows(leader, others)
+	leader.raft.fsm.mu.Lock()
+	leader.raft.fsm.last = mark{}
+	leader.raft.fsm.mu.Unlock()
+	leader.raft.LosesRowsForTest()
+	g.same("nobody writes")
+	g.write(5, g.all...)
+	g.same("in the end")
 }
 
 // TestNobodyHasTheRows: the stores of all voters need the rows of another one. The leader waits for

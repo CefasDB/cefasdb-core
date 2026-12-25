@@ -1318,6 +1318,43 @@ func TestStoreFollowsItsLog(t *testing.T) {
 	}
 }
 
+// TestOnlyVoterLacksRows: the store of the only voter gets its rows again when a crash takes the end of the log. It
+// has more than that log, and keeps it. But before that it was further, and it answers no reads until it is certain that
+// nobody has the rest.
+func TestOnlyVoterLacksRows(t *testing.T) {
+	r := newReplica(t)
+	r.start()
+	if err := r.logs.StoreLog(&hraft.Log{Index: 1, Term: 1, Type: hraft.LogConfiguration, Data: hraft.EncodeConfiguration(configurationOf("n1"))}); err != nil {
+		t.Fatal(err)
+	}
+	r.writes(2, 10, 1, 0)
+	r.commit(8)
+	m := markOf(r.fsm.history.log, r.command(8, 1, 8))
+	m.was, m.lacks = place{10, 1}, true
+	if err := r.store.Set(storage.AppliedKey, m.encode(), nil); err != nil {
+		t.Fatal(err)
+	}
+	r.crash(6)
+	for start := range 2 {
+		if !r.start() {
+			t.Error("the store does not go on")
+		}
+		if got, err := readMark(r.store); err != nil || !got.lacks || got.was != (place{10, 1}) {
+			t.Errorf("start %d: the mark %+v (%v) does not say that the store lacks rows", start, got, err)
+		}
+		r.settle(6)
+		if !r.loading {
+			t.Errorf("start %d: a reader sees the store", start)
+		}
+	}
+	before := testContents(t, r.store)
+	r.batches = 0
+	r.writes(7, 9, 2, 100)
+	r.commit(9)
+	r.want(3, before, 7, 9)
+	r.wantDoubt(false)
+}
+
 // TestMark: whoever writes a batch to the store writes the mark with it.
 func TestMark(t *testing.T) {
 	for _, applies := range []bool{false, true} {

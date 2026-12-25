@@ -587,7 +587,7 @@ func TestChangeWaitsForTheTerm(t *testing.T) {
 // TestNobodyKnowsTheMembers: the third voter leads, and goes by a change of the members that a crash took from
 // the others. Neither its log nor a snapshot says any more who they were before that. The others need its
 // rows, so none of them can lead, and they get no snapshot before it says who the members are. Then
-// all of them get the change again.
+// all of them get the change again. But while one is silent, that could know more.
 func TestNobodyKnowsTheMembers(t *testing.T) {
 	t.Parallel()
 	g := startGroup(t, 0, false)
@@ -611,9 +611,25 @@ func TestNobodyKnowsTheMembers(t *testing.T) {
 	if err := newLogStore(third.log.Raw(), nil).DeleteRange(1, change-1); err != nil {
 		t.Fatal(err)
 	}
+	two[1].line.cut(true)
 	for _, s := range two {
 		s.raft.LosesRowsForTest()
 	}
+	if err := waitUntil(func() error {
+		if !third.raft.fsm.misled.Load() {
+			return fmt.Errorf("%s does not find out that it goes by the wrong members", third.id)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	for until := time.Now().Add(3 * time.Second); time.Now().Before(until); time.Sleep(10 * time.Millisecond) {
+		if !third.raft.fsm.misled.Load() {
+			t.Fatalf("%s has repeated the change, but %s is silent", third.id, two[1].id)
+		}
+	}
+	two[1].line.cut(false)
+	installs := third.raft.fsm.installs.Load()
 	g.same("nobody writes")
 	if err := waitUntil(func() error {
 		for _, s := range g.all {
@@ -624,6 +640,9 @@ func TestNobodyKnowsTheMembers(t *testing.T) {
 		return nil
 	}); err != nil {
 		t.Error(err)
+	}
+	if got := third.raft.fsm.installs.Load(); got != installs {
+		t.Errorf("%s got a snapshot, although it had repeated the change itself", third.id)
 	}
 	g.write(5, g.all...)
 	g.same("in the end")
