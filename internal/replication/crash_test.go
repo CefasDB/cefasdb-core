@@ -624,13 +624,19 @@ func TestTermIsUsedOnce(t *testing.T) {
 				write(all, 5)
 				toDisk(all...)
 				before := third.raft.Term()
-				for _, s := range all {
-					if s.raft.IsLeader() {
-						if err := s.raft.raft.LeadershipTransfer().Error(); err != nil {
-							t.Fatal(err)
+				if err := waitUntil(func() error { // one attempt can fail on a slow computer
+					for i, s := range all {
+						if s.raft.IsLeader() && s.raft.Term() == before {
+							next := all[(i+1)%len(all)]
+							_ = s.raft.TransferLeadership(next.id, addrs[next.id], time.Second)
 						}
-						break
 					}
+					if third.raft.Term() == before {
+						return errors.New("there is no new term yet")
+					}
+					return nil
+				}); err != nil {
+					t.Fatal(err)
 				}
 				write(all, 10)
 				if third.raft.Term() == before {
@@ -743,13 +749,13 @@ func TestLongEndIsLost(t *testing.T) {
 	write(two)
 	third.line.cut(false)
 	begin := time.Now()
-	// One attempt can end without an error and without the lead for the third: a leader that has only just
-	// begun, for instance after an election on a slow computer, sends it no entries first. The third then
-	// still has the long end, and nobody votes for it.
+	// The leader hands the lead over as the servers do it: once it has heard that the third has its log. The
+	// call of the library alone reports success also if the leader stops leading for another reason before
+	// that, as on a slow computer. The third then still has the long end, and nobody votes for it.
 	if err := waitUntil(func() error {
 		for _, s := range two {
 			if s.raft.IsLeader() {
-				_ = s.raft.raft.LeadershipTransferToServer(hraft.ServerID(third.id), hraft.ServerAddress(addrs[third.id])).Error()
+				_ = s.raft.TransferLeadership(third.id, addrs[third.id], time.Second)
 			}
 		}
 		if third.raft.raft.State() != hraft.Leader {
@@ -986,20 +992,18 @@ func TestKilledVoters(t *testing.T) {
 					t.Logf("%s: %s hears of nothing up to write %d", what, away.id, n)
 					away.line.cut(false)
 					if rng.IntN(2) == 0 {
-						if err := waitUntil(func() error {
+						// The lead is offered to the node that was away, as the servers do it: once the leader has heard
+						// that the node has its log. It need not come to that, for instance if the node waits for rows.
+						// The call of the library alone begins at once. If the leader reaches the node late, and loses
+						// the lead meanwhile, it refuses all writes for good when it leads again.
+						for until := time.Now().Add(5 * time.Second); !away.raft.IsLeader() && time.Now().Before(until); time.Sleep(5 * time.Millisecond) {
 							for _, s := range all {
-								if s.raft.IsLeader() && s != away {
-									return s.raft.raft.LeadershipTransferToServer(hraft.ServerID(away.id), hraft.ServerAddress(addrs[away.id])).Error()
+								if s != away && s.raft.IsLeader() {
+									_ = s.raft.TransferLeadership(away.id, addrs[away.id], time.Second)
 								}
 							}
-							if !away.raft.IsLeader() {
-								return errors.New("no leader")
-							}
-							return nil
-						}); err != nil {
-							t.Fatalf("%s: %s does not lead: %v", what, away.id, err)
 						}
-						write(what + ", led by " + away.id)
+						write(what + ", after the lead was offered to " + away.id)
 					}
 				}
 				if rng.IntN(2) == 0 {

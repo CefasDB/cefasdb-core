@@ -39,14 +39,29 @@ func (s *testServer) losesTerm(term uint64) {
 	}
 }
 
-// asksFor asks a node to vote for another one, which lacks writes. The test could go well without the answer: the
-// first to ask is often the right one.
-func (s *testServer) asksFor(late *testServer) {
+// endOfLog returns the last entry of the log of a server whose Raft does not run yet.
+func (s *testServer) endOfLog() place {
 	s.t.Helper()
-	last, err := late.raft.fsm.history.end()
-	if err != nil {
-		s.t.Fatal(err)
+	logs := newLogStore(s.log.Raw(), nil)
+	last, err := logs.LastIndex()
+	var entry hraft.Log
+	if err == nil && last == 0 {
+		err = errors.New("the log is empty")
 	}
+	if err == nil {
+		err = logs.GetLog(last, &entry)
+	}
+	if err != nil {
+		s.t.Fatalf("the end of the log of %s: %v", s.id, err)
+	}
+	return place{last, entry.Term}
+}
+
+// asksFor asks a node to vote for another one, which lacked writes when it started: its log ended with last then. The
+// test could go well without the answer: the first to ask is often the right one. And by now the other one can have
+// all writes, from this very node if that has won an election in between. So the request says what it had.
+func (s *testServer) asksFor(late *testServer, last place) {
+	s.t.Helper()
 	self := hraft.RPCHeader{ProtocolVersion: hraft.ProtocolVersionMax, ID: []byte(late.id), Addr: []byte(late.addrs[late.id])}
 	req := &hraft.RequestVoteRequest{RPCHeader: self, Term: s.raft.Term() + 1, LastLogIndex: last.index, LastLogTerm: last.term, LeadershipTransfer: true}
 	var resp hraft.RequestVoteResponse
@@ -96,12 +111,14 @@ func TestNextLeaderHasAllWrites(t *testing.T) {
 			}
 			g.write(5, leader, third)
 			leader.stop()
+			var had place
 			late.start(func() {
 				if test.loses {
 					late.losesTerm(term)
 				}
+				had = late.endOfLog()
 			})
-			third.asksFor(late)
+			third.asksFor(late, had)
 			g.leader(late, third)
 			leader.start(nil)
 			g.same("after the next failure")
@@ -173,8 +190,9 @@ func TestNextLeaderAfterASnapshot(t *testing.T) {
 					third.stop()
 					third.start(nil)
 				}
-				late.start(nil)
-				third.asksFor(late)
+				var had place
+				late.start(func() { had = late.endOfLog() })
+				third.asksFor(late, had)
 				g.leader(late, third)
 				g.write(0, late, third) // both have the last write
 				leader.start(nil)

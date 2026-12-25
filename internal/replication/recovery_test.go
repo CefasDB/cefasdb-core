@@ -119,7 +119,14 @@ func (g *group) transfer(to *testServer) {
 		if to.raft.IsLeader() {
 			return nil
 		}
-		err := g.leader(g.all...).raft.raft.LeadershipTransferToServer(hraft.ServerID(to.id), hraft.ServerAddress(to.addrs[to.id])).Error()
+		// This is the call of the library, which also gives the lead to a node that the servers would not choose:
+		// some tests want that. But it can end with a leader that refuses all writes for good, if it reaches the
+		// node late and loses the lead meanwhile. So the leader first waits a little until it has heard from the node.
+		leader := g.leader(g.all...)
+		for until := time.Now().Add(2 * time.Second); leader.raft.confirms(to.id) != nil && time.Now().Before(until); {
+			time.Sleep(5 * time.Millisecond)
+		}
+		err := leader.raft.raft.LeadershipTransferToServer(hraft.ServerID(to.id), hraft.ServerAddress(to.addrs[to.id])).Error()
 		return cmp.Or(err, ErrNotLeader) // it leads a moment later
 	}); err != nil {
 		g.t.Fatalf("%s does not get the lead: %v", to.id, err)
