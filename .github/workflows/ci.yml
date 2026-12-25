@@ -51,6 +51,10 @@ jobs:
   integration:
     name: integration tests (warn-only — phase 2a)
     runs-on: ubuntu-latest
+    strategy: # TEMPORARY: six samples of this job, to find the tests that fail by chance. Not for master.
+      fail-fast: false
+      matrix:
+        sample: [1, 2, 3, 4, 5, 6]
     steps:
       - uses: actions/checkout@v6
       - uses: actions/setup-go@v6
