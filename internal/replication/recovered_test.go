@@ -702,6 +702,9 @@ func TestOnlyAMisledVoterHasTheRows(t *testing.T) {
 	if other == leader {
 		other = two[1]
 	}
+	if !leader.raft.sent.begin(rowsRequest{from: hraft.ServerID(other.id), sent: time.Now()}) {
+		t.Fatal("somebody asked for rows already") // it gets none before the leader has lost its own: see TestLeaderWithAPartOfTheRows
+	}
 	other.raft.LosesRowsForTest()
 	if err := waitUntil(func() error {
 		for from, want := range map[*testServer]need{other: needRows, third: needMembers} {
@@ -714,6 +717,7 @@ func TestOnlyAMisledVoterHasTheRows(t *testing.T) {
 		t.Fatal(err)
 	}
 	leader.raft.LosesRowsForTest()
+	leader.raft.sent.end(hraft.ServerID(other.id), errNoNeed)
 	g.same("nobody writes")
 	for _, s := range two {
 		s.raft.sent.end(hraft.ServerID(third.id), nil)

@@ -12,7 +12,10 @@ import (
 
 // TestReplicateInTerm writes keys that are only right in one term.
 func TestReplicateInTerm(t *testing.T) {
-	nodes := startCluster(t)
+	// The lead moves only when the test says so: with the usual 50 ms a node loses it by chance on a slow computer.
+	nodes := startClusterWith(t, pebble.Options{}, func(cfg *craft.Config, _ *pebble.DB) {
+		cfg.HeartbeatMS, cfg.ElectionMS, cfg.LeaderLeaseMS = 1000, 1000, 500
+	})
 	defer func() {
 		for _, n := range nodes {
 			n.close()

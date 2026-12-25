@@ -151,7 +151,9 @@ func (n *multiRaftServerNode) serveGRPC(t *testing.T) (stop func()) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	srv := grpc.NewServer(append(append(slices.Clone(n.guards), server.WaitForCatalog(n.cat)...), grpc.StreamInterceptor(func(srv any, stream grpc.ServerStream, _ *grpc.StreamServerInfo, handler grpc.StreamHandler) error {
+	// Stop waits for the requests that still run, which end because it cancels them. The node closes its stores
+	// right after that, and a request that reads a closed store panics.
+	srv := grpc.NewServer(append(append(slices.Clone(n.guards), server.WaitForCatalog(n.cat)...), grpc.WaitForHandlers(true), grpc.StreamInterceptor(func(srv any, stream grpc.ServerStream, _ *grpc.StreamServerInfo, handler grpc.StreamHandler) error {
 		return handler(srv, &peerStream{ServerStream: stream, node: n})
 	}), grpc.UnaryInterceptor(func(ctx context.Context, req any, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {
 		if n.older.Load() && info.FullMethod == cefaspb.Replica_ChangePart_FullMethodName {

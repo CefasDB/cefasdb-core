@@ -113,8 +113,15 @@ func TestCloseDuringAHandover(t *testing.T) {
 				running <- err
 			}()
 			<-reached
+			// The other change has its plan, and waits for its turn. To make the plan it reads a store, so it must
+			// have done so before the manager closes: on a slow computer the plan came after that, and a store that
+			// is closed panics.
+			plan, err := m.PlanPlacement(placement.PlacementPlanRequest{Operation: placement.PlacementOperationSplit, ShardID: 0})
+			if err != nil {
+				t.Fatal(err)
+			}
 			go func() {
-				_, err := applySplit(m, 0)
+				_, err := m.ApplyPlacement(context.Background(), placement.PlacementApplyRequest{Plan: plan})
 				waiting <- err
 			}()
 			if err := m.Close(); err != nil {

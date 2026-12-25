@@ -381,10 +381,14 @@ func TestNobodyHasTheRows(t *testing.T) {
 				f.mu.Unlock()
 				s.raft.LosesRowsForTest()
 			}
+			if !leader.raft.sent.begin(rowsRequest{from: hraft.ServerID(second.id), sent: time.Now()}) {
+				t.Fatal("somebody has asked for rows already") // it gets none before the leader has lost its own: see TestLeaderWithAPartOfTheRows
+			}
 			loses(silent)
 			loses(second)
 			hears(second, true)
 			loses(leader)
+			leader.raft.sent.end(hraft.ServerID(second.id), errNoNeed)
 			if err := waitUntil(func() error {
 				if !waits.Load() {
 					return errors.New("the leader does not say what it waits for")

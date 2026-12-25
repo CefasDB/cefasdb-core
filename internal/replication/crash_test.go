@@ -216,6 +216,9 @@ func (s *testServer) start(between func()) {
 
 func (s *testServer) stop() {
 	s.t.Helper()
+	if s.raft == nil {
+		return // it has crashed or stopped before: a test that fails then stops all its servers, and a store panics if it closes twice
+	}
 	s.readNoMore()
 	if err := errors.Join(s.raft.Close(), s.log.Close(), s.store.Close()); err != nil {
 		s.t.Fatal(err)
