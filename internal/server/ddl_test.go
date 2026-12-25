@@ -251,8 +251,8 @@ func TestTablesOfAnUpgrade(t *testing.T) {
 	}
 	learns := func(what string) {
 		t.Helper()
-		// A new leader asks the nodes at once, and gives them a second. If one is late, as on a slow computer, the
-		// leader asks again half a minute later.
+		// The leader of shard 0 asks the nodes every second until all have answered, and gives them a second each
+		// time. On a slow computer a node that has just started can be late many times in a row.
 		for deadline := time.Now().Add(45 * time.Second); time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
 			db := catalogStore()
 			if db.ReadBarrierCtx(ctx, time.Second) != nil { // a new leader can still have what forget took
