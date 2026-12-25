@@ -328,31 +328,40 @@ func TestDropWhileClientsWrite(t *testing.T) {
 					return err
 				}
 			}
-			clients := func(count int, do func(n *multiRaftServerNode, client, i int)) (stop func()) {
+			// The clients do not wait between their requests, but they do when a node says that it cannot
+			// answer now. Otherwise, on a computer with few processors, they would keep them from an election
+			// for as long as a shard has no leader.
+			clients := func(count int, do func(n *multiRaftServerNode, client, i int) error) (stop func()) {
 				var ended atomic.Bool
 				var running sync.WaitGroup
 				for client := range count {
 					running.Go(func() {
 						for i := 0; !ended.Load(); i++ {
-							do(c.nodes[(client+i)%len(c.nodes)], client, i)
+							if err := do(c.nodes[(client+i)%len(c.nodes)], client, i); err != nil && notNow(err) {
+								time.Sleep(2 * time.Millisecond)
+							}
 						}
 					})
 				}
-				return func() { ended.Store(true); running.Wait() }
+				stop = func() { ended.Store(true); running.Wait() }
+				t.Cleanup(stop) // if the test fails in between, they must end before the stores close
+				return stop
 			}
 			// Other changes of the catalog, and those who read it, wait for each other and for writes.
-			others := clients(2, func(n *multiRaftServerNode, client, i int) {
+			others := clients(2, func(n *multiRaftServerNode, client, i int) error {
 				name := fmt.Sprintf("other%d", client)
-				_ = create(name)(n)
+				err := create(name)(n)
 				_, _ = n.server.ListTables(ctx, &cefaspb.ListTablesRequest{})
 				_ = drop(name)(n)
+				return err
 			})
 			defer others()
 			written := 0
 			for round := range random.Rounds(4) {
 				c.anywhere(t, "create events", create("events"))
-				writers := clients(16, func(n *multiRaftServerNode, client, i int) {
-					_, _ = n.server.PutItem(ctx, &cefaspb.PutItemRequest{Table: "events", Item: eventItem("o", fmt.Sprintf("%d-%d-%d", round, client, i), "v")})
+				writers := clients(16, func(n *multiRaftServerNode, client, i int) error {
+					_, err := n.server.PutItem(ctx, &cefaspb.PutItemRequest{Table: "events", Item: eventItem("o", fmt.Sprintf("%d-%d-%d", round, client, i), "v")})
+					return err
 				})
 				time.Sleep(20 * time.Millisecond)
 				c.anywhere(t, "drop events", drop("events"))
