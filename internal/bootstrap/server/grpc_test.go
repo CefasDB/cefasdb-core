@@ -41,8 +41,8 @@ func TestBuildGRPCOpts_NoTLS_NoValidator(t *testing.T) {
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
-	if len(opts) != 3 {
-		t.Fatalf("expected 3 options (keepalive, chain unary + stream), got %d", len(opts))
+	if len(opts) != 4 {
+		t.Fatalf("expected 4 options (keepalive, waiting for handlers, chain unary + stream), got %d", len(opts))
 	}
 }
 
@@ -75,8 +75,8 @@ func TestBuildGRPCOpts_TLS(t *testing.T) {
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
-	if len(opts) != 4 {
-		t.Fatalf("expected 4 options (keepalive, Creds + 2 interceptor chains), got %d", len(opts))
+	if len(opts) != 5 {
+		t.Fatalf("expected 5 options (keepalive, waiting for handlers, Creds + 2 interceptor chains), got %d", len(opts))
 	}
 }
 
@@ -88,8 +88,8 @@ func TestBuildGRPCOpts_MTLS(t *testing.T) {
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
-	if len(opts) != 4 {
-		t.Fatalf("expected 4 options (keepalive, Creds + 2 interceptor chains), got %d", len(opts))
+	if len(opts) != 5 {
+		t.Fatalf("expected 5 options (keepalive, waiting for handlers, Creds + 2 interceptor chains), got %d", len(opts))
 	}
 }
 

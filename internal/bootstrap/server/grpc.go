@@ -25,8 +25,10 @@ import (
 // is wired into the chain after ServiceLevelInterceptor so per-SL
 // caps (#499) can short-circuit before handlers run. peers is the
 // token that the other nodes send, if they have one.
+//
+// With these options Stop waits for the requests that it cancels: see StopGRPC.
 func BuildGRPCOpts(v *auth.Validator, peers auth.PeerToken, certPath, keyPath, caBundle string, quota *apiserver.SLQuotaController) ([]grpc.ServerOption, error) {
-	opts := []grpc.ServerOption{cluster.AllowPings()}
+	opts := []grpc.ServerOption{cluster.AllowPings(), grpc.WaitForHandlers(true)}
 
 	tlsCfg, err := tlsConfig(certPath, keyPath, caBundle)
 	if err != nil {
