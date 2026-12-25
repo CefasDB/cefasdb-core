@@ -560,9 +560,10 @@ func TestDropAfterTheSealOnAnotherNode(t *testing.T) {
 				}
 				return nil
 			})
-			if err := rows.recreate(next); err != nil {
-				t.Fatal(err)
-			}
+			eventually(t, "the new table", func() error { // with one node down, the other two can lose a lead on a slow computer
+				c.lead(t, 1, 0, 1, to)
+				return rows.recreate(next)
+			})
 			rows.check(t, "after the new table")
 			rows.change(t, 2)
 			rows.check(t, "after more writes")

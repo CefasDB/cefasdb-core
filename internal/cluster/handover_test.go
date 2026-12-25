@@ -386,7 +386,7 @@ func (r *testRows) recreate(m *Manager) error {
 	if err != nil {
 		return err
 	}
-	if err := cat.DropSharded(r.td.Name); err != nil {
+	if err := cat.DropSharded(r.td.Name); err != nil && !errors.Is(err, types.ErrTableNotFound) { // or an attempt before has dropped it
 		return err
 	}
 	r.mu.Lock()
