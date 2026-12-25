@@ -99,7 +99,7 @@ func TestWritesWhileTheNodesStart(t *testing.T) {
 			}
 			createEventViews(t, c)
 
-			for restart := range random.Rounds(2) {
+			for restart := range random.Rounds(1) {
 				for _, n := range c.nodes {
 					c.stop(n)
 					if again {

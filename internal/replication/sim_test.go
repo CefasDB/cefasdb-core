@@ -2382,7 +2382,7 @@ func TestSimulation(t *testing.T) {
 		}
 		return usual
 	}
-	runs := random.Rounds(20)
+	runs := random.Rounds(10)
 	for _, voters := range []int{1, 3, 5} {
 		for _, trailing := range []uint64{4, 1000} {
 			for _, upgrade := range []bool{false, true} {

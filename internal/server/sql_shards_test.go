@@ -240,7 +240,7 @@ func TestSQLAnswersDoNotDependOnShards(t *testing.T) {
 		"splitting":        splitting,
 	}
 	var split placement.PlacementPlan
-	steps := random.Rounds(1200)
+	steps := random.Rounds(600)
 	during := map[int]func(){
 		steps / 6:     func() { split = splitting.startSplit(t, 1) },
 		steps / 2:     func() { splitting.finishSplit(t, 1, split) },

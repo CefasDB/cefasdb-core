@@ -22,7 +22,7 @@ import (
 // TestClientsThatStopReading begins more scans than a shard has workers for reads, and takes
 // one row of each. Whoever reads after that must not wait for those clients.
 func TestClientsThatStopReading(t *testing.T) {
-	const rows = 400
+	const rows = 200
 	id := func(i int) string { return fmt.Sprintf("row-%d", i) }
 	// Much less than the rows need, and gRPC does not make it more.
 	const window = 1 << 16

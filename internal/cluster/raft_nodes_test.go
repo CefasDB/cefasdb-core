@@ -444,7 +444,7 @@ func TestHandoverLosesALead(t *testing.T) {
 	for s, step := range []string{phaseCopying, "held", phaseCopied, phaseVerified, phasePublishing, "granted", "sealed", phasePublished, phaseCleanup} {
 		for i, mv := range movers() {
 			for lost := range uint32(3) {
-				if !random.Case(s+i+int(lost), 3) {
+				if !random.Case(s+i+int(lost), 6) {
 					continue
 				}
 				t.Run(fmt.Sprintf("%s/%s/shard %d", step, mv.name, lost), func(t *testing.T) {

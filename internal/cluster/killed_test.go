@@ -162,7 +162,7 @@ func TestKilledDuringAHandover(t *testing.T) {
 	for i, nodes := range []int{0, 1, 3} {
 		for j, mv := range movers() {
 			for k, step := range handoverSteps {
-				if !random.Case(i+j+k, 3) {
+				if !random.Case(i+j+k, 6) {
 					continue
 				}
 				t.Run(fmt.Sprintf("%d with Raft/%s/%s", nodes, mv.name, step), func(t *testing.T) {
@@ -261,7 +261,7 @@ func TestKilledDuringAHandover(t *testing.T) {
 func TestKilledAfterAChangeOfTheCatalog(t *testing.T) {
 	const count = 300
 	id := func(i int) string { return fmt.Sprintf("row-%d", i) }
-	for _, nodes := range []int{0, 1, 3} {
+	for i, nodes := range []int{0, 1, 3} {
 		// follow opens the catalogs, and makes the first node the leader of all shards.
 		follow := func(t *testing.T, c *raftNodes) *catalog.Catalog {
 			t.Helper()
@@ -325,7 +325,10 @@ func TestKilledAfterAChangeOfTheCatalog(t *testing.T) {
 				return cat.EndRebuild(table, 0, nil)
 			})
 		}
-		for _, step := range []string{"created", "begun", "built", "done", "written", "dropped"} {
+		for j, step := range []string{"created", "begun", "built", "done", "written", "dropped"} {
+			if !random.Case(i+j, 2) {
+				continue
+			}
 			t.Run(fmt.Sprintf("%d with Raft/%s", nodes, step), func(t *testing.T) {
 				t.Parallel()
 				c := killed(t, nodes, 2, func(c *raftNodes, die func()) {

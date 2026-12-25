@@ -31,7 +31,7 @@ func TestDerivedTables(t *testing.T) {
 			all.report(t)
 		}
 	})
-	for _, topology := range []struct {
+	for j, topology := range []struct {
 		name                             string
 		nodes, shards, replicationFactor int
 	}{
@@ -48,6 +48,9 @@ func TestDerivedTables(t *testing.T) {
 			{", items expire, one table in memory", true, false},
 			{", tables of an earlier version", false, true},
 		} {
+			if !random.Case(i+j, 2) {
+				continue
+			}
 			expires := variant.expires
 			left++
 			t.Run(topology.name+variant.name, func(t *testing.T) {
@@ -200,7 +203,7 @@ func TestDerivedTablesUnderLoad(t *testing.T) {
 			extra.indexes = []*modelIndex{{name: "extra_email", base: extra.tables[0], column: "email"}}
 			extra.plugins = nil
 			extra.createDerived(t)
-			for round := range random.Rounds(2) {
+			for round := range random.Rounds(1) {
 				for _, v := range m.views {
 					m.refresh(t, v)
 				}

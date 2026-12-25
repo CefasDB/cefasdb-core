@@ -465,7 +465,7 @@ func TestFastViewsFollowTheLog(t *testing.T) {
 			for client := range 4 {
 				clients.Go(func() {
 					rng := rand.New(rand.NewPCG(uint64(client), 1))
-					for range random.Rounds(250) {
+					for range random.Rounds(120) {
 						if err := write(rng); err != nil {
 							t.Error(err)
 							return

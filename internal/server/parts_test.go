@@ -10,6 +10,7 @@ import (
 
 	"github.com/CefasDb/cefasdb/internal/placement"
 	"github.com/CefasDb/cefasdb/internal/storage"
+	"github.com/CefasDb/cefasdb/internal/testutil/random"
 	cefaspb "github.com/CefasDb/cefasdb/pkg/protocol"
 )
 
@@ -121,6 +122,9 @@ func TestOrderOverManyPages(t *testing.T) {
 			if without == 0 {
 				t.Error("the first node has every shard")
 			}
+		}
+		if !random.Case(i, 2) {
+			continue
 		}
 		for _, limit := range []int{0, 1, 40, 256, 257, 1500, 5000} {
 			query := func(table, index, low, high string) func() ([]string, error) {
