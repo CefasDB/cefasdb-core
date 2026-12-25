@@ -49,12 +49,13 @@ func raftConfigs(t *testing.T, count, shards, replicationFactor int) (cfgs []Con
 			MuxAddr:           peers[fmt.Sprintf("n%d", i)],
 			Peers:             peers,
 			Bootstrap:         i == 0 || replicationFactor > 0,
-			HeartbeatMS:       200,
-			ElectionMS:        400,
-			LeaderLeaseMS:     200,
-			CommitMS:          10,
-			ApplyTimeout:      2 * time.Second,
-			LogOutput:         io.Discard,
+			// Shorter ones make the leaders give up on a busy machine: see startMultiRaftServerNodes.
+			HeartbeatMS:   500,
+			ElectionMS:    1000,
+			LeaderLeaseMS: 500,
+			CommitMS:      10,
+			ApplyTimeout:  2 * time.Second,
+			LogOutput:     io.Discard,
 		})
 	}
 	return cfgs

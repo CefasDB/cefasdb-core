@@ -266,10 +266,11 @@ func startMultiRaftServerNodes(t *testing.T, nodeCount, shards, replicationFacto
 			PeerHTTPAddrs:     httpAddrs,
 			PeerGRPCAddrs:     grpcAddrs,
 			Bootstrap:         true,
-			// Shorter ones make the leaders give up all the time on a busy machine.
-			HeartbeatMS:   200,
-			ElectionMS:    400,
-			LeaderLeaseMS: 200,
+			// Shorter ones make the leaders give up on a busy machine: with 200 ms the CI, which runs four
+			// packages with the race detector on four processors, lost a leader in every third run.
+			HeartbeatMS:   500,
+			ElectionMS:    1000,
+			LeaderLeaseMS: 500,
 			CommitMS:      10,
 			ApplyTimeout:  2 * time.Second,
 			LogOutput:     node.log,
