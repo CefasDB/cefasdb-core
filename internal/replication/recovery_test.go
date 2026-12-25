@@ -40,6 +40,7 @@ type group struct {
 func startGroup(t testing.TB, trailing uint64, strict bool) *group {
 	t.Helper()
 	g, addrs := &group{t: t}, freeAddrs(t, 3)
+	t.TempDir() // the first one, so that the nodes stop before the directories go
 	t.Cleanup(func() {
 		for _, s := range g.all {
 			if s.raft != nil {
