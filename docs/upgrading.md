@@ -41,6 +41,8 @@ the last section.
   applies its Raft log once more, as every start did until now. Meanwhile the
   node no longer answers with old rows: requests wait, and fail with
   `Unavailable` (503) after 10 seconds. Later starts go on where the node was.
+  Give each node time before you stop the next one: see "Rolling restarts"
+  below.
 - Soon after its first start, a node writes a snapshot of each shard that has none
   yet. That happens once, and takes as much disk as the rows of the shard.
 - Do not split a shard or move a range while nodes of both versions run.
@@ -183,6 +185,14 @@ not an empty list.
   every shard has a leader: see `cefasctl cluster status`. Before that, stop the nodes that
   have left the cluster. They do not always know that they have, and could get its vote. This
   is as before.
+- **Rolling restarts.** Give each node time before you stop the next one. `/readyz` says ok as
+  soon as a node knows the leaders, but the node confirms no write before it has read its Raft
+  log since the last snapshot. If the next node stops before that, writes wait until the first
+  one is through, and the leader can lose its lead meanwhile. That is as before, but shorter:
+  with 250,000 entries in the log a restarted node needed 2 seconds, and 6 to 7 with 0.9.4. The
+  first start after the upgrade takes about as long as a start of 0.9.4, and several times as
+  long on a busy disk. Nothing shows how far a node is. Only at its first start, it answers no
+  request before it is through.
 - **Splits and range moves** no longer need the writes to stop, and can be tried
   again on any node after an error. Clients that write faster than the rows are
   copied are slowed down. `--writes-quiesced` has no effect any more. For the end of
