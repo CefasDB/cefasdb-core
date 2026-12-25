@@ -123,12 +123,12 @@ func TestPITRReplayWaitsForInFlightNativeWrite(t *testing.T) {
 		t.Fatalf("cancelled wait = %v", err)
 	}
 
-	register := func(desc types.TableDescriptor) error {
+	register := func(desc types.TableDescriptor) (types.TableDescriptor, error) {
 		raw, err := json.Marshal(desc)
 		if err != nil {
-			return err
+			return desc, err
 		}
-		return db.Set(storage.KeyCatalog(desc.Name), raw)
+		return desc, db.Set(storage.KeyCatalog(desc.Name), raw)
 	}
 	restoreDone := make(chan error, 1)
 	t.Cleanup(func() { release(); requireLockTestSuccess(t, <-restoreDone) })
@@ -327,13 +327,13 @@ func TestRestoreHonoursRequestContext(t *testing.T) {
 		t.Fatal(err)
 	}
 	registered := 0
-	register := func(desc types.TableDescriptor) error {
+	register := func(desc types.TableDescriptor) (types.TableDescriptor, error) {
 		registered++
 		raw, err := json.Marshal(desc)
 		if err != nil {
-			return err
+			return desc, err
 		}
-		return db.Set(storage.KeyCatalog(desc.Name), raw)
+		return desc, db.Set(storage.KeyCatalog(desc.Name), raw)
 	}
 
 	_, err := db.RestoreTableFromBackupWithOptionsCtx(canceledContext(), "snap", td.Name, "logs_early", RestoreOptions{}, register)

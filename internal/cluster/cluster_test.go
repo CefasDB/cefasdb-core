@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"net"
 	"os"
 	"path/filepath"
 	"testing"
@@ -16,20 +15,11 @@ import (
 	"github.com/CefasDb/cefasdb/internal/replication"
 	"github.com/CefasDb/cefasdb/internal/routing"
 	pebble "github.com/CefasDb/cefasdb/internal/storage/adapter/pebble"
+	"github.com/CefasDb/cefasdb/internal/testutil/ports"
 	"github.com/CefasDb/cefasdb/internal/testutil/wait"
 	"github.com/CefasDb/cefasdb/pkg/types"
 	pebbledb "github.com/cockroachdb/pebble"
 )
-
-func pickPort(t testing.TB) string {
-	t.Helper()
-	l, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("listen: %v", err)
-	}
-	defer l.Close()
-	return l.Addr().String()
-}
 
 func TestRouterDistributesKeys(t *testing.T) {
 	r := routing.NewRouter(4)
@@ -254,29 +244,11 @@ func TestManagerPreservesLegacyModuloForExistingShardState(t *testing.T) {
 	}
 }
 
-func TestRouteForPKRejectsStaleEpoch(t *testing.T) {
-	mgr, err := cluster.Open(context.Background(), cluster.Config{
-		Root:      t.TempDir(),
-		Shards:    2,
-		SelfID:    "n0",
-		LogOutput: io.Discard,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer mgr.Close()
-
-	_, err = mgr.RouteForPK([]byte("k"), mgr.RoutingEpoch()+1)
-	if !errors.Is(err, cluster.ErrStaleRoute) {
-		t.Fatalf("error = %v, want ErrStaleRoute", err)
-	}
-}
-
 func TestManagerSeparatesRaftStore(t *testing.T) {
 	if testing.Short() {
 		t.Skip("short")
 	}
-	addr := pickPort(t)
+	addr := ports.Free(t)
 	mgr, err := cluster.Open(context.Background(), cluster.Config{
 		Root:          t.TempDir(),
 		Shards:        1,
@@ -320,8 +292,8 @@ func TestMultiShardCluster(t *testing.T) {
 	muxAddrs := make([]string, nodes)
 	httpAddrs := make([]string, nodes)
 	for i := range muxAddrs {
-		muxAddrs[i] = pickPort(t)
-		httpAddrs[i] = "http://" + pickPort(t)
+		muxAddrs[i] = ports.Free(t)
+		httpAddrs[i] = "http://" + ports.Free(t)
 	}
 	peers := map[string]string{}
 	httpPeers := map[string]string{}

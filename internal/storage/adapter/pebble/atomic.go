@@ -114,7 +114,7 @@ func lockPrimaryKeys(keys [][]byte) func() {
 // Concurrency: writers contending on the same primary key serialize
 // on a per-key mutex; writers on different keys run in parallel.
 // Multi-shard deployments serialize naturally via the Raft FSM.
-func (d *DB) AtomicUpdate(td types.TableDescriptor, keyAttrs types.Item, opts AtomicOptions) (AtomicResult, error) {
+func (d *DB) AtomicUpdate(td types.TableDescriptor, keyAttrs types.Item, opts AtomicOptions) (res AtomicResult, err error) {
 	if err := d.checkWritePressure(); err != nil {
 		return AtomicResult{}, err
 	}
@@ -142,13 +142,18 @@ func (d *DB) AtomicUpdate(td types.TableDescriptor, keyAttrs types.Item, opts At
 		return AtomicResult{}, fmt.Errorf("condition: %w", err)
 	}
 
-	guard := d.lockPrimaryKey(primaryKey)
-	defer guard.unlock()
+	d.memoryKeep(td)
+	w, err := d.lockRow(td, primaryKey)
+	if err != nil {
+		return AtomicResult{}, err
+	}
+	defer w.unlock()
+	td = w.table
 	// Reserved immediately before the sequence allocation below and
 	// released after the commit returned.
 	var stream nativeStreamReservation
 	defer stream.done()
-	prior, err := d.snapshotGet(primaryKey)
+	prior, err := d.readPrimary(primaryKey)
 	if err != nil && !errors.Is(err, ErrNotFound) {
 		return AtomicResult{}, fmt.Errorf("read prior: %w", err)
 	}
@@ -270,6 +275,9 @@ func (d *DB) AtomicUpdate(td types.TableDescriptor, keyAttrs types.Item, opts At
 		return AtomicResult{}, fmt.Errorf("plan text: %w", err)
 	}
 	ttlOps = append(ttlOps, textOps...)
+	if err := w.changed(priorItem, newItem); err != nil {
+		return AtomicResult{}, err
+	}
 
 	b := d.Batch()
 	defer b.Close()
@@ -296,13 +304,10 @@ func (d *DB) AtomicUpdate(td types.TableDescriptor, keyAttrs types.Item, opts At
 			return AtomicResult{}, fmt.Errorf("change log: %w", err)
 		}
 	}
-	if err := d.CommitBatch(b); err != nil {
+	if err := w.commit(b); err != nil {
 		return AtomicResult{}, err
 	}
-	if isMemoryTable(td) {
-		d.memorySet(td.Name, primaryKey, encoded)
-	}
-	res := AtomicResult{Item: newItem, OldItem: priorItem, Returned: returned, Created: created}
+	res = AtomicResult{Item: newItem, Returned: returned, Created: created}
 	if dedupKey != "" {
 		d.atomicDedupStore(dedupKey, res, time.Now())
 	}
@@ -430,7 +435,6 @@ func (d *DB) atomicDedupRemove(elem *list.Element) {
 func cloneAtomicResult(in AtomicResult) AtomicResult {
 	return AtomicResult{
 		Item:     cloneItemDeep(in.Item),
-		OldItem:  cloneItemDeep(in.OldItem),
 		Returned: cloneAttrValues(in.Returned),
 		Created:  in.Created,
 	}

@@ -29,7 +29,7 @@ func cdcAliasBase(name string) (string, bool) {
 // through cdcAliasBase / MV fallback. Used by the CDC alias path to
 // validate the underlying base table exists.
 func (c *Catalog) describeUncached(name string) (types.TableDescriptor, error) {
-	c.mu.RLock()
+	c.rlock()
 	td, ok := c.tables[name]
 	c.mu.RUnlock()
 	if ok {
@@ -47,10 +47,8 @@ func (c *Catalog) describeUncached(name string) (types.TableDescriptor, error) {
 		return types.TableDescriptor{}, fmt.Errorf("decode descriptor: %w", err)
 	}
 	_ = domain.NormalizeDescriptor(&fresh)
-	c.mu.Lock()
-	c.tables[fresh.Name] = domain.CloneTableDescriptor(fresh)
-	c.mu.Unlock()
-	return domain.CloneTableDescriptor(fresh), nil
+	c.remember(storage.KeyCatalog(name))
+	return fresh, nil
 }
 
 // cdcSyntheticDescriptor builds the synthetic descriptor surface a

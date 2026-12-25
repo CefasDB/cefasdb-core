@@ -96,7 +96,7 @@ func submitFutures(w *applyWindow, futures []gatedFuture, requests []*applyReq, 
 			if i == 1 {
 				group = append(group, merged)
 			}
-			w.track(f, group)
+			w.track(pendingApply{future: f, reqs: group})
 		}
 		w.close()
 		close(drained)
@@ -119,6 +119,25 @@ func checkApplyResults(t *testing.T, requests []*applyReq, merged *applyReq, app
 		}
 		if err := <-r.done; !errors.Is(err, want) {
 			t.Fatalf("request %d got %v, want %v", i, err, want)
+		}
+	}
+}
+
+// TestDoneOnlyIfConfirmed: what hangs on a command happens only if the group has the command.
+func TestDoneOnlyIfConfirmed(t *testing.T) {
+	t.Parallel()
+	over := make(chan struct{})
+	close(over)
+	for i, f := range []gatedFuture{
+		{release: over},
+		{release: over, failure: hraft.ErrEnqueueTimeout}, // it never came into the log
+		{release: over, failure: hraft.ErrLeadershipLost},
+		{release: over, result: errors.New("apply failed")},
+	} {
+		done := 0
+		pendingApply{future: f, done: func() { done++ }}.finish()
+		if want := i == 0; (done == 1) != want || done > 1 {
+			t.Errorf("command %d, with the error %v and the result %v: done %d times", i, f.failure, f.result, done)
 		}
 	}
 }

@@ -27,8 +27,9 @@ func registerQuery(root *cobra.Command) {
 		Use:   "query",
 		Short: "Run a partition-key query (optionally bounded by sort-key range)",
 		Long: `Mirrors aws dynamodb query, restricted to the cefas gRPC surface:
-the partition key is exact-match, and the sort key supports a BETWEEN
-range via --sk-low / --sk-high.
+the partition key is exact-match, and the sort key supports a range via
+--sk-low / --sk-high. It has the items from --sk-low up to, but without,
+--sk-high.
 
 Example:
   cefas query \
@@ -100,7 +101,7 @@ Example:
 	f.StringVar(&table, "table-name", "", "Target table (required)")
 	f.StringVar(&pkArg, "pk-value", "", "DynamoDB-JSON attribute value for the partition key (required)")
 	f.StringVar(&skLowArg, "sk-low", "", "DynamoDB-JSON attribute value (inclusive lower bound on sort key)")
-	f.StringVar(&skHighArg, "sk-high", "", "DynamoDB-JSON attribute value (inclusive upper bound on sort key)")
+	f.StringVar(&skHighArg, "sk-high", "", "DynamoDB-JSON attribute value (exclusive upper bound on sort key)")
 	f.StringVar(&indexName, "index-name", "", "Query a secondary index by name")
 	f.IntVar(&limit, "limit", 0, "Cap the number of items returned (0 = no cap)")
 	f.BoolVar(&consistentRead, "consistent-read", false, "Strong consistency: routes through the leader + barrier")

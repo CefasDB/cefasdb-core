@@ -99,7 +99,7 @@ func (*delayedFirstCommit) LeaderHTTPAddr() string      { return "" }
 func (*delayedFirstCommit) Barrier(time.Duration) error { return nil }
 func (r *delayedFirstCommit) Replicate(b []byte) error {
 	r.once.Do(func() { time.Sleep(25 * time.Millisecond) })
-	return r.db.ApplyCommittedBatch(b)
+	return r.db.ApplyCommittedBatch(b, nil)
 }
 
 func TestRetentionConditionalPutHasExactlyOneWinner(t *testing.T) {

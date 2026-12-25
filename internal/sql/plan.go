@@ -28,8 +28,10 @@ type PlanDropTable struct {
 
 // PlanGetItem is the primary-key lookup path.
 type PlanGetItem struct {
-	Table string
-	Key   types.Item
+	Table   string
+	Key     types.Item
+	Project []string // nil → all attributes
+	Count   bool     // return AffectedRows = 0 or 1 instead of the row
 }
 
 // PlanQuery is a primary or GSI range scan.
@@ -37,8 +39,7 @@ type PlanQuery struct {
 	Table      string
 	IndexName  string // "" → primary
 	PKValue    types.AttributeValue
-	SKLow      types.AttributeValue // T == AttrNull means open low
-	SKHigh     types.AttributeValue // T == AttrNull means open high
+	Keys       pebble.KeyRange // of the sort key; the executor sets the order
 	Limit      int
 	Project    []string // nil → all attributes
 	OrderDesc  bool
@@ -70,8 +71,11 @@ type PlanSpatial struct {
 	Table      string
 	IndexName  string
 	Query      pebble.SpatialQuery
+	Limit      int
 	Project    []string
 	Descriptor types.TableDescriptor
+	PostFilter Expr // the WHERE conditions besides the spatial one; may be nil
+	Count      bool
 }
 
 // PlanANN ranks table rows by a vector distance resolved from an ann

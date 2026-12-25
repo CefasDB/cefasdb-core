@@ -79,10 +79,10 @@ func (r *textReplication) Replicate(raw []byte) error {
 	if r.failBefore {
 		return errors.New("fixture unavailable")
 	}
-	if err := r.primary.ApplyCommittedBatch(raw); err != nil {
+	if err := r.primary.ApplyCommittedBatch(raw, nil); err != nil {
 		return err
 	}
-	if err := r.replica.ApplyCommittedBatch(raw); err != nil {
+	if err := r.replica.ApplyCommittedBatch(raw, nil); err != nil {
 		return err
 	}
 	r.batches++

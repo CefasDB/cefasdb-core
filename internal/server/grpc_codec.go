@@ -158,7 +158,7 @@ func pbKeyBytes(in map[string]*cefaspb.AttributeValue, ks types.KeySchema) (pk, 
 	if err != nil {
 		return nil, nil, fmt.Errorf("SK %q: %w", ks.SK, err)
 	}
-	sk, err = storage.AttrCanonicalBytes(skValue)
+	sk, err = storage.SortKey(ks, skValue)
 	if err != nil {
 		return nil, nil, fmt.Errorf("SK %q: %w", ks.SK, err)
 	}
@@ -272,7 +272,7 @@ func pbToTableDescriptor(td *cefaspb.TableDescriptor) types.TableDescriptor {
 func tableDescriptorToPB(td types.TableDescriptor) *cefaspb.TableDescriptor {
 	out := &cefaspb.TableDescriptor{
 		Name:                 td.Name,
-		KeySchema:            &cefaspb.KeySchema{Pk: td.KeySchema.PK, Sk: td.KeySchema.SK},
+		KeySchema:            &cefaspb.KeySchema{Pk: td.KeySchema.PK, Sk: td.KeySchema.SK, Ordered: td.KeySchema.Ordered},
 		StorageClass:         td.StorageClass,
 		MemoryFootprintBytes: td.MemoryFootprintBytes,
 		LatestStreamArn:      td.LatestStreamArn,

@@ -1,6 +1,7 @@
 package storage
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"strings"
@@ -442,7 +443,7 @@ func (n cmpNode) eval(item types.Item, b map[string]types.AttributeValue) (bool,
 	if !lok || !rok {
 		return false, nil
 	}
-	c, err := compareAV(lv, rv)
+	c, err := CompareValues(lv, rv)
 	if err != nil {
 		return false, err
 	}
@@ -483,24 +484,23 @@ func (n betweenNode) eval(item types.Item, b map[string]types.AttributeValue) (b
 	if err != nil {
 		return false, err
 	}
-	cl, err := compareAV(v, lo)
+	cl, err := CompareValues(v, lo)
 	if err != nil {
 		return false, err
 	}
-	ch, err := compareAV(v, hi)
+	ch, err := CompareValues(v, hi)
 	if err != nil {
 		return false, err
 	}
 	return cl >= 0 && ch <= 0, nil
 }
 
-// compareAV returns -1 / 0 / +1 mirroring bytes.Compare semantics. The
-// two values must share a comparable type (S/N/B). Mixing types is
+// CompareValues returns -1 / 0 / +1 mirroring bytes.Compare semantics. The
+// two values must share a comparable type (S/N/B/BOOL). Mixing types is
 // an error because comparing "abc" < 5 has no defined answer in this
-// data model. For numbers we compare lexicographically on the
-// canonical decimal text — callers feeding numbers MUST normalize
-// upstream (e.g. always send "5" not "05").
-func compareAV(a, b types.AttributeValue) (int, error) {
+// data model. Numbers compare by value, exactly; what is no number, by its
+// text.
+func CompareValues(a, b types.AttributeValue) (int, error) {
 	if a.T != b.T {
 		return 0, fmt.Errorf("cannot compare attribute types %d and %d", a.T, b.T)
 	}
@@ -508,9 +508,12 @@ func compareAV(a, b types.AttributeValue) (int, error) {
 	case types.AttrS:
 		return strings.Compare(a.S, b.S), nil
 	case types.AttrN:
+		if order, err := CompareNumbers(a.N, b.N); err == nil {
+			return order, nil
+		}
 		return strings.Compare(a.N, b.N), nil
 	case types.AttrB:
-		return bytesCompare(a.B, b.B), nil
+		return bytes.Compare(a.B, b.B), nil
 	case types.AttrBOOL:
 		ai := boolToInt(a.BOOL)
 		bi := boolToInt(b.BOOL)
@@ -528,32 +531,6 @@ func compareAV(a, b types.AttributeValue) (int, error) {
 func boolToInt(b bool) int {
 	if b {
 		return 1
-	}
-	return 0
-}
-
-func bytesCompare(a, b []byte) int {
-	switch {
-	case len(a) < len(b) && commonPrefixCmp(a, b) == 0:
-		return -1
-	case len(a) > len(b) && commonPrefixCmp(a, b) == 0:
-		return 1
-	}
-	return commonPrefixCmp(a, b)
-}
-
-func commonPrefixCmp(a, b []byte) int {
-	n := len(a)
-	if len(b) < n {
-		n = len(b)
-	}
-	for i := 0; i < n; i++ {
-		switch {
-		case a[i] < b[i]:
-			return -1
-		case a[i] > b[i]:
-			return 1
-		}
 	}
 	return 0
 }

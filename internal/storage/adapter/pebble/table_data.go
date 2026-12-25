@@ -29,28 +29,19 @@ func (d *DB) DeleteTableData(table string) error {
 	if err := b.DeleteRange(lower, upper, nil); err != nil {
 		return fmt.Errorf("delete table data: %w", err)
 	}
-	if err := d.CommitBatch(b); err != nil {
-		return err
-	}
-	d.memoryDropTable(table)
-	return nil
+	return d.CommitBatch(b)
 }
 
 // TableHasData reports whether any key is stored under the table.
-func (d *DB) TableHasData(table string) (bool, error) {
-	lower, upper := storage.PrefixTable(table)
-	it, err := d.Iter(lower, upper)
+func (d *DB) TableHasData(table string) (bool, error) { return d.hasKeys(storage.PrefixTable(table)) }
+
+// hasKeys reports whether any key is in [lower, upper). Like Get, it bypasses the read lane.
+func (d *DB) hasKeys(lower, upper []byte) (bool, error) {
+	it, err := d.iterNoLane(lower, upper)
 	if err != nil {
 		return false, err
 	}
 	defer it.Close()
 	found := it.First()
 	return found, it.Error()
-}
-
-func (d *DB) memoryDropTable(table string) {
-	d.memMu.Lock()
-	defer d.memMu.Unlock()
-	delete(d.memTables, table)
-	delete(d.memLoaded, table)
 }

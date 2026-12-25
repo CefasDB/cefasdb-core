@@ -245,36 +245,14 @@ func writeFixedLoad(t *testing.T, mgr *cluster.Manager, td types.TableDescriptor
 	distribution := activeShardDistribution(mgr.Placement())
 	for _, record := range records {
 		pk, item := fixedItem(t, record)
-		shard, err := mgr.RouteForPK(pk, 0)
-		if err != nil {
-			t.Fatalf("route %s: %v", record.ID, err)
-		}
-		distribution[fmt.Sprintf("%d", shard.ID)]++
-
 		begin := time.Now()
-		targets, err := mgr.WriteTargetsForPK(pk, 0)
+		err := mgr.Route(context.Background(), pk, func(sh *cluster.Shard) error {
+			distribution[fmt.Sprintf("%d", sh.ID)]++
+			return sh.Storage.PutItemWith(td, item, pebble.PutOptions{})
+		})
 		if err != nil {
-			t.Fatalf("write targets %s: %v", record.ID, err)
+			t.Fatalf("put %s: %v", record.ID, err)
 		}
-		if targets.Primary == nil || targets.Primary.Storage == nil {
-			targets.Release()
-			t.Fatalf("missing primary target for %s", record.ID)
-		}
-		if err := targets.Primary.Storage.PutItemWith(td, item, pebble.PutOptions{}); err != nil {
-			targets.Release()
-			t.Fatalf("put primary %s: %v", record.ID, err)
-		}
-		for _, mirror := range targets.Mirrors {
-			if mirror == nil || mirror.Storage == nil {
-				targets.Release()
-				t.Fatalf("missing mirror target for %s", record.ID)
-			}
-			if err := mirror.Storage.PutItemWith(td, item, pebble.PutOptions{}); err != nil {
-				targets.Release()
-				t.Fatalf("put mirror %s: %v", record.ID, err)
-			}
-		}
-		targets.Release()
 		latencies = append(latencies, time.Since(begin))
 	}
 	elapsed := time.Since(started).Seconds()
@@ -304,12 +282,11 @@ func verifyFixedRecords(t *testing.T, mgr *cluster.Manager, td types.TableDescri
 	var reads, errors int
 	for _, record := range records {
 		pk, _ := fixedItem(t, record)
-		shard, err := mgr.RouteForPK(pk, 0)
-		if err != nil {
-			errors++
-			continue
-		}
-		item, err := shard.Storage.GetItem(td.Name, td.KeySchema, types.Item{"id": sAttr(record.ID)})
+		var item types.Item
+		err := mgr.Route(context.Background(), pk, func(sh *cluster.Shard) (err error) {
+			item, err = sh.Storage.GetItem(td.Name, td.KeySchema, types.Item{"id": sAttr(record.ID)})
+			return err
+		})
 		if err != nil {
 			errors++
 			continue

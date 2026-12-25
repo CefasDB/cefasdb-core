@@ -2,6 +2,7 @@ package table_test
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -24,7 +25,7 @@ func newHandlers(t *testing.T) (*tablehttp.Handlers, *pebble.DB, *catalog.Catalo
 	if err != nil {
 		t.Fatalf("catalog: %v", err)
 	}
-	return tablehttp.New(cat, nil), db, cat, func() { _ = db.Close() }
+	return tablehttp.New(cat, tablehttp.Changes{}), db, cat, func() { _ = db.Close() }
 }
 
 func TestHandleTablesCreateRoundTrip(t *testing.T) {
@@ -188,7 +189,10 @@ func TestHandleTablesCreateFansOut(t *testing.T) {
 	}
 
 	var fanned types.TableDescriptor
-	h := tablehttp.New(cat, func(td types.TableDescriptor) { fanned = td })
+	h := tablehttp.New(cat, tablehttp.Changes{Create: func(_ context.Context, td types.TableDescriptor) (types.TableDescriptor, error) {
+		fanned = td
+		return td, cat.Create(td)
+	}})
 
 	body := bytes.NewBufferString(`{"name":"events","keySchema":{"pk":"id"}}`)
 	req := httptest.NewRequest(http.MethodPost, "/v1/tables", body)

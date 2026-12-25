@@ -34,8 +34,9 @@ func (b *QueryBuilder) PK(v types.AttributeValue) *QueryBuilder {
 	return b
 }
 
-// SKBetween restricts the sort-key range to [lo, hi]; either bound may
-// be the zero (AttrNull) AttributeValue to leave that side open.
+// SKBetween restricts the sort-key range to [lo, hi): unlike BETWEEN in SQL,
+// it leaves out the item with the sort key hi. Either bound may be the zero
+// (AttrNull) AttributeValue to leave that side open.
 func (b *QueryBuilder) SKBetween(lo, hi types.AttributeValue) *QueryBuilder {
 	if lo.T != types.AttrNull {
 		b.req.SkLow = attrToPB(lo)

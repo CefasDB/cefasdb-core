@@ -55,6 +55,42 @@ For example, a service that owns the table `orders` and nothing else can
 receive `cefas:table:create:orders`, `cefas:table:describe:orders`,
 `cefas:item:read:orders` and `cefas:item:write:orders`.
 
+## Calls between the nodes
+
+The nodes of a cluster with several shards call each other over gRPC, on the
+same port that clients use: to read a shard that a node does not have, to build
+a view or a global index, and to clear the rows of a table that was dropped.
+Those methods are in the service `cefas.v1.Replica`. They check no scopes.
+
+With identity configured, a node refuses calls without a token. Give all nodes
+the same secret, a long random value:
+
+- in the configuration file: `identity.peerToken`
+- in the environment: `CEFAS_IDENTITY_PEER_TOKEN`
+- in the Helm chart: the name of a Kubernetes Secret in
+  `identity.peerTokenSecretName`, and its key in `identity.peerTokenSecretKey`
+
+```sh
+kubectl create secret generic cefas-peers --from-literal=token="$(openssl rand -hex 32)"
+```
+
+A node then sends the secret with each call to another one, and only such calls
+can use `cefas.v1.Replica`. It opens nothing else. Without the secret, any valid
+token of a client opens `cefas.v1.Replica`, whatever its scopes. The nodes have
+none, so they refuse each other, and a server that starts says so in its log.
+
+To set the secret on a running cluster, or to change it, restart the nodes one
+after another. Until all have the same one, reads and rebuilds that need another
+node can fail with `Unauthenticated` or `Unavailable`. Reads and writes that one
+node can answer alone go on.
+
+If the gRPC port has TLS (`grpc.tlsCertPath`), the nodes use TLS for these calls
+too. The certificate of each node must be valid for the name or address that
+`cluster.grpcPeers` has for it. With `grpc.mtlsCaPath`, the CA in that file must
+have issued all of them, also for use as a client. Without it, the CA must be one
+that the system knows. Without TLS, the secret and the tokens of clients cross
+the network in the clear.
+
 ## Cluster
 
 | Scope | Grants |

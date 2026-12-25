@@ -10,10 +10,13 @@ import (
 	"flag"
 	"fmt"
 	"log/slog"
+	"maps"
 	"net"
 	"net/http"
 	"os"
 	"os/signal"
+	"slices"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -111,7 +114,7 @@ func main() {
 		streamRetentionCleanupBatch = flag.Int("storage-stream-retention-cleanup-batch-size", 0, "Maximum expired CDC records removed per cleanup tick. 0 inherits config/default.")
 		storageChangeLogMode        = flag.String("storage-changelog-mode", "", "Physical changelog mode: always, streams-only, or off. Empty inherits config/default.")
 		storageAdaptiveMode         = flag.Bool("storage-adaptive-mode", false, "Enable workload-mode adaptive tuner (read/write ratio observer adjusts commitLoop merge cap and retention interval). Off by default.")
-		raftQuorumSync              = flag.Bool("raft-quorum-sync", false, "Sync Raft log and vote writes on each voter")
+		raftQuorumSync              = flag.Bool("raft-quorum-sync", false, "Sync all Raft log writes on each voter (votes are always synced)")
 		raftWindow                  = flag.Int("raft-apply-window", 1, "In-flight proposals (2..4 need -raft-quorum-sync)")
 		writePathMetrics            = flag.Bool("write-path-metrics", false, "Export write stage timings on /metrics")
 		storageKeyLocks             = flag.Bool("storage-key-locks", false, "Use experimental per-key Pebble locks")
@@ -339,12 +342,20 @@ func main() {
 
 	var (
 		db     *pebble.DB
-		cat    *catalog.Catalog
 		mgr    *cluster.Manager
 		raftDB *craft.DB
 	)
 
 	if cfg.Cluster.Shards > 0 {
+		peerOpts, err := bootstrapserver.PeerDialOptions(auth.PeerToken(cfg.Identity.PeerToken), cfg.GRPC.TLSCertPath, cfg.GRPC.TLSKeyPath, cfg.GRPC.MTLSCAPath)
+		if err != nil {
+			logger.Error("grpc options for peers", "err", err)
+			os.Exit(1)
+		}
+		if cfg.Identity.JwksURL != "" && cfg.Identity.PeerToken == "" && len(cfg.Cluster.GRPCPeers) > 1 {
+			logger.Warn("the nodes refuse each other's calls: identity auth is on, and identity.peerToken (CEFAS_IDENTITY_PEER_TOKEN) is not set. " +
+				"Views and global indexes cannot be built, and shards on other nodes cannot be read")
+		}
 		mgr, err = cluster.Open(context.Background(), cluster.Config{
 			QuorumSync:                    *raftQuorumSync,
 			ApplyWindow:                   *raftWindow,
@@ -357,6 +368,7 @@ func main() {
 			Peers:                         cfg.Cluster.Peers,
 			PeerHTTPAddrs:                 cfg.Cluster.HTTPPeers,
 			PeerGRPCAddrs:                 cfg.Cluster.GRPCPeers,
+			PeerDialOptions:               peerOpts,
 			Bootstrap:                     cfg.Cluster.Bootstrap,
 			FsyncOnCommit:                 cfg.Storage.FsyncOnCommit,
 			StorageProfile:                cfg.Storage.Profile,
@@ -389,12 +401,12 @@ func main() {
 		// and gets fanned out to other shards by the API layer.
 		shard0, _ := mgr.Shard(0)
 		db = shard0.Storage
-		cat, err = catalog.New(db)
-		if err != nil {
-			logger.Error("load catalog (shard 0)", "err", err)
-			os.Exit(1)
-		}
 		logger.Info("multi-Raft enabled", "shards", cfg.Cluster.Shards, "mux", cfg.Cluster.MuxAddr, "peers", cfg.Cluster.Peers)
+		for id := range cfg.Cluster.Peers {
+			if id != cfg.Cluster.SelfID && cfg.Cluster.GRPCPeers[id] == "" {
+				logger.Warn("a node has no address in cluster.grpcPeers: reads and rebuilds that need it fail, and new tables keep numeric sort keys in text order", "node", id)
+			}
+		}
 	} else {
 		var err error
 		options := bootstrapserver.StorageOptions(cfg, cfg.Data)
@@ -406,34 +418,6 @@ func main() {
 			os.Exit(1)
 		}
 		defer db.Close()
-		cat, err = catalog.New(db)
-		if err != nil {
-			logger.Error("load catalog", "err", err)
-			os.Exit(1)
-		}
-	}
-
-	// Per-table CDC retention (#521): catalog supplies the override
-	// for any stream-enabled table that declares
-	// StreamSpecification.RetentionSeconds. Zero means "inherit
-	// cluster default".
-	streamRetentionResolver := func(table string) int64 {
-		if cat == nil {
-			return 0
-		}
-		td, err := cat.Describe(table)
-		if err != nil || td.StreamSpecification == nil {
-			return 0
-		}
-		return td.StreamSpecification.RetentionSeconds
-	}
-	db.AttachStreamRetentionResolver(streamRetentionResolver)
-	if mgr != nil {
-		for _, sh := range mgr.Shards() {
-			if sh != nil && sh.Storage != nil {
-				sh.Storage.AttachStreamRetentionResolver(streamRetentionResolver)
-			}
-		}
 	}
 
 	var raftStore *pebble.DB
@@ -495,6 +479,28 @@ func main() {
 		logger.Info("raft attached", "id", cfg.Cluster.SelfID, "bind", cfg.Raft.Bind, "bootstrap", cfg.Cluster.Bootstrap, "peers", cfg.Cluster.Peers, "raftStore", storePath)
 	}
 
+	cat, err := catalog.Open(db)
+	if err != nil {
+		logger.Error("load catalog", "err", err)
+		os.Exit(1)
+	}
+
+	// Per-table CDC retention (#521): catalog supplies the override
+	// for any stream-enabled table that declares
+	// StreamSpecification.RetentionSeconds. Zero means "inherit
+	// cluster default".
+	streamRetentionResolver := func(table string) int64 {
+		td, err := cat.Describe(table)
+		if err != nil || td.StreamSpecification == nil {
+			return 0
+		}
+		return td.StreamSpecification.RetentionSeconds
+	}
+	db.AttachStreamRetentionResolver(streamRetentionResolver)
+	if mgr != nil {
+		mgr.OnOpen(func(sh *cluster.Shard) { sh.Storage.AttachStreamRetentionResolver(streamRetentionResolver) })
+	}
+
 	var validator *auth.Validator
 	if cfg.Identity.JwksURL != "" {
 		var err error
@@ -512,6 +518,8 @@ func main() {
 	}
 
 	runtimeCtx, runtimeCancel := context.WithCancel(context.Background())
+	var background sync.WaitGroup // it uses the stores, so they close after it
+	defer background.Wait()
 	defer runtimeCancel()
 	backupScheduler := pebble.NewScheduledBackupRunner(db, bootstrapserver.ScheduledBackupConfig(cfg, prom, logf))
 
@@ -547,11 +555,11 @@ func main() {
 	if prom != nil {
 		apiSrv.AttachMetrics(prom)
 		if mgr != nil {
-			go metrics.RunShardCollector(runtimeCtx, prom, mgr, 5*time.Second)
+			background.Go(func() { metrics.RunShardCollector(runtimeCtx, prom, mgr, 5*time.Second) })
 		} else if db != nil {
-			go metrics.RunStorageCollector(runtimeCtx, prom, "0", db, raftDB, 5*time.Second)
+			background.Go(func() { metrics.RunStorageCollector(runtimeCtx, prom, "0", db, raftDB, 5*time.Second) })
 			if raftStore != nil {
-				go metrics.RunRaftLogStorageCollector(runtimeCtx, prom, "raft", raftStore, 5*time.Second)
+				background.Go(func() { metrics.RunRaftLogStorageCollector(runtimeCtx, prom, "raft", raftStore, 5*time.Second) })
 			}
 		}
 	}
@@ -571,7 +579,7 @@ func main() {
 		})
 	}
 	if cfg.BackupScheduler.Enabled {
-		go backupScheduler.Run(runtimeCtx)
+		background.Go(func() { backupScheduler.Run(runtimeCtx) })
 		logger.Info("scheduled backups enabled", "interval", cfg.BackupScheduler.Interval, "dryRun", cfg.BackupScheduler.DryRun, "template", cfg.BackupScheduler.NameTemplate, "tables", cfg.BackupScheduler.Tables)
 	}
 	if cfg.Rebalancer.Enabled {
@@ -582,7 +590,7 @@ func main() {
 		} else {
 			ctrl := rebalance.NewController(bootstrapserver.RebalancerConfig(cfg), mgr, prom, nil)
 			ctrl.SetLogger(logf)
-			go ctrl.Run(runtimeCtx)
+			background.Go(func() { ctrl.Run(runtimeCtx) })
 			logger.Info("rebalancer enabled", "mode", cfg.Rebalancer.Mode, "interval", cfg.Rebalancer.Interval, "maxConcurrent", cfg.Rebalancer.MaxConcurrentOperations)
 		}
 	}
@@ -618,12 +626,12 @@ func main() {
 		// effect on the next request.
 		slQuota := server.NewSLQuotaController(cat, nil)
 		cat.OnServiceLevelChanged(slQuota.Invalidate)
-		opts, err := bootstrapserver.BuildGRPCOpts(validator, cfg.GRPC.TLSCertPath, cfg.GRPC.TLSKeyPath, cfg.GRPC.MTLSCAPath, slQuota)
+		opts, err := bootstrapserver.BuildGRPCOpts(validator, auth.PeerToken(cfg.Identity.PeerToken), cfg.GRPC.TLSCertPath, cfg.GRPC.TLSKeyPath, cfg.GRPC.MTLSCAPath, slQuota)
 		if err != nil {
 			logger.Error("grpc opts", "err", err)
 			os.Exit(1)
 		}
-		gsrv = grpc.NewServer(opts...)
+		gsrv = grpc.NewServer(append(opts, server.WaitForCatalog(cat)...)...)
 		var clu server.Cluster
 		if raftDB != nil {
 			clu = raftDB
@@ -738,7 +746,7 @@ func rejectWrites(db *pebble.DB, mgr *cluster.Manager, reason string) {
 		return
 	}
 	for _, sh := range mgr.Shards() {
-		if sh != nil && sh.Storage != nil {
+		if sh.HasReplica() {
 			sh.Storage.RejectWrites(reason)
 		}
 	}
@@ -752,47 +760,62 @@ func transferLeadershipOnShutdown(ctx context.Context, raftDB *craft.DB, mgr *cl
 		if raftDB == nil || !raftDB.IsLeader() {
 			return nil
 		}
-		targetID, targetAddr := firstPeerTarget(selfID, peers, nil)
-		if targetID == "" {
-			return nil
-		}
-		return raftDB.TransferLeadership(targetID, targetAddr, timeout)
+		return transferToAny(ctx, raftDB, otherNodes(selfID, slices.Sorted(maps.Keys(peers)), peers), peers, timeout)
 	}
 	var errs []error
 	for _, sh := range mgr.Shards() {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if sh == nil || sh.Raft == nil || !sh.Raft.IsLeader() {
+		if sh.Raft == nil || !sh.Raft.IsLeader() {
 			continue
 		}
-		targetID, targetAddr := firstPeerTarget(selfID, peers, sh.Voters)
-		if targetID == "" {
-			continue
+		ids := sh.Voters
+		if len(ids) == 0 {
+			ids = slices.Sorted(maps.Keys(peers))
 		}
-		if err := sh.Raft.TransferLeadership(targetID, targetAddr, timeout); err != nil {
+		if err := transferToAny(ctx, sh.Raft, otherNodes(selfID, ids, peers), peers, timeout); err != nil {
 			errs = append(errs, fmt.Errorf("shard %d: %w", sh.ID, err))
 		}
 	}
 	return errors.Join(errs...)
 }
 
-func firstPeerTarget(selfID string, peers map[string]string, voters []string) (string, string) {
-	if len(voters) > 0 {
-		for _, id := range voters {
-			if id == "" || id == selfID {
-				continue
+// otherNodes returns those of the nodes that have an address, without this one.
+func otherNodes(selfID string, ids []string, peers map[string]string) []string {
+	return slices.DeleteFunc(slices.Clone(ids), func(id string) bool { return id == "" || id == selfID || peers[id] == "" })
+}
+
+// leaderOfShard is a craft.DB.
+type leaderOfShard interface {
+	IsLeader() bool
+	CanLead(id string) error
+	TransferLeadership(id, addr string, timeout time.Duration) error
+}
+
+// transferToAny gives the lead to the first node that can take it. A node that lacks too
+// much of the log may be able to do so a moment later: there are no more writes.
+func transferToAny(ctx context.Context, raft leaderOfShard, ids []string, peers map[string]string, timeout time.Duration) error {
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	for len(ids) > 0 {
+		var errs []error
+		for _, id := range ids {
+			err := raft.CanLead(id)
+			if err == nil {
+				until, _ := ctx.Deadline()
+				err = raft.TransferLeadership(id, peers[id], max(time.Until(until), time.Millisecond))
 			}
-			if addr := peers[id]; addr != "" {
-				return id, addr
+			if err == nil || !raft.IsLeader() {
+				return nil
 			}
+			errs = append(errs, err)
 		}
-		return "", ""
-	}
-	for id, addr := range peers {
-		if id != "" && id != selfID && addr != "" {
-			return id, addr
+		select {
+		case <-ctx.Done():
+			return errors.Join(errs...)
+		case <-time.After(20 * time.Millisecond):
 		}
 	}
-	return "", ""
+	return nil
 }

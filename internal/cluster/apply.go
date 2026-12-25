@@ -10,91 +10,99 @@ package cluster
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 	"time"
 
-	"github.com/CefasDb/cefasdb/internal/placement"
 	"github.com/CefasDb/cefasdb/internal/core/model"
+	"github.com/CefasDb/cefasdb/internal/placement"
 )
 
-func (m *Manager) ApplyPlacement(ctx context.Context, req placement.PlacementApplyRequest) (placement.PlacementApplyResult, error) {
-	if err := m.RefreshPlacement(); err != nil {
-		return placement.PlacementApplyResult{}, err
-	}
-	current := m.Placement()
-	if result, ok, err := m.applyAlreadyPreparedTransition(ctx, current, req); ok || err != nil {
-		return result, err
-	}
-	if err := validateApplyRequest(current, req); err != nil {
-		return placement.PlacementApplyResult{}, err
-	}
+// ApplyPlacement carries out a plan. A split or a range move only gets ready: its
+// finalize step moves the rows.
+func (m *Manager) ApplyPlacement(ctx context.Context, req placement.PlacementApplyRequest) (result placement.PlacementApplyResult, err error) {
 	timeout := applyTimeout(req.TimeoutMS)
-	applied := make([]placement.PlacementApplyStep, 0, len(req.Plan.Steps))
-	if req.Plan.Operation == placement.PlacementOperationSplit || req.Plan.Operation == placement.PlacementOperationRangeMove {
-		if err := m.openMissingShardsForPlacement(ctx, req.Plan.After); err != nil {
-			return placement.PlacementApplyResult{}, err
-		}
-		for _, step := range req.Plan.Steps {
-			status := "ok"
-			if req.Plan.Operation == placement.PlacementOperationRangeMove {
-				status = "pending_finalize"
-				if step.Action == "create_shard" || step.Action == "target_membership" {
-					status = "ok"
-				}
+	err = m.change(ctx, timeout, func(ctx context.Context, c *change) error {
+		plan := req.Plan
+		plan.Before = withCurrent(plan.Before, c.before)
+		plan.Before.UpdatedAtUnix = c.before.UpdatedAtUnix
+		plan.After = withCurrent(plan.After, c.before)
+		moves := plan.Operation == placement.PlacementOperationSplit || plan.Operation == placement.PlacementOperationRangeMove
+		if moves && samePlacement(c.before, plan.After) {
+			// The plan was applied before.
+			if req.ExpectedEpoch != 0 && req.ExpectedEpoch != c.before.Epoch && req.ExpectedEpoch != plan.BeforeEpoch {
+				return &StaleRouteError{ClientEpoch: req.ExpectedEpoch, CurrentEpoch: c.before.Epoch}
 			}
-			applied = append(applied, placement.PlacementApplyStep{
-				Action:  step.Action,
-				ShardID: step.ShardID,
-				NodeID:  step.NodeID,
-				Status:  status,
-				Detail:  step.Detail,
-			})
+			result = applyResult(plan, c.before.Epoch, "already_applied")
+			return nil
 		}
-	} else if req.Plan.Operation == placement.PlacementOperationDecommission {
-		for _, step := range req.Plan.Steps {
-			if err := ctx.Err(); err != nil {
-				return placement.PlacementApplyResult{}, err
-			}
-			applied = append(applied, placement.PlacementApplyStep{
-				Action:  step.Action,
-				ShardID: step.ShardID,
-				NodeID:  step.NodeID,
-				Status:  "ok",
-				Detail:  step.Detail,
-			})
+		req.Plan = plan
+		if err := validateApplyRequest(c.before, req); err != nil {
+			return err
 		}
-	} else {
-		for _, step := range req.Plan.Steps {
-			if err := ctx.Err(); err != nil {
-				return placement.PlacementApplyResult{}, err
-			}
-			if err := m.executePlacementStep(step, timeout); err != nil {
-				return placement.PlacementApplyResult{}, err
-			}
-			applied = append(applied, placement.PlacementApplyStep{
-				Action:  step.Action,
-				ShardID: step.ShardID,
-				NodeID:  step.NodeID,
-				Status:  "ok",
-				Detail:  step.Detail,
-			})
+		if err := c.finished(nil); err != nil {
+			return err
 		}
-	}
-	if err := m.persistPlacementSnapshotStrict(m.placementPath, req.Plan.After); err != nil {
-		return placement.PlacementApplyResult{}, err
-	}
-	if err := m.applyPlacement(req.Plan.After, false); err != nil {
-		return placement.PlacementApplyResult{}, err
+		if !moves && plan.Operation != placement.PlacementOperationDecommission { // those only change the placement
+			if err := m.executeSteps(ctx, plan.Steps, timeout); err != nil {
+				return err
+			}
+		}
+		if err := c.publish(plan.After); err != nil {
+			return err
+		}
+		result = applyResult(plan, c.before.Epoch, "ok")
+		return nil
+	})
+	return result, err
+}
+
+func applyResult(plan placement.PlacementPlan, beforeEpoch uint64, status string) placement.PlacementApplyResult {
+	steps := make([]placement.PlacementApplyStep, 0, len(plan.Steps))
+	for _, step := range plan.Steps {
+		done := status
+		if plan.Operation == placement.PlacementOperationRangeMove && step.Action != "create_shard" && step.Action != "target_membership" {
+			done = "pending_finalize"
+		}
+		steps = append(steps, placement.PlacementApplyStep{
+			Action:  step.Action,
+			ShardID: step.ShardID,
+			NodeID:  step.NodeID,
+			Status:  done,
+			Detail:  step.Detail,
+		})
 	}
 	return placement.PlacementApplyResult{
-		Operation:   req.Plan.Operation,
-		BeforeEpoch: current.Epoch,
-		AfterEpoch:  req.Plan.After.Epoch,
-		Steps:       applied,
-		Placement:   req.Plan.After.Clone(),
-	}, nil
+		Operation:   plan.Operation,
+		BeforeEpoch: beforeEpoch,
+		AfterEpoch:  plan.After.Epoch,
+		Steps:       steps,
+		Placement:   plan.After.Clone(),
+	}
+}
+
+// withCurrent returns the placement of a plan with all that no plan changes as the
+// current one has it. A plan that came over gRPC lacks the fences of the shards. And
+// until the first change, each node has a placement of its own, with the time of its
+// start and only its own capacity: the plan of another node would never fit.
+func withCurrent(cat, current placement.PlacementCatalog) placement.PlacementCatalog {
+	cat = cat.Clone()
+	for i := range cat.Shards {
+		cat.Shards[i].Fence = 0
+		if _, now, err := placement.FindShard(current, cat.Shards[i].ID); err == nil {
+			cat.Shards[i].Fence = now.Fence
+		}
+	}
+	for id, node := range cat.Nodes {
+		if now, ok := current.Nodes[id]; ok {
+			node.Capacity, node.LastSeenUnix = now.Capacity, now.LastSeenUnix
+			cat.Nodes[id] = node
+		}
+	}
+	return cat
 }
 
 func validateApplyRequest(current placement.PlacementCatalog, req placement.PlacementApplyRequest) error {
@@ -295,42 +303,6 @@ func validateSplitApplyRequest(current placement.PlacementCatalog, plan placemen
 	return nil
 }
 
-func (m *Manager) applyAlreadyPreparedTransition(ctx context.Context, current placement.PlacementCatalog, req placement.PlacementApplyRequest) (placement.PlacementApplyResult, bool, error) {
-	if (req.Plan.Operation != placement.PlacementOperationSplit && req.Plan.Operation != placement.PlacementOperationRangeMove) || !samePlacement(current, req.Plan.After) {
-		return placement.PlacementApplyResult{}, false, nil
-	}
-	if req.ExpectedEpoch != 0 && req.ExpectedEpoch != current.Epoch && req.ExpectedEpoch != req.Plan.BeforeEpoch {
-		return placement.PlacementApplyResult{}, true, &StaleRouteError{ClientEpoch: req.ExpectedEpoch, CurrentEpoch: current.Epoch}
-	}
-	if err := m.openMissingShardsForPlacement(ctx, current); err != nil {
-		return placement.PlacementApplyResult{}, true, err
-	}
-	steps := make([]placement.PlacementApplyStep, 0, len(req.Plan.Steps))
-	for _, step := range req.Plan.Steps {
-		status := "already_applied"
-		if req.Plan.Operation == placement.PlacementOperationRangeMove {
-			status = "pending_finalize"
-			if step.Action == "create_shard" || step.Action == "target_membership" {
-				status = "already_applied"
-			}
-		}
-		steps = append(steps, placement.PlacementApplyStep{
-			Action:  step.Action,
-			ShardID: step.ShardID,
-			NodeID:  step.NodeID,
-			Status:  status,
-			Detail:  step.Detail,
-		})
-	}
-	return placement.PlacementApplyResult{
-		Operation:   req.Plan.Operation,
-		BeforeEpoch: current.Epoch,
-		AfterEpoch:  current.Epoch,
-		Steps:       steps,
-		Placement:   current.Clone(),
-	}, true, nil
-}
-
 func samePlacement(a, b placement.PlacementCatalog) bool {
 	encA, errA := placement.EncodePlacement(a)
 	encB, errB := placement.EncodePlacement(b)
@@ -368,12 +340,86 @@ func sameStringSet(a, b []string) bool {
 	return true
 }
 
+// finalizeTimeout is how long a step of a split or a range move may wait for the
+// other nodes. A new shard needs it to choose its first leader.
+func finalizeTimeout(timeoutMS int) time.Duration {
+	if timeoutMS <= 0 {
+		return 10 * time.Second
+	}
+	return time.Duration(timeoutMS) * time.Millisecond
+}
+
 func applyTimeout(timeoutMS int) time.Duration {
 	if timeoutMS <= 0 {
 		return 5 * time.Second
 	}
 	return time.Duration(timeoutMS) * time.Millisecond
 }
+
+// executeSteps carries out the steps of a move or a drain, or none of them if it can see that
+// it would not get to the end.
+func (m *Manager) executeSteps(ctx context.Context, steps []placement.PlacementPlanStep, timeout time.Duration) error {
+	err := m.canExecute(steps)
+	until := time.Now().Add(min(timeout, 2*time.Second)) // a new leader has not heard of all the voters yet
+	for ; err != nil && time.Now().Before(until) && ctx.Err() == nil; err = m.canExecute(steps) {
+		time.Sleep(20 * time.Millisecond)
+	}
+	if err != nil {
+		return err
+	}
+	for _, step := range steps {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if err := m.executePlacementStep(step, timeout); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// canExecute returns an error if some steps would end half-way. The groups would not be
+// what the placement says then, and a shard could have no leader for ever.
+//
+//   - Only the leader of a shard can change its voters, so this node must lead them all.
+//   - After each step, more than half of the voters must answer. A new voter does not. It
+//     opens its replica when the placement says so, which is after the last step.
+func (m *Manager) canExecute(steps []placement.PlacementPlanStep) error {
+	groups := make(map[uint32][]string)
+	for _, step := range steps {
+		if step.ShardID == nil {
+			return placement.InvalidPlan("step %q requires shardId", step.Action)
+		}
+		shard, ok := m.Shard(*step.ShardID)
+		if !ok || shard.Raft == nil {
+			return fmt.Errorf("cluster: shard %d has no raft group", *step.ShardID)
+		}
+		if !shard.Raft.IsLeader() {
+			return fmt.Errorf("%w: it changes the voters of shard %d, which node %q leads, not %q",
+				ErrOneLeader, shard.ID, leaderOf(shard), m.cfg.SelfID)
+		}
+		all, answer := shard.Raft.Voters()
+		voters, begun := groups[shard.ID]
+		if !begun {
+			voters = all
+		}
+		voters = slices.DeleteFunc(slices.Clone(voters), func(id string) bool { return id == step.NodeID && step.Action != "wait_catchup" })
+		if step.Action == "add_voter" {
+			voters = append(voters, step.NodeID)
+		}
+		groups[shard.ID] = voters
+		silent := slices.DeleteFunc(slices.Clone(voters), func(id string) bool { return slices.Contains(answer, id) })
+		if 2*len(silent) >= len(voters) {
+			return placement.InvalidPlan("shard %d would have no leader any more after %s %s: its voters would be %q, and %q do not answer, as a new one has no replica yet",
+				shard.ID, step.Action, step.NodeID, voters, silent)
+		}
+	}
+	return nil
+}
+
+// ErrOneLeader means that a node cannot apply a plan because it does not lead all the shards
+// that the plan changes.
+var ErrOneLeader = errors.New("cluster: one node must lead all the shards whose voters a plan changes")
 
 func (m *Manager) executePlacementStep(step placement.PlacementPlanStep, timeout time.Duration) error {
 	switch step.Action {
@@ -385,7 +431,7 @@ func (m *Manager) executePlacementStep(step placement.PlacementPlanStep, timeout
 		return placement.InvalidPlan("step %q requires shardId", step.Action)
 	}
 	shard, ok := m.Shard(*step.ShardID)
-	if !ok || shard == nil || shard.Raft == nil {
+	if !ok || shard.Raft == nil {
 		return fmt.Errorf("cluster: shard %d has no raft group", *step.ShardID)
 	}
 	switch step.Action {

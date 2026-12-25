@@ -175,7 +175,7 @@ func runSplitChaosScenario(t *testing.T, bucket, phaseName string, crashPhase Sp
 	stop := startElasticityWriteLoad(t, mgr, td, &targetRange, bucket, rec)
 	waitForElasticityWrites(t, rec, 32)
 
-	restoreHook := installSplitCrashHook(crashPhase)
+	restoreHook := installCrashHook(mgr, string(crashPhase))
 	_, err = mgr.FinalizeSplit(ctx, SplitFinalizeRequest{
 		ParentShardID: 0,
 		ChildShardID:  1,
@@ -210,8 +210,8 @@ func runSplitChaosScenario(t *testing.T, bucket, phaseName string, crashPhase Sp
 	if result.Phase != string(SplitFinalizePhaseDone) || !result.Verification.Verified {
 		t.Fatalf("split retry result = %+v", result)
 	}
-	if _, err := mgr.RouteForPK(pkBytes(t, rec.successes()[0].ID), plan.AfterEpoch); !errors.Is(err, ErrStaleRoute) {
-		t.Fatalf("split stale route error = %v, want ErrStaleRoute", err)
+	if got := mgr.RoutingEpoch(); got <= plan.AfterEpoch {
+		t.Fatalf("epoch %d after the split, want one after %d", got, plan.AfterEpoch)
 	}
 
 	report := buildElasticityScenarioReport(t, mgr, td, bucket, rec, plan.BeforeEpoch, mgr.RoutingEpoch(), phaseName)
@@ -250,7 +250,7 @@ func runRangeMoveChaosScenario(t *testing.T, bucket, phaseName string, crashPhas
 	stop := startElasticityWriteLoad(t, mgr, td, &targetRange, bucket, rec)
 	waitForElasticityWrites(t, rec, 32)
 
-	restoreHook := installRangeMoveCrashHook(crashPhase)
+	restoreHook := installCrashHook(mgr, string(crashPhase))
 	_, err = mgr.FinalizeRangeMove(ctx, RangeMoveFinalizeRequest{
 		SourceShardID: 0,
 		TargetShardID: 1,
@@ -285,8 +285,8 @@ func runRangeMoveChaosScenario(t *testing.T, bucket, phaseName string, crashPhas
 	if result.Phase != string(RangeMoveFinalizePhaseDone) || !result.Verification.Verified {
 		t.Fatalf("range move retry result = %+v", result)
 	}
-	if _, err := mgr.RouteForPK(pkBytes(t, rec.successes()[0].ID), plan.AfterEpoch); !errors.Is(err, ErrStaleRoute) {
-		t.Fatalf("range move stale route error = %v, want ErrStaleRoute", err)
+	if got := mgr.RoutingEpoch(); got <= plan.AfterEpoch {
+		t.Fatalf("epoch %d after the range move, want one after %d", got, plan.AfterEpoch)
 	}
 
 	report := buildElasticityScenarioReport(t, mgr, td, bucket, rec, plan.BeforeEpoch, mgr.RoutingEpoch(), phaseName)
@@ -294,51 +294,55 @@ func runRangeMoveChaosScenario(t *testing.T, bucket, phaseName string, crashPhas
 	return report
 }
 
+// runDrainLoadScenario takes a node out of a cluster of three while clients write.
 func runDrainLoadScenario(t *testing.T, bucket string) elasticityScenarioReport {
 	t.Helper()
-	ctx := context.Background()
-	root := t.TempDir()
 	td := elasticityChaosTableDescriptor()
-	writeDrainPlacement(t, root)
-	mgr := openElasticityManager(t, root, 1)
-	defer mgr.Close()
-	createElasticityTable(t, mgr, td)
+	c := openRaftNodes(t, 3, 1, 0)
+	c.lead(t, 0, 0)
+	leader, drained := c.nodes[0], c.nodes[1]
+	createElasticityTable(t, leader, td)
 
 	rec := &elasticityRecorder{}
-	stop := startElasticityWriteLoad(t, mgr, td, nil, bucket, rec)
+	stop := startElasticityWriteLoad(t, leader, td, nil, bucket, rec)
 	waitForElasticityWrites(t, rec, 32)
 
-	plan, err := mgr.PlanPlacement(placement.PlacementPlanRequest{
+	plan, err := leader.PlanPlacement(placement.PlacementPlanRequest{
 		Operation:   placement.PlacementOperationDrain,
 		NodeID:      "n1",
 		TargetNodes: []string{"n2"},
-		MinVoters:   1,
+		MinVoters:   2,
 	})
 	if err != nil {
 		stop()
 		t.Fatalf("plan drain: %v", err)
 	}
-	localPlan := plan
-	localPlan.Steps = nil // local no-Raft harness applies the drain metadata without external peers.
-	if _, err := mgr.ApplyPlacement(ctx, placement.PlacementApplyRequest{
-		Plan:          localPlan,
+	if _, err := leader.ApplyPlacement(context.Background(), placement.PlacementApplyRequest{
+		Plan:          plan,
 		ExpectedEpoch: plan.BeforeEpoch,
 	}); err != nil {
 		stop()
-		t.Fatalf("apply drain metadata: %v", err)
+		t.Fatalf("apply drain: %v", err)
 	}
-	waitForElasticityWrites(t, rec, 96)
+	waitForElasticityWrites(t, rec, len(rec.successes())+64)
 	stop()
 
-	cat := mgr.Placement()
+	cat := leader.Placement()
 	if cat.Nodes["n1"].State != placement.NodeStateDraining {
 		t.Fatalf("n1 state = %s, want draining", cat.Nodes["n1"].State)
 	}
-	if slices.Contains(cat.Shards[0].Voters, "n1") || !slices.Contains(cat.Shards[0].Voters, "n2") {
-		t.Fatalf("drain voters = %v, want n1 removed and n2 present", cat.Shards[0].Voters)
+	if voters := cat.Shards[0].Voters; !slices.Equal(voters, []string{"n0", "n2"}) {
+		t.Fatalf("drain voters = %v, want n0 and n2", voters)
 	}
+	eventually(t, "the drained node refuses to read its old rows", func() error {
+		err := drained.Route(context.Background(), []byte("any"), func(*Shard) error { return nil })
+		if errors.Is(err, ErrNoLocalReplica) {
+			return nil
+		}
+		return fmt.Errorf("error %v", err)
+	})
 
-	return buildElasticityScenarioReport(t, mgr, td, bucket, rec, plan.BeforeEpoch, mgr.RoutingEpoch(), "metadata_apply")
+	return buildElasticityScenarioReport(t, leader, td, bucket, rec, plan.BeforeEpoch, leader.RoutingEpoch(), "metadata_apply")
 }
 
 func openElasticityManager(t *testing.T, root string, shards int) *Manager {
@@ -382,17 +386,6 @@ func elasticityChaosTableDescriptor() types.TableDescriptor {
 			},
 			Projection: types.IndexProjection{Mode: "ALL"},
 		}},
-	}
-}
-
-func writeDrainPlacement(t *testing.T, root string) {
-	t.Helper()
-	cat := placement.DefaultPlacement(1, "n1", nil, nil, placement.NodeCapacity{}, placement.PlacementStrategyTokenRange)
-	cat.Nodes["n2"] = placement.NodeDescriptor{ID: "n2", RaftAddr: "127.0.0.1:9202", State: placement.NodeStateActive, Capacity: placement.NodeCapacity{Weight: 1}}
-	cat.Nodes["n3"] = placement.NodeDescriptor{ID: "n3", RaftAddr: "127.0.0.1:9203", State: placement.NodeStateActive, Capacity: placement.NodeCapacity{Weight: 1}}
-	cat.Normalize()
-	if err := placement.SavePlacementFile(filepath.Join(root, "placement.json"), cat); err != nil {
-		t.Fatalf("save drain placement: %v", err)
 	}
 }
 
@@ -452,26 +445,9 @@ func putElasticityItem(mgr *Manager, td types.TableDescriptor, item types.Item) 
 	if err != nil {
 		return err
 	}
-	targets, err := mgr.WriteTargetsForPK(pk, 0)
-	if err != nil {
-		return err
-	}
-	defer targets.Release()
-	if targets.Primary == nil || targets.Primary.Storage == nil {
-		return fmt.Errorf("missing primary target")
-	}
-	if err := targets.Primary.Storage.PutItemWith(td, item, pebble.PutOptions{}); err != nil {
-		return err
-	}
-	for _, mirror := range targets.Mirrors {
-		if mirror == nil || mirror.Storage == nil {
-			return fmt.Errorf("missing mirror target")
-		}
-		if err := mirror.Storage.PutItemWith(td, item, pebble.PutOptions{}); err != nil {
-			return err
-		}
-	}
-	return nil
+	return mgr.Route(context.Background(), pk, func(sh *Shard) error {
+		return sh.Storage.PutItemWith(td, item, pebble.PutOptions{})
+	})
 }
 
 func nextElasticityKey(router *routing.Router, rng *placement.TokenRange, bucket string, seq int64) (string, error) {
@@ -561,30 +537,16 @@ func (r *elasticityRecorder) stats() (int, int, float64, float64) {
 	return len(r.records), len(r.errors), float64(len(r.records)) / elapsed, float64(p99.Microseconds()) / 1000
 }
 
-func installSplitCrashHook(crashPhase SplitFinalizePhase) func() {
-	prev := splitFinalizeTestHook
+func installCrashHook(mgr *Manager, crashStep string) func() {
 	var fired bool
-	splitFinalizeTestHook = func(phase SplitFinalizePhase, state SplitFinalizeState) error {
-		if phase == crashPhase && !fired {
+	mgr.testStep = func(step string) error {
+		if step == crashStep && !fired {
 			fired = true
-			return fmt.Errorf("injected split crash at %s epoch=%d", phase, state.BeforeEpoch)
+			return fmt.Errorf("injected crash at %s", step)
 		}
 		return nil
 	}
-	return func() { splitFinalizeTestHook = prev }
-}
-
-func installRangeMoveCrashHook(crashPhase RangeMoveFinalizePhase) func() {
-	prev := rangeMoveFinalizeTestHook
-	var fired bool
-	rangeMoveFinalizeTestHook = func(phase RangeMoveFinalizePhase, state RangeMoveFinalizeState) error {
-		if phase == crashPhase && !fired {
-			fired = true
-			return fmt.Errorf("injected range move crash at %s epoch=%d", phase, state.BeforeEpoch)
-		}
-		return nil
-	}
-	return func() { rangeMoveFinalizeTestHook = prev }
+	return func() { mgr.testStep = nil }
 }
 
 func buildElasticityScenarioReport(t *testing.T, mgr *Manager, td types.TableDescriptor, bucket string, rec *elasticityRecorder, beforeEpoch, afterEpoch uint64, phase string) elasticityScenarioReport {
@@ -629,11 +591,11 @@ func verifyElasticityConsistency(t *testing.T, mgr *Manager, td types.TableDescr
 
 	seenRouted := make(map[string]string, len(expected))
 	for id, record := range expected {
-		shard, err := mgr.RouteForPK(pkBytes(t, id), 0)
-		if err != nil {
-			return elasticityConsistency{verdict: "fail", problems: []string{fmt.Sprintf("route %s: %v", id, err)}}
-		}
-		item, err := shard.Storage.GetItem(td.Name, td.KeySchema, types.Item{"id": sAttrElasticity(id)})
+		var item types.Item
+		err := mgr.Route(context.Background(), pkBytes(t, id), func(sh *Shard) (err error) {
+			item, err = sh.Storage.GetItem(td.Name, td.KeySchema, types.Item{"id": sAttrElasticity(id)})
+			return err
+		})
 		if err != nil {
 			return elasticityConsistency{verdict: "fail", problems: []string{fmt.Sprintf("get %s: %v", id, err)}}
 		}

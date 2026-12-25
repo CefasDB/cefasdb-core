@@ -75,7 +75,15 @@ func (d *DB) GetPluginIndexDescriptor(table, name string) (index.Descriptor, boo
 }
 
 func (d *DB) ListPluginIndexDescriptors() ([]index.Descriptor, error) {
-	lower, upper := storage.PrefixPluginIndexDescriptors()
+	return d.pluginIndexDescriptors(storage.PrefixPluginIndexDescriptors())
+}
+
+// PluginIndexDescriptorsOf returns the descriptors of the plugin indexes of a table.
+func (d *DB) PluginIndexDescriptorsOf(table string) ([]index.Descriptor, error) {
+	return d.pluginIndexDescriptors(storage.PrefixPluginIndexTableDescriptors(table))
+}
+
+func (d *DB) pluginIndexDescriptors(lower, upper []byte) ([]index.Descriptor, error) {
 	it, err := d.Iter(lower, upper)
 	if err != nil {
 		return nil, err

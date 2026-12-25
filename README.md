@@ -129,6 +129,11 @@ The Helm chart includes an RF=3 resilience profile for StatefulSet
 placement, PVC-backed storage, disruption control, and database resource
 policy. See [`docs/helm-resilience.md`](docs/helm-resilience.md).
 
+### Upgrading
+
+Read [`docs/upgrading.md`](docs/upgrading.md) before you upgrade a server from
+0.9.4 or earlier.
+
 ## APIs
 
 CefasDB exposes the same surface on three transports:
@@ -153,6 +158,13 @@ make ci                 # vet + lint + test + cover + sec
 
 `make help` lists the full set of quality targets (`fmt`, `lint`,
 `vet`, `mut`, `sec`, `bench`).
+
+The random tests are short by default, and each CI run uses another seed, which
+its log shows. To repeat a seed, or to run them for longer:
+
+```sh
+CEFAS_TEST_SEED=7 CEFAS_TEST_ROUNDS=4 go test -race -timeout 60m ./internal/server
+```
 
 ## Community
 

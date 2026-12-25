@@ -1,9 +1,12 @@
 package pebble
 
 import (
+	"bytes"
 	"fmt"
 	"strconv"
 	"time"
+
+	pebbledb "github.com/cockroachdb/pebble"
 
 	"github.com/CefasDb/cefasdb/internal/storage"
 
@@ -149,7 +152,7 @@ func primaryKeyBytes(item types.Item, ks types.KeySchema) (pk, sk []byte, err er
 	if !ok {
 		return nil, nil, fmt.Errorf("primary SK %q missing on item", ks.SK)
 	}
-	sk, err = storage.AttrCanonicalBytes(skAttr)
+	sk, err = storage.SortKey(ks, skAttr)
 	if err != nil {
 		return nil, nil, fmt.Errorf("primary SK %q: %w", ks.SK, err)
 	}
@@ -189,6 +192,12 @@ type (
 // distance) is applied to every candidate to suppress false positives
 // from the cover algorithm and from the Z-order range over-estimate.
 func (d *DB) SpatialQueryItems(td types.TableDescriptor, idxName string, q SpatialQuery) ([]types.Item, error) {
+	return d.Owned().SpatialQueryItems(td, idxName, q)
+}
+
+// SpatialQueryItems is DB.SpatialQueryItems for the rows of the reader's
+// partitions.
+func (r PartReader) SpatialQueryItems(td types.TableDescriptor, idxName string, q SpatialQuery) ([]types.Item, error) {
 	descriptor, ok := findSpatial(td, idxName)
 	if !ok {
 		return nil, fmt.Errorf("%w: %q", types.ErrSpatialNotFound, idxName)
@@ -199,14 +208,14 @@ func (d *DB) SpatialQueryItems(td types.TableDescriptor, idxName string, q Spati
 
 	switch descriptor.Kind {
 	case SpatialKindGeohash:
-		return d.spatialQueryGeohash(td, descriptor, q)
+		return r.spatialQueryGeohash(td, descriptor, q)
 	case SpatialKindZorder:
-		return d.spatialQueryZorder(td, descriptor, q)
+		return r.spatialQueryZorder(td, descriptor, q)
 	}
 	return nil, fmt.Errorf("unsupported spatial kind %q", descriptor.Kind)
 }
 
-func (d *DB) spatialQueryGeohash(td types.TableDescriptor, idx types.SpatialIndexDescriptor, q SpatialQuery) ([]types.Item, error) {
+func (r PartReader) spatialQueryGeohash(td types.TableDescriptor, idx types.SpatialIndexDescriptor, q SpatialQuery) ([]types.Item, error) {
 	var box spatial.BBox
 	var filterRadius *RadiusQuery
 	switch {
@@ -224,45 +233,28 @@ func (d *DB) spatialQueryGeohash(td types.TableDescriptor, idx types.SpatialInde
 		return nil, err
 	}
 
-	// Use a set so the same item is not returned twice when its
-	// pointer happens to satisfy multiple cover prefixes (it should
-	// not, since each item has exactly one geohash entry, but
-	// belt-and-braces).
-	seen := make(map[string]struct{})
-	var out []types.Item
-
+	ranges := make([][2][]byte, 0, len(prefixes))
 	for _, p := range prefixes {
 		lower, upper := storage.PrefixGeoCell(td.Name, idx.Name, string(p))
-		it, err := d.Iter(lower, upper)
-		if err != nil {
-			return nil, err
-		}
-		err = iterateAndResolve(it, d, td.Name, &out, seen, func(item types.Item) bool {
-			lat, ok1, err := numericAttr(item, idx.Attributes[0])
-			if err != nil || !ok1 {
-				return false
-			}
-			lon, ok2, err := numericAttr(item, idx.Attributes[1])
-			if err != nil || !ok2 {
-				return false
-			}
-			if filterRadius != nil {
-				return spatial.HaversineMeters(filterRadius.Lat, filterRadius.Lon, lat, lon) <= filterRadius.Meters
-			}
-			return box.Contains(lat, lon)
-		}, q.Limit)
-		it.Close()
-		if err != nil {
-			return nil, err
-		}
-		if q.Limit > 0 && len(out) >= q.Limit {
-			break
-		}
+		ranges = append(ranges, [2][]byte{lower, upper})
 	}
-	return out, nil
+	return r.resolveSpatial(td, ranges, q.Limit, func(item types.Item) bool {
+		lat, ok1, err := numericAttr(item, idx.Attributes[0])
+		if err != nil || !ok1 {
+			return false
+		}
+		lon, ok2, err := numericAttr(item, idx.Attributes[1])
+		if err != nil || !ok2 {
+			return false
+		}
+		if filterRadius != nil {
+			return spatial.HaversineMeters(filterRadius.Lat, filterRadius.Lon, lat, lon) <= filterRadius.Meters
+		}
+		return box.Contains(lat, lon)
+	})
 }
 
-func (d *DB) spatialQueryZorder(td types.TableDescriptor, idx types.SpatialIndexDescriptor, q SpatialQuery) ([]types.Item, error) {
+func (r PartReader) spatialQueryZorder(td types.TableDescriptor, idx types.SpatialIndexDescriptor, q SpatialQuery) ([]types.Item, error) {
 	if q.Z == nil {
 		return nil, fmt.Errorf("zorder query needs Z bbox")
 	}
@@ -274,15 +266,7 @@ func (d *DB) spatialQueryZorder(td types.TableDescriptor, idx types.SpatialIndex
 		return nil, err
 	}
 	lower, upper := storage.RangeZorder(td.Name, idx.Name, low, high)
-	it, err := d.Iter(lower, upper)
-	if err != nil {
-		return nil, err
-	}
-	defer it.Close()
-
-	seen := make(map[string]struct{})
-	var out []types.Item
-	err = iterateAndResolve(it, d, td.Name, &out, seen, func(item types.Item) bool {
+	return r.resolveSpatial(td, [][2][]byte{{lower, upper}}, q.Limit, func(item types.Item) bool {
 		point := make([]uint32, len(idx.Attributes))
 		for i, attr := range idx.Attributes {
 			v, ok, err := numericAttr(item, attr)
@@ -293,8 +277,7 @@ func (d *DB) spatialQueryZorder(td types.TableDescriptor, idx types.SpatialIndex
 			point[i] = r.Normalize(v)
 		}
 		return q.Z.Contains(point)
-	}, q.Limit)
-	return out, err
+	})
 }
 
 func findSpatial(td types.TableDescriptor, name string) (types.SpatialIndexDescriptor, bool) {
@@ -306,35 +289,69 @@ func findSpatial(td types.TableDescriptor, name string) (types.SpatialIndexDescr
 	return types.SpatialIndexDescriptor{}, false
 }
 
-// iterateAndResolve walks `it`, dereferences each entry's GSI-style
-// pointer to load the primary item, applies `accept`, and accumulates
-// matches in `out`. Items already in `seen` are skipped.
-func iterateAndResolve(
-	it iter,
-	d *DB,
-	table string,
-	out *[]types.Item,
-	seen map[string]struct{},
-	accept func(types.Item) bool,
-	limit int,
-) error {
-	td, err := d.visibilityDescriptor(table)
+// resolveSpatial walks the index entries in ranges, loads the item that each one
+// points to, and returns those that accept takes, up to limit. Entries and items
+// come from one snapshot.
+func (r PartReader) resolveSpatial(td types.TableDescriptor, ranges [][2][]byte, limit int, accept func(types.Item) bool) ([]types.Item, error) {
+	d := r.db
+	visible, err := d.visibilityDescriptor(td.Name)
 	if err != nil {
-		return err
+		return nil, err
 	}
+	visible.Name = td.Name // the store may have no descriptor
+	var (
+		mine *Part
+		out  []types.Item
+		// An item has exactly one entry, so no other can match. Belt and braces.
+		seen = make(map[string]struct{})
+	)
+	err = d.view(func(before owned) (err error) {
+		mine, err = d.checkPart(before, r.part)
+		return err
+	}, func(snap *pebbledb.Snapshot) (err error) {
+		if len(ranges) == 0 {
+			return nil
+		}
+		// One iterator for all ranges: there can be thousands.
+		it, err := snap.NewIter(&pebbledb.IterOptions{LowerBound: ranges[0][0], UpperBound: ranges[0][1]})
+		if err != nil {
+			return err
+		}
+		defer func() {
+			if closeErr := it.Close(); err == nil {
+				err = closeErr
+			}
+		}()
+		for _, bounds := range ranges {
+			it.SetBounds(bounds[0], bounds[1])
+			if err := d.resolvePointers(it, snap, visible, mine, seen, accept, limit, &out); err != nil {
+				return err
+			}
+			if limit > 0 && len(out) >= limit {
+				return nil
+			}
+		}
+		return nil
+	})
+	return out, err
+}
+
+// resolvePointers is resolveSpatial for the entries of one iterator. Items
+// already in seen are skipped.
+func (d *DB) resolvePointers(it *pebbledb.Iterator, snap pebbledb.Reader, td types.TableDescriptor, mine *Part, seen map[string]struct{}, accept func(types.Item) bool, limit int, out *[]types.Item) error {
 	for valid := it.First(); valid; valid = it.Next() {
-		v := it.Value()
-		ptrCopy := make([]byte, len(v))
-		copy(ptrCopy, v)
-		primaryPK, primarySK, err := storage.DecodeGSIPointer(ptrCopy)
+		primaryPK, primarySK, err := storage.DecodeGSIPointer(bytes.Clone(it.Value()))
 		if err != nil {
 			return fmt.Errorf("decode pointer: %w", err)
+		}
+		if mine != nil && !mine.Has(storage.TokenForPK(primaryPK)) {
+			continue
 		}
 		dedupe := string(primaryPK) + "\x00" + string(primarySK)
 		if _, ok := seen[dedupe]; ok {
 			continue
 		}
-		raw, err := d.Get(storage.KeyPrimary(table, primaryPK, primarySK))
+		raw, err := d.getFrom(snap, storage.KeyPrimary(td.Name, primaryPK, primarySK))
 		if err == ErrNotFound {
 			continue
 		}
@@ -348,10 +365,7 @@ func iterateAndResolve(
 		if td.KeySchema.PK != "" && !storage.ItemPKMatches(item, td.KeySchema.PK, storage.AnyPKType, primaryPK) {
 			continue
 		}
-		if !accept(item) {
-			continue
-		}
-		if itemExpired(td, item, time.Now()) {
+		if !accept(item) || itemExpired(td, item, time.Now()) {
 			continue
 		}
 		seen[dedupe] = struct{}{}
@@ -361,14 +375,4 @@ func iterateAndResolve(
 		}
 	}
 	return it.Error()
-}
-
-// iter is the minimal iterator interface this file consumes from
-// pebble — pulled into its own type to keep iterateAndResolve
-// testable.
-type iter interface {
-	First() bool
-	Next() bool
-	Value() []byte
-	Error() error
 }

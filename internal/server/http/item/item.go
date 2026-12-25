@@ -1,6 +1,7 @@
 package item
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -9,7 +10,6 @@ import (
 
 	"github.com/CefasDb/cefasdb/internal/auth"
 	"github.com/CefasDb/cefasdb/internal/catalog"
-	"github.com/CefasDb/cefasdb/internal/cluster"
 	"github.com/CefasDb/cefasdb/internal/compat/ddbjson"
 	"github.com/CefasDb/cefasdb/internal/server/http/httpx"
 	"github.com/CefasDb/cefasdb/internal/storage"
@@ -24,42 +24,27 @@ import (
 // back to len(pkBytes) in that case.
 type ObserveFunc func(pkBytes []byte, item types.Item, started time.Time)
 
-// WriteTargets is the minimum surface a PK-routed write needs. The
-// production implementation lives in internal/api (routedWriteTargets)
-// and replicates writes to mirrors when the cluster manager is wired;
-// the single-shard / test implementation collapses to one pebble.DB.
-type WriteTargets interface {
-	PutItemWith(td types.TableDescriptor, item types.Item, opts pebble.PutOptions) error
-	DeleteItemWith(td types.TableDescriptor, key types.Item, opts pebble.DeleteOptions) error
-	Release()
-}
-
-// Deps bundles every collaborator the item handlers need. internal/api
-// builds it once during Server.Routes and passes it to New.
+// Deps bundles every collaborator the item handlers need. internal/server
+// builds it once during Server.Routes and passes it to New. The operations run
+// on the shard that has each item.
 type Deps struct {
 	// Cat resolves table descriptors. Required.
 	Cat *catalog.Catalog
-	// StorageFor returns the pebble.DB that owns pkBytes. Required.
-	StorageFor func(pkBytes []byte) (*pebble.DB, error)
-	// WriteTargetsForPK returns the routed write fan-out for pkBytes.
-	// Required.
-	WriteTargetsForPK func(pkBytes []byte) (WriteTargets, error)
-	// BatchWriteByShard groups ops by owning shard and issues per-shard
-	// batches. Required.
-	BatchWriteByShard func(td types.TableDescriptor, ops []pebble.BatchOp) error
-	// BatchGetByShard routes keys to owning shards and preserves input
-	// order. Required.
-	BatchGetByShard func(table string, ks types.KeySchema, keys []types.Item) ([]types.Item, error)
-	// EnsureStrongRead enforces leader + barrier for strong reads.
-	// Required when GetItem accepts "consistency":"strong" requests;
-	// a nil callback treats every read as eventual.
+	// Put, Delete and Get are required. A missing item is
+	// types.ErrItemNotFound.
+	Put    func(ctx context.Context, td types.TableDescriptor, item types.Item, opts pebble.PutOptions) error
+	Delete func(ctx context.Context, td types.TableDescriptor, key types.Item, opts pebble.DeleteOptions) error
+	Get    func(ctx context.Context, td types.TableDescriptor, key types.Item, strong bool) (types.Item, error)
+	// BatchWrite applies the ops of each shard in one batch. Required.
+	BatchWrite func(ctx context.Context, td types.TableDescriptor, ops []pebble.BatchOp) error
+	// BatchGet preserves input order, with nil for missing items. Required.
+	BatchGet func(ctx context.Context, table string, ks types.KeySchema, keys []types.Item) ([]types.Item, error)
+	// EnsureStrongRead answers a strong read that another node must take, and
+	// then returns false. nil lets every read through.
 	EnsureStrongRead func(w http.ResponseWriter, r *http.Request) bool
-	// EnsureStorageStrongRead uses the actual PK-routed store in multi-Raft.
-	// Nil preserves the legacy callback for alternate handler compositions.
-	EnsureStorageStrongRead func(http.ResponseWriter, *http.Request, *pebble.DB) bool
-	// WriteWriteErr maps storage errors (NotLeader → 307, condition
-	// failed → 412, throttled → 429, …) to HTTP responses. Required.
-	WriteWriteErr func(w http.ResponseWriter, r *http.Request, err error)
+	// WriteErr maps storage errors (NotLeader → 307, condition failed → 412,
+	// throttled → 429, …) to HTTP responses. Required.
+	WriteErr func(w http.ResponseWriter, r *http.Request, err error)
 	// ObserveWrite records a write-side range metric. Optional; nil
 	// skips observation.
 	ObserveWrite ObserveFunc
@@ -117,7 +102,7 @@ type batchGetRequest struct {
 
 // HandlePutItem serves /v1/PutItem.
 func (h *Handlers) HandlePutItem(w http.ResponseWriter, r *http.Request) {
-	_, span := tracing.Tracer().Start(r.Context(), "PutItem")
+	ctx, span := tracing.Tracer().Start(r.Context(), "PutItem")
 	defer span.End()
 	if r.Method != http.MethodPost {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
@@ -154,14 +139,8 @@ func (h *Handlers) HandlePutItem(w http.ResponseWriter, r *http.Request) {
 		httpx.WriteErr(w, http.StatusBadRequest, err)
 		return
 	}
-	targets, err := h.deps.WriteTargetsForPK(pkBytes)
-	if err != nil {
-		h.deps.WriteWriteErr(w, r, err)
-		return
-	}
-	defer targets.Release()
-	if err := targets.PutItemWith(td, item, pebble.PutOptions{Condition: req.Condition, Binds: binds}); err != nil {
-		h.deps.WriteWriteErr(w, r, err)
+	if err := h.deps.Put(ctx, td, item, pebble.PutOptions{Condition: req.Condition, Binds: binds}); err != nil {
+		h.deps.WriteErr(w, r, err)
 		return
 	}
 	h.observeWrite(pkBytes, item, started)
@@ -170,7 +149,7 @@ func (h *Handlers) HandlePutItem(w http.ResponseWriter, r *http.Request) {
 
 // HandleGetItem serves /v1/GetItem.
 func (h *Handlers) HandleGetItem(w http.ResponseWriter, r *http.Request) {
-	_, span := tracing.Tracer().Start(r.Context(), "GetItem")
+	ctx, span := tracing.Tracer().Start(r.Context(), "GetItem")
 	defer span.End()
 	if r.Method != http.MethodPost {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
@@ -187,7 +166,8 @@ func (h *Handlers) HandleGetItem(w http.ResponseWriter, r *http.Request) {
 		auth.WildcardScope(auth.ScopeItemRead)) {
 		return
 	}
-	if req.Consistency == "strong" && h.deps.EnsureStorageStrongRead == nil && h.deps.EnsureStrongRead != nil && !h.deps.EnsureStrongRead(w, r) {
+	strong := req.Consistency == "strong"
+	if strong && h.deps.EnsureStrongRead != nil && !h.deps.EnsureStrongRead(w, r) {
 		return
 	}
 	td, err := h.deps.Cat.Describe(req.Table)
@@ -205,22 +185,14 @@ func (h *Handlers) HandleGetItem(w http.ResponseWriter, r *http.Request) {
 		httpx.WriteErr(w, http.StatusBadRequest, err)
 		return
 	}
-	db, err := h.deps.StorageFor(pkBytes)
-	if err != nil {
-		httpx.WriteErr(w, mapReadErr(err), err)
+	item, err := h.deps.Get(ctx, td, keyAttrs, strong)
+	if errors.Is(err, types.ErrItemNotFound) {
+		h.observeRead(pkBytes, nil, started)
+		httpx.WriteJSON(w, http.StatusOK, map[string]any{"found": false})
 		return
 	}
-	if req.Consistency == "strong" && h.deps.EnsureStorageStrongRead != nil && !h.deps.EnsureStorageStrongRead(w, r, db) {
-		return
-	}
-	item, err := db.GetItem(req.Table, td.KeySchema, keyAttrs)
 	if err != nil {
-		if errors.Is(err, types.ErrItemNotFound) {
-			h.observeRead(pkBytes, nil, started)
-			httpx.WriteJSON(w, http.StatusOK, map[string]any{"found": false})
-			return
-		}
-		httpx.WriteErr(w, http.StatusInternalServerError, err)
+		h.deps.WriteErr(w, r, err)
 		return
 	}
 	h.observeRead(pkBytes, item, started)
@@ -232,7 +204,7 @@ func (h *Handlers) HandleGetItem(w http.ResponseWriter, r *http.Request) {
 
 // HandleDeleteItem serves /v1/DeleteItem.
 func (h *Handlers) HandleDeleteItem(w http.ResponseWriter, r *http.Request) {
-	_, span := tracing.Tracer().Start(r.Context(), "DeleteItem")
+	ctx, span := tracing.Tracer().Start(r.Context(), "DeleteItem")
 	defer span.End()
 	if r.Method != http.MethodPost {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
@@ -269,14 +241,8 @@ func (h *Handlers) HandleDeleteItem(w http.ResponseWriter, r *http.Request) {
 		httpx.WriteErr(w, http.StatusBadRequest, err)
 		return
 	}
-	targets, err := h.deps.WriteTargetsForPK(pkBytes)
-	if err != nil {
-		h.deps.WriteWriteErr(w, r, err)
-		return
-	}
-	defer targets.Release()
-	if err := targets.DeleteItemWith(td, keyAttrs, pebble.DeleteOptions{Condition: req.Condition, Binds: binds}); err != nil {
-		h.deps.WriteWriteErr(w, r, err)
+	if err := h.deps.Delete(ctx, td, keyAttrs, pebble.DeleteOptions{Condition: req.Condition, Binds: binds}); err != nil {
+		h.deps.WriteErr(w, r, err)
 		return
 	}
 	h.observeWrite(pkBytes, nil, started)
@@ -285,7 +251,7 @@ func (h *Handlers) HandleDeleteItem(w http.ResponseWriter, r *http.Request) {
 
 // HandleBatchWriteItem serves /v1/BatchWriteItem.
 func (h *Handlers) HandleBatchWriteItem(w http.ResponseWriter, r *http.Request) {
-	_, span := tracing.Tracer().Start(r.Context(), "BatchWriteItem")
+	ctx, span := tracing.Tracer().Start(r.Context(), "BatchWriteItem")
 	defer span.End()
 	if r.Method != http.MethodPost {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
@@ -329,8 +295,8 @@ func (h *Handlers) HandleBatchWriteItem(w http.ResponseWriter, r *http.Request) 
 			return
 		}
 	}
-	if err := h.deps.BatchWriteByShard(td, ops); err != nil {
-		h.deps.WriteWriteErr(w, r, err)
+	if err := h.deps.BatchWrite(ctx, td, ops); err != nil {
+		h.deps.WriteErr(w, r, err)
 		return
 	}
 	httpx.WriteJSON(w, http.StatusOK, struct{}{})
@@ -338,7 +304,7 @@ func (h *Handlers) HandleBatchWriteItem(w http.ResponseWriter, r *http.Request) 
 
 // HandleBatchGetItem serves /v1/BatchGetItem.
 func (h *Handlers) HandleBatchGetItem(w http.ResponseWriter, r *http.Request) {
-	_, span := tracing.Tracer().Start(r.Context(), "BatchGetItem")
+	ctx, span := tracing.Tracer().Start(r.Context(), "BatchGetItem")
 	defer span.End()
 	if r.Method != http.MethodPost {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
@@ -368,9 +334,9 @@ func (h *Handlers) HandleBatchGetItem(w http.ResponseWriter, r *http.Request) {
 		}
 		keys = append(keys, k)
 	}
-	items, err := h.deps.BatchGetByShard(req.Table, td.KeySchema, keys)
+	items, err := h.deps.BatchGet(ctx, req.Table, td.KeySchema, keys)
 	if err != nil {
-		httpx.WriteErr(w, mapReadErr(err), err)
+		h.deps.WriteErr(w, r, err)
 		return
 	}
 	out := make([]map[string]ddbjson.Attribute, len(items))
@@ -396,17 +362,6 @@ func (h *Handlers) observeRead(pkBytes []byte, item types.Item, started time.Tim
 		return
 	}
 	h.deps.ObserveRead(pkBytes, item, started)
-}
-
-func mapReadErr(err error) int {
-	switch {
-	case errors.Is(err, cluster.ErrNoLocalReplica):
-		return http.StatusServiceUnavailable
-	case errors.Is(err, cluster.ErrStaleRoute):
-		return http.StatusConflict
-	default:
-		return http.StatusInternalServerError
-	}
 }
 
 func pkBytesFromItem(item types.Item, ks types.KeySchema) ([]byte, error) {

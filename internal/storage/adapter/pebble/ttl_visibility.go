@@ -1,7 +1,6 @@
 package pebble
 
 import (
-	"bytes"
 	"encoding/json"
 	"errors"
 	"strconv"
@@ -75,17 +74,4 @@ func (d *DB) visibilityDescriptor(table string) (types.TableDescriptor, error) {
 		td.TTLAttribute = ""
 	}
 	return td, nil
-}
-
-func tableFromPrimaryPrefix(key []byte) string {
-	base := []byte(storage.Namespace + "t/")
-	if !bytes.HasPrefix(key, base) {
-		return ""
-	}
-	rest := key[len(base):]
-	pos := bytes.Index(rest, []byte(storage.SegPrimary))
-	if pos < 0 {
-		return ""
-	}
-	return string(rest[:pos])
 }

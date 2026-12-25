@@ -81,7 +81,7 @@ type PlacementApplyResult struct {
 var ErrInvalidPlacementPlan = errors.New("cluster: invalid placement plan")
 
 func BuildPlacementPlan(cat PlacementCatalog, req PlacementPlanRequest) (PlacementPlan, error) {
-	cat.Normalize()
+	cat = cat.normalized()
 	if err := ValidatePlacement(cat); err != nil {
 		return PlacementPlan{}, err
 	}

@@ -166,6 +166,13 @@ func (p *Plugin) Manifest() plugin.Manifest {
 
 func key(d index.Descriptor) string { return d.Table + "/" + d.Name }
 
+// Drop forgets an index.
+func (p *Plugin) Drop(d index.Descriptor) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	delete(p.filters, key(d))
+}
+
 func (p *Plugin) filterFor(d index.Descriptor) (*Filter, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()

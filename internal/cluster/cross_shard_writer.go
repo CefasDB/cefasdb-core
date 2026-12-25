@@ -2,7 +2,9 @@ package cluster
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"maps"
 	"sync"
 
 	"google.golang.org/grpc"
@@ -17,34 +19,6 @@ import (
 type peerWriterCache struct {
 	mu    sync.RWMutex
 	conns map[string]*grpc.ClientConn
-}
-
-// LeaderEndpoint resolves the current leader of shardID into routing
-// information the caller can act on. isSelf=true means the local node
-// holds leadership and should write directly to its pebble.DB; isSelf=false
-// means the caller should forward via grpcAddr.
-//
-// Returns an error when the shard is unknown, the leader hint is empty
-// (no election yet), or the leader's gRPC address is not configured.
-func (m *Manager) LeaderEndpoint(shardID uint32) (peerID, grpcAddr string, isSelf bool, err error) {
-	m.mu.RLock()
-	defer m.mu.RUnlock()
-	if int(shardID) >= len(m.shards) || m.shards[shardID] == nil {
-		return "", "", false, fmt.Errorf("cluster: shard %d not in placement", shardID)
-	}
-	sh := m.shards[shardID]
-	hint := sh.LeaderHint
-	if hint == "" {
-		return "", "", false, fmt.Errorf("cluster: shard %d has no leader hint", shardID)
-	}
-	if hint == m.cfg.SelfID {
-		return hint, "", true, nil
-	}
-	addr, ok := m.cfg.PeerGRPCAddrs[hint]
-	if !ok || addr == "" {
-		return "", "", false, fmt.Errorf("cluster: shard %d leader %s has no gRPC address", shardID, hint)
-	}
-	return hint, addr, false, nil
 }
 
 // peerWriteConn returns a cached gRPC connection to peerID, dialing
@@ -74,8 +48,7 @@ func (m *Manager) peerWriteConn(ctx context.Context, peerID, addr string) (*grpc
 }
 
 // BatchWriteItemToPeer forwards a BatchWriteItem call to the given peer
-// over the cached gRPC connection. The caller resolved peerID + addr
-// via LeaderEndpoint; this method just dials (or reuses) and invokes.
+// over the cached gRPC connection.
 func (m *Manager) BatchWriteItemToPeer(ctx context.Context, peerID, addr string, req *cefaspb.BatchWriteItemRequest) error {
 	conn, err := m.peerWriteConn(ctx, peerID, addr)
 	if err != nil {
@@ -85,73 +58,53 @@ func (m *Manager) BatchWriteItemToPeer(ctx context.Context, peerID, addr string,
 	return err
 }
 
-// BatchWriteMVToPeer forwards an MV cascade bucket to the peer that
-// owns the routed shard. The receiver applies the ops without raft —
-// MVs are RF=1 by design (see Replica.BatchWriteMV in cefas.proto).
-func (m *Manager) BatchWriteMVToPeer(ctx context.Context, peerID, addr string, req *cefaspb.BatchWriteMVRequest) error {
-	conn, err := m.peerWriteConn(ctx, peerID, addr)
-	if err != nil {
-		return fmt.Errorf("dial peer %s: %w", peerID, err)
+// ErrNoPeerAddr is that of a request to a node without a gRPC address in the configuration
+// of this one.
+var ErrNoPeerAddr = errors.New("cluster: the node is not in cluster.grpcPeers")
+
+// EachPeer runs do for every other node of the cluster at the same time, and returns the
+// error for each, nil or not.
+func (m *Manager) EachPeer(ctx context.Context, do func(ctx context.Context, peer *grpc.ClientConn) error) map[string]error {
+	errs := make(map[string]error)
+	var mu sync.Mutex
+	var wg sync.WaitGroup
+	for id, addr := range m.peers() {
+		wg.Go(func() {
+			err := ErrNoPeerAddr
+			if addr != "" {
+				var conn *grpc.ClientConn
+				if conn, err = m.peerWriteConn(ctx, id, addr); err == nil {
+					err = do(ctx, conn)
+				}
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			errs[id] = err
+		})
 	}
-	_, err = cefaspb.NewReplicaClient(conn).BatchWriteMV(ctx, req)
-	return err
+	wg.Wait()
+	return errs
 }
 
-// AtomicUpdateMVToPeer forwards aggregate-MV counter deltas to the
-// peer that owns the routed view row.
-func (m *Manager) AtomicUpdateMVToPeer(ctx context.Context, peerID, addr string, req *cefaspb.AtomicUpdateMVRequest) error {
-	conn, err := m.peerWriteConn(ctx, peerID, addr)
-	if err != nil {
-		return fmt.Errorf("dial peer %s: %w", peerID, err)
-	}
-	_, err = cefaspb.NewReplicaClient(conn).AtomicUpdateMV(ctx, req)
-	return err
-}
-
-// BatchWriteGIToPeer forwards a global-index cascade bucket. Same
-// RF=1 contract as BatchWriteMVToPeer; see Replica.BatchWriteGI.
-func (m *Manager) BatchWriteGIToPeer(ctx context.Context, peerID, addr string, req *cefaspb.BatchWriteGIRequest) error {
-	conn, err := m.peerWriteConn(ctx, peerID, addr)
-	if err != nil {
-		return fmt.Errorf("dial peer %s: %w", peerID, err)
-	}
-	_, err = cefaspb.NewReplicaClient(conn).BatchWriteGI(ctx, req)
-	return err
-}
-
-// PeerDescribeView calls DescribeMaterializedView on the named peer
-// to confirm the catalog entry has propagated. Returns nil when the
-// peer's catalog can resolve the view; gRPC NotFound surfaces as a
-// distinct error so the caller can retry until raft catches up.
-func (m *Manager) PeerDescribeView(ctx context.Context, peerID, name string) error {
-	m.mu.RLock()
-	addr, ok := m.cfg.PeerGRPCAddrs[peerID]
-	m.mu.RUnlock()
-	if !ok || addr == "" {
-		return fmt.Errorf("peer %s: no gRPC address", peerID)
-	}
-	conn, err := m.peerWriteConn(ctx, peerID, addr)
-	if err != nil {
-		return fmt.Errorf("dial peer %s: %w", peerID, err)
-	}
-	_, err = cefaspb.NewCefasClient(conn).DescribeMaterializedView(ctx, &cefaspb.DescribeMaterializedViewRequest{Name: name})
-	return err
-}
-
-// PeerIDs returns every peer's SelfID excluding the local node.
-// Empty when single-node or when no PeerGRPCAddrs are configured.
-func (m *Manager) PeerIDs() []string {
-	m.mu.RLock()
-	defer m.mu.RUnlock()
-	self := m.cfg.SelfID
-	out := make([]string, 0, len(m.cfg.PeerGRPCAddrs))
-	for id := range m.cfg.PeerGRPCAddrs {
-		if id == self {
-			continue
+// EveryPeerHasAddr says whether EachPeer can ask every other node.
+func (m *Manager) EveryPeerHasAddr() bool {
+	for _, addr := range m.peers() {
+		if addr == "" {
+			return false
 		}
-		out = append(out, id)
 	}
-	return out
+	return true
+}
+
+// peers returns the gRPC addresses of the other nodes, "" if the configuration has none.
+func (m *Manager) peers() map[string]string {
+	addrs := make(map[string]string)
+	for id := range m.cfg.Peers {
+		addrs[id] = ""
+	}
+	maps.Copy(addrs, m.cfg.PeerGRPCAddrs)
+	delete(addrs, m.cfg.SelfID)
+	return addrs
 }
 
 // closePeerWriters tears down every cached peer connection. Called from

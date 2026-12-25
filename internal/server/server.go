@@ -20,6 +20,9 @@ import (
 	"strings"
 	"time"
 
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+
 	"github.com/CefasDb/cefasdb/internal/auth"
 	"github.com/CefasDb/cefasdb/internal/catalog"
 	"github.com/CefasDb/cefasdb/internal/cluster"
@@ -28,11 +31,13 @@ import (
 	craft "github.com/CefasDb/cefasdb/internal/replication"
 	backuphttp "github.com/CefasDb/cefasdb/internal/server/http/backup"
 	clusterhttp "github.com/CefasDb/cefasdb/internal/server/http/cluster"
+	"github.com/CefasDb/cefasdb/internal/server/http/httpx"
 	itemhttp "github.com/CefasDb/cefasdb/internal/server/http/item"
 	queryhttp "github.com/CefasDb/cefasdb/internal/server/http/query"
 	streamhttp "github.com/CefasDb/cefasdb/internal/server/http/stream"
 	tablehttp "github.com/CefasDb/cefasdb/internal/server/http/table"
 	"github.com/CefasDb/cefasdb/internal/server/streamcore"
+	cefassql "github.com/CefasDb/cefasdb/internal/sql"
 	"github.com/CefasDb/cefasdb/internal/storage"
 	pebble "github.com/CefasDb/cefasdb/internal/storage/adapter/pebble"
 	"github.com/CefasDb/cefasdb/pkg/types"
@@ -74,13 +79,9 @@ type SnapshotMetadata struct {
 }
 
 type Server struct {
-	db        *pebble.DB
-	cat       *catalog.Catalog
-	cluster   Cluster          // nil when not running in raft mode
-	stream    ChangeStream     // nil when no CDC source attached
-	manager   *cluster.Manager // nil when single-shard
-	validator *auth.Validator  // nil when auth disabled (dev mode)
-	metrics   *metrics.Metrics // nil when metrics disabled
+	core
+	stream    ChangeStream    // nil when no CDC source attached
+	validator *auth.Validator // nil when auth disabled (dev mode)
 	backups   BackupSchedulerStatusProvider
 	lifecycle *Lifecycle
 }
@@ -133,105 +134,20 @@ func (s *Server) AttachMetrics(m *metrics.Metrics) { s.metrics = m }
 
 func New(db *pebble.DB, cat *catalog.Catalog) *Server {
 	if db != nil && cat != nil {
+		cat.Follow()
 		db.AttachTTLResolver(cat.Describe)
+		db.SetDerivedTables(cat)
 	}
-	return &Server{db: db, cat: cat, lifecycle: NewLifecycle()}
+	return &Server{core: core{db: db, cat: cat}, lifecycle: NewLifecycle()}
 }
 
 // AttachManager wires the multi-shard manager. Pass nil to keep the
 // server single-shard. When attached, every PK-bearing handler
 // resolves the table descriptor on shard 0 (the metadata shard) and
 // routes the actual write/read to the shard that owns the PK.
-func (s *Server) AttachManager(m *cluster.Manager) {
-	s.manager = m
-	if m != nil && s.cat != nil {
-		for _, sh := range m.Shards() {
-			if sh != nil && sh.Storage != nil {
-				sh.Storage.AttachTTLResolver(s.cat.Describe)
-			}
-		}
-	}
-}
+func (s *Server) AttachManager(m *cluster.Manager) { s.attachManager(m) }
 
-// readStorageFor returns the local replica that can authoritatively
-// serve an eventual read for the supplied partition key.
-func (s *Server) readStorageFor(pkBytes []byte) (*pebble.DB, error) {
-	if s.manager == nil {
-		return s.db, nil
-	}
-	shard, err := s.manager.ReadShardForPK(pkBytes, 0)
-	if err != nil {
-		return nil, err
-	}
-	if shard.Storage == nil {
-		return nil, fmt.Errorf("cluster: read shard %d has no storage", shard.ID)
-	}
-	if s.cat != nil {
-		shard.Storage.AttachTTLResolver(s.cat.Describe)
-	}
-	return shard.Storage, nil
-}
-
-// allShards iterates every pebble.DB this server manages. Catalog
-// fan-out (CreateTable, DropTable) uses this so descriptors land on
-// every shard.
-func (s *Server) allShards() []*pebble.DB {
-	if s.manager == nil {
-		return []*pebble.DB{s.db}
-	}
-	out := make([]*pebble.DB, 0, len(s.manager.Shards()))
-	for _, sh := range s.manager.Shards() {
-		if sh == nil || sh.Storage == nil {
-			continue
-		}
-		if s.cat != nil {
-			sh.Storage.AttachTTLResolver(s.cat.Describe)
-		}
-		out = append(out, sh.Storage)
-	}
-	return out
-}
-
-func (s *Server) readShardStores() ([]*pebble.DB, error) {
-	if s.manager == nil {
-		return []*pebble.DB{s.db}, nil
-	}
-	shards, err := s.manager.ReadShards(0)
-	if err != nil {
-		return nil, err
-	}
-	out := make([]*pebble.DB, 0, len(shards))
-	for _, sh := range shards {
-		if sh.Storage == nil {
-			return nil, fmt.Errorf("cluster: read shard %d has no storage", sh.ID)
-		}
-		if s.cat != nil {
-			sh.Storage.AttachTTLResolver(s.cat.Describe)
-		}
-		out = append(out, sh.Storage)
-	}
-	return out, nil
-}
-
-func (s *Server) compact(table, lowerB64, upperB64 string, parallelize bool) ([]pebble.CompactionResult, error) {
-	dbs := s.allShards()
-	results := make([]pebble.CompactionResult, 0, len(dbs))
-	if table != "" {
-		if _, err := s.cat.Describe(table); err != nil {
-			return nil, err
-		}
-		for _, db := range dbs {
-			res, err := db.CompactTable(table, parallelize)
-			if err != nil {
-				return nil, err
-			}
-			results = append(results, res)
-		}
-		return results, nil
-	}
-	if lowerB64 == "" || upperB64 == "" {
-		return nil, fmt.Errorf("table or lower/upper range is required")
-	}
+func (s *Server) compactKeys(table, lowerB64, upperB64 string, parallelize bool) ([]pebble.CompactionResult, error) {
 	lower, err := base64.StdEncoding.DecodeString(lowerB64)
 	if err != nil {
 		return nil, fmt.Errorf("lower: %w", err)
@@ -240,14 +156,7 @@ func (s *Server) compact(table, lowerB64, upperB64 string, parallelize bool) ([]
 	if err != nil {
 		return nil, fmt.Errorf("upper: %w", err)
 	}
-	for _, db := range dbs {
-		res, err := db.CompactRange(lower, upper, parallelize)
-		if err != nil {
-			return nil, err
-		}
-		results = append(results, res)
-	}
-	return results, nil
+	return s.compact(table, lower, upper, parallelize)
 }
 
 // AttachCluster wires the optional cluster-management surface. Pass a
@@ -277,6 +186,9 @@ var publicPaths = map[string]bool{
 func (s *Server) Routes(mux *http.ServeMux) {
 	register := func(path string, handler http.HandlerFunc) {
 		var h http.Handler = handler
+		if !publicPaths[path] && !withoutCatalog[path] {
+			h = s.waitForCatalog(h)
+		}
 		if s.metrics != nil {
 			h = s.instrument(path, h)
 		}
@@ -285,7 +197,7 @@ func (s *Server) Routes(mux *http.ServeMux) {
 		}
 		mux.Handle(path, h)
 	}
-	tableHandlers := tablehttp.New(s.cat, s.fanOutCatalog)
+	tableHandlers := tablehttp.New(s.cat, tablehttp.Changes{Create: s.createTable, Change: s.changeTable})
 	register("/v1/tables", tableHandlers.HandleTables) // POST=create, GET=list
 	register("/v1/tables/", tableHandlers.HandleTable) // GET=describe
 	streamHandlers := streamhttp.New(
@@ -301,29 +213,29 @@ func (s *Server) Routes(mux *http.ServeMux) {
 		}
 		return nil
 	})
-	backupHandlers := backuphttp.New(s.db, s.cat, s.backupChangeStream(), s.allShards, s.compact)
+	backupHandlers := backuphttp.New(s.db, s.cat, s.backupChangeStream(), s.restoredTable, s.compactKeys)
 	itemHandlers := itemhttp.New(itemhttp.Deps{
-		Cat:                     s.cat,
-		StorageFor:              s.readStorageFor,
-		WriteTargetsForPK:       s.itemWriteTargetsForPK,
-		BatchWriteByShard:       s.batchWriteByShard,
-		BatchGetByShard:         s.batchGetByShard,
-		EnsureStrongRead:        s.ensureStrongRead,
-		EnsureStorageStrongRead: s.ensureStorageStrongRead,
-		WriteWriteErr:           writeWriteErr,
-		ObserveWrite:            s.observeItemWrite,
-		ObserveRead:             s.observeItemRead,
+		Cat:              s.cat,
+		Put:              s.putItem,
+		Delete:           s.deleteItem,
+		Get:              s.getItem,
+		BatchWrite:       s.batchWriteItem,
+		BatchGet:         s.batchGet,
+		EnsureStrongRead: s.ensureNodeStrongRead,
+		WriteErr:         writeWriteErr,
+		ObserveWrite:     s.observeItemWrite,
+		ObserveRead:      s.observeItemRead,
 	})
-	queryHandlers := queryhttp.New(
-		s.cat,
-		s.db,
-		s.readStorageFor,
-		s.readShardStores,
-		s.spatialAllShards,
-		s.ensureStrongRead,
-		s.observeRangeMetric,
-	)
-	queryHandlers.AttachTextStrongRead(s.ensureStorageStrongRead)
+	queryHandlers := queryhttp.New(s.cat, queryhttp.Reads{
+		Partition: s.read,
+		Query:     s.queryPartition,
+		Index:     s.queryByIndex,
+		Spatial:   s.spatialQuery,
+		SQL: func(ctx context.Context, plan cefassql.Plan) (*cefassql.Result, error) {
+			return s.executeSQL(ctx, &cefassql.Executor{}, plan)
+		},
+		WriteErr: writeWriteErr,
+	}, s.ensureNodeStrongRead, s.observeRangeMetric)
 	register("/v1/ListStreams", streamHandlers.HandleListStreams)
 	register("/v1/DescribeStream", streamHandlers.HandleDescribeStream)
 	register("/v1/GetShardIterator", streamHandlers.HandleGetShardIterator)
@@ -340,7 +252,10 @@ func (s *Server) Routes(mux *http.ServeMux) {
 	register("/v1/SpatialQuery", queryHandlers.HandleSpatialQuery)
 	register("/v1/Sql", queryHandlers.HandleSql)
 	register("/v1/PartiQL", queryHandlers.HandlePartiQL)
-	register("/v1/RestoreTableFromBackup", backupHandlers.HandleRestoreTableFromBackup)
+	register("/v1/RestoreTableFromBackup", func(w http.ResponseWriter, r *http.Request) {
+		defer s.lockTables()()
+		backupHandlers.HandleRestoreTableFromBackup(w, r)
+	})
 	register("/v1/DeleteBackup", backupHandlers.HandleDeleteBackup)
 	register("/v1/ApplyBackupRetention", backupHandlers.HandleApplyBackupRetention)
 	register("/v1/Health", s.handleHealth)
@@ -363,7 +278,7 @@ func (s *Server) Routes(mux *http.ServeMux) {
 	}
 	mux.HandleFunc("/v1/Stream", streamHandlers.HandleStream)
 	mux.HandleFunc("/v1/admin/snapshots", backupHandlers.HandleListSnapshots)
-	mux.HandleFunc("/v1/admin/compact", backupHandlers.HandleCompact)
+	mux.Handle("/v1/admin/compact", s.waitForCatalog(http.HandlerFunc(backupHandlers.HandleCompact)))
 }
 
 func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
@@ -385,7 +300,7 @@ func (s *Server) clusterStatusExtras() map[string]any {
 	} else {
 		status := make(map[uint32]pebble.TTLStatus)
 		for _, sh := range s.manager.Shards() {
-			if sh != nil && sh.Storage != nil {
+			if sh.HasReplica() {
 				status[sh.ID] = sh.Storage.TTLStatus()
 			}
 		}
@@ -416,222 +331,18 @@ func sortedPlacementNodes(cat placement.PlacementCatalog) []placement.NodeDescri
 // serving a read.
 const barrierTimeout = 5 * time.Second
 
-// ensureStrongRead implements the strong-consistency contract for
-// reads: redirect non-leader reads with 307, then Barrier the leader
-// so the local Pebble has applied every entry committed before this
-// call returned.
-//
-// Returns true when the caller can proceed with a local read; false
-// when the response has already been written and the handler should
-// return.
-func (s *Server) ensureStrongRead(w http.ResponseWriter, r *http.Request) bool {
-	if s.cluster == nil {
+// ensureNodeStrongRead lets a strong read through if this node leads. Otherwise it
+// has answered, with a 307 to the leader, and returns false. With several shards
+// the leader of the partition's shard decides instead: see core.read.
+func (s *Server) ensureNodeStrongRead(w http.ResponseWriter, r *http.Request) bool {
+	if s.manager != nil {
 		return true
 	}
-	if !s.cluster.IsLeader() {
-		leader := s.cluster.LeaderHTTPAddr()
-		if leader != "" {
-			w.Header().Set("Location", leader+r.URL.RequestURI())
-			http.Error(w, "strong read must hit the leader; redirected", http.StatusTemporaryRedirect)
-		} else {
-			writeErr(w, http.StatusServiceUnavailable, fmt.Errorf("no leader currently elected"))
-		}
-		return false
-	}
-	if err := s.cluster.Barrier(barrierTimeout); err != nil {
-		writeErr(w, http.StatusInternalServerError, fmt.Errorf("barrier: %w", err))
+	if err := s.strongRead(); err != nil {
+		writeWriteErr(w, r, err)
 		return false
 	}
 	return true
-}
-
-func (s *Server) ensureStorageStrongRead(w http.ResponseWriter, r *http.Request, db *pebble.DB) bool {
-	if s.manager == nil && s.cluster != nil {
-		return s.ensureStrongRead(w, r)
-	}
-	err := db.ReadBarrier(barrierTimeout)
-	if err == nil {
-		return true
-	}
-	var leader *pebble.NotLeaderError
-	if errors.As(err, &leader) && leader.LeaderURL != "" {
-		w.Header().Set("Location", leader.LeaderURL+r.URL.RequestURI())
-		writeErr(w, http.StatusTemporaryRedirect, fmt.Errorf("strong read requires partition leader"))
-		return false
-	}
-	writeErr(w, http.StatusServiceUnavailable, fmt.Errorf("partition strong-read barrier unavailable"))
-	return false
-}
-
-// batchWriteByShard groups ops by the shard that owns each op's PK
-// and issues a per-shard BatchWriteItem. Multi-shard mode loses the
-// global atomicity guarantee — the trade-off for horizontal scale.
-// Single-shard mode collapses to one batch.
-func (s *Server) batchWriteByShard(td types.TableDescriptor, ops []pebble.BatchOp) error {
-	if s.manager == nil {
-		started := time.Now()
-		if err := s.db.BatchWriteItem(td, ops); err != nil {
-			return err
-		}
-		for _, op := range ops {
-			probe := op.Item
-			approxBytes := estimatedItemBytes(op.Item)
-			if op.Op == pebble.BatchOpDelete {
-				probe = op.Key
-				approxBytes = estimatedItemBytes(op.Key)
-			}
-			pkBytes, err := pkBytesFromItem(probe, td.KeySchema)
-			if err != nil {
-				return err
-			}
-			s.observeRangeMetric(rangeMetricWrite, pkBytes, approxBytes, started)
-		}
-		return nil
-	}
-	primaryBuckets := make(map[*pebble.DB][]pebble.BatchOp)
-	mirrorBuckets := make(map[*pebble.DB][]pebble.BatchOp)
-	type observation struct {
-		pkBytes     []byte
-		approxBytes uint64
-	}
-	observations := make([]observation, 0, len(ops))
-	var releases []func()
-	defer func() {
-		for i := len(releases) - 1; i >= 0; i-- {
-			releases[i]()
-		}
-	}()
-	for _, op := range ops {
-		probe := op.Item
-		approxBytes := estimatedItemBytes(op.Item)
-		if op.Op == pebble.BatchOpDelete {
-			probe = op.Key
-			approxBytes = estimatedItemBytes(op.Key)
-		}
-		pkBytes, err := pkBytesFromItem(probe, td.KeySchema)
-		if err != nil {
-			return err
-		}
-		observations = append(observations, observation{pkBytes: append([]byte(nil), pkBytes...), approxBytes: approxBytes})
-		targets, err := s.writeTargetsForPK(pkBytes)
-		if err != nil {
-			return err
-		}
-		releases = append(releases, targets.Release)
-		primaryBuckets[targets.primary] = append(primaryBuckets[targets.primary], op)
-		for _, mirror := range targets.mirrors {
-			mirrorBuckets[mirror] = append(mirrorBuckets[mirror], op)
-		}
-	}
-	started := time.Now()
-	if err := batchWriteBuckets(td, primaryBuckets); err != nil {
-		return err
-	}
-	if err := batchWriteBuckets(td, mirrorBuckets); err != nil {
-		return err
-	}
-	for _, obs := range observations {
-		s.observeRangeMetric(rangeMetricWrite, obs.pkBytes, obs.approxBytes, started)
-	}
-	return nil
-}
-
-// batchGetByShard routes each key to the shard that owns it and
-// preserves input ordering in the response. Misses stay nil.
-func (s *Server) batchGetByShard(table string, ks types.KeySchema, keys []types.Item) ([]types.Item, error) {
-	if s.manager == nil {
-		started := time.Now()
-		out, err := s.db.BatchGetItem(table, ks, keys)
-		if err != nil {
-			return nil, err
-		}
-		for i, k := range keys {
-			pkBytes, err := pkBytesFromItem(k, ks)
-			if err != nil {
-				return nil, err
-			}
-			approxBytes := uint64(len(pkBytes))
-			if i < len(out) && out[i] != nil {
-				approxBytes = estimatedItemBytes(out[i])
-			}
-			s.observeRangeMetric(rangeMetricRead, pkBytes, approxBytes, started)
-		}
-		return out, nil
-	}
-	out := make([]types.Item, len(keys))
-	for i, k := range keys {
-		started := time.Now()
-		pkBytes, err := pkBytesFromItem(k, ks)
-		if err != nil {
-			return nil, err
-		}
-		db, err := s.readStorageFor(pkBytes)
-		if err != nil {
-			return nil, err
-		}
-		single, err := db.BatchGetItem(table, ks, []types.Item{k})
-		if err != nil {
-			return nil, err
-		}
-		if len(single) == 1 {
-			out[i] = single[0]
-		}
-		approxBytes := uint64(len(pkBytes))
-		if out[i] != nil {
-			approxBytes = estimatedItemBytes(out[i])
-		}
-		s.observeRangeMetric(rangeMetricRead, pkBytes, approxBytes, started)
-	}
-	return out, nil
-}
-
-// spatialAllShards scatter-gathers a spatial query across every
-// shard. Spatial indexes are partitioned by the item's PK (same as
-// every other write), so the matching rows can live on any shard.
-// We merge results client-side; honouring the limit globally.
-func (s *Server) spatialAllShards(td types.TableDescriptor, idxName string, q pebble.SpatialQuery) ([]types.Item, error) {
-	if s.manager == nil {
-		return s.db.SpatialQueryItems(td, idxName, q)
-	}
-	dbs, err := s.readShardStores()
-	if err != nil {
-		return nil, err
-	}
-	var out []types.Item
-	for _, db := range dbs {
-		got, err := db.SpatialQueryItems(td, idxName, q)
-		if err != nil {
-			return nil, err
-		}
-		out = append(out, got...)
-		if q.Limit > 0 && len(out) >= q.Limit {
-			out = out[:q.Limit]
-			break
-		}
-	}
-	return out, nil
-}
-
-// fanOutCatalog mirrors the descriptor to every shard except shard 0
-// (which catalog.Create already touched). Single-shard mode is a
-// no-op.
-func (s *Server) fanOutCatalog(td types.TableDescriptor) {
-	if s.manager == nil {
-		return
-	}
-	for i, sh := range s.manager.Shards() {
-		if i == 0 {
-			continue
-		}
-		if sh == nil || sh.Storage == nil {
-			continue
-		}
-		cat, err := catalog.New(sh.Storage)
-		if err != nil {
-			continue
-		}
-		_ = cat.Create(td)
-	}
 }
 
 // instrument wraps an http.Handler with Prometheus latency +
@@ -701,13 +412,20 @@ func writeJSON(w http.ResponseWriter, status int, body any) {
 	_ = json.NewEncoder(w).Encode(body)
 }
 
-func writeErr(w http.ResponseWriter, status int, err error) {
-	writeJSON(w, status, map[string]string{"error": err.Error()})
-}
+func writeErr(w http.ResponseWriter, status int, err error) { httpx.WriteErr(w, status, err) }
 
 func mapWriteErr(err error) int {
-	if errors.Is(err, types.ErrMissingKey) || errors.Is(err, types.ErrInvalidKeyType) {
+	if errors.Is(err, types.ErrMissingKey) || errors.Is(err, types.ErrInvalidKeyType) ||
+		errors.Is(err, types.ErrInvalidSpatial) || errors.Is(err, cefassql.ErrPredicate) ||
+		errors.Is(err, types.ErrDerivedTable) || errors.Is(err, storage.ErrNotNumber) {
 		return http.StatusBadRequest
+	}
+	if errors.Is(err, types.ErrTableNotFound) || errors.Is(err, types.ErrSpatialNotFound) {
+		return http.StatusNotFound
+	}
+	if cluster.Moving(err) || errors.Is(err, cluster.ErrNoLocalReplica) || errors.Is(err, cluster.ErrLeadsApart) || errors.Is(err, pebble.ErrReadUnavailable) ||
+		errors.Is(err, pebble.ErrCatalogBehind) || errors.Is(err, types.ErrNotBuilt) || errors.Is(err, types.ErrRowsLeft) || status.Code(err) == codes.Unavailable {
+		return http.StatusServiceUnavailable
 	}
 	if errors.Is(err, types.ErrTableAlreadyExists) {
 		return http.StatusConflict
@@ -736,7 +454,7 @@ func mapWriteErr(err error) int {
 	if errors.Is(err, placement.ErrInvalidPlacementPlan) {
 		return http.StatusBadRequest
 	}
-	if errors.Is(err, cluster.ErrStaleRoute) {
+	if errors.Is(err, cluster.ErrStaleRoute) || errors.Is(err, cluster.ErrOneLeader) {
 		return http.StatusConflict
 	}
 	if errors.Is(err, storage.ErrConditionFailed) {
@@ -752,7 +470,7 @@ func mapWriteErr(err error) int {
 	if errors.Is(err, craft.ErrNotLeader) {
 		return http.StatusServiceUnavailable
 	}
-	if errors.Is(err, pebble.ErrDraining) {
+	if errors.Is(err, pebble.ErrDraining) || errors.Is(err, pebble.ErrClosed) {
 		return http.StatusServiceUnavailable
 	}
 	if errors.Is(err, pebble.ErrThrottled) {

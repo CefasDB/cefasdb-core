@@ -2,36 +2,37 @@ package catalog
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/CefasDb/cefasdb/internal/storage"
+	"github.com/CefasDb/cefasdb/internal/storage/adapter/pebble"
 	"github.com/CefasDb/cefasdb/pkg/types"
 )
-
-// loadAllGlobalIndexes hydrates the in-memory map from pebble on
-// open. Mirrors loadAllViews / loadAllServiceLevels.
-func (c *Catalog) loadAllGlobalIndexes() error {
-	lower, upper := storage.PrefixGlobalIndexes()
-	it, err := c.db.Iter(lower, upper)
-	if err != nil {
-		return err
-	}
-	defer it.Close()
-	for valid := it.First(); valid; valid = it.Next() {
-		var gi types.GlobalIndexDescriptor
-		if err := json.Unmarshal(it.Value(), &gi); err != nil {
-			return fmt.Errorf("decode global-index at %s: %w", it.Key(), err)
-		}
-		c.globalIndexes[gi.Name] = gi
-	}
-	return it.Error()
-}
 
 // CreateGlobalIndex persists a new global secondary index descriptor.
 // The base table must exist; an index name may not collide with an
 // existing table, view, or other index.
 func (c *Catalog) CreateGlobalIndex(gi types.GlobalIndexDescriptor) (types.GlobalIndexDescriptor, error) {
+	return c.createGlobalIndex(gi, true)
+}
+
+// CreateGlobalIndexUnbuilt is to CreateGlobalIndex what CreateViewUnbuilt is to CreateView.
+func (c *Catalog) CreateGlobalIndexUnbuilt(gi types.GlobalIndexDescriptor) (types.GlobalIndexDescriptor, error) {
+	return c.createGlobalIndex(gi, false)
+}
+
+func (c *Catalog) createGlobalIndex(gi types.GlobalIndexDescriptor, readable bool) (types.GlobalIndexDescriptor, error) {
+	created, err := c.addGlobalIndex(gi, readable)
+	if err == nil {
+		c.tellDerivedCreated(created.Name)
+	}
+	return created, err
+}
+
+func (c *Catalog) addGlobalIndex(gi types.GlobalIndexDescriptor, readable bool) (types.GlobalIndexDescriptor, error) {
 	gi.Name = strings.TrimSpace(gi.Name)
 	gi.BaseTable = strings.TrimSpace(gi.BaseTable)
 	gi.IndexedColumn = strings.TrimSpace(gi.IndexedColumn)
@@ -47,7 +48,9 @@ func (c *Catalog) CreateGlobalIndex(gi types.GlobalIndexDescriptor) (types.Globa
 	if gi.Status == "" {
 		gi.Status = types.GlobalIndexStatusBuilding
 	}
-	c.mu.Lock()
+	if err := c.lockToChange(); err != nil {
+		return types.GlobalIndexDescriptor{}, err
+	}
 	defer c.mu.Unlock()
 	if _, exists := c.globalIndexes[gi.Name]; exists {
 		return types.GlobalIndexDescriptor{}, types.ErrGlobalIndexExists
@@ -62,12 +65,17 @@ func (c *Catalog) CreateGlobalIndex(gi types.GlobalIndexDescriptor) (types.Globa
 	if !ok {
 		return types.GlobalIndexDescriptor{}, fmt.Errorf("base table %q: %w", gi.BaseTable, types.ErrTableNotFound)
 	}
+	batch := c.db.Batch()
+	defer batch.Close()
+	now := c.next()
+	gi.Derivation = derivation(now, readable)
+	if err := c.newDerivedLocked(gi.Name, batch); err != nil {
+		return types.GlobalIndexDescriptor{}, fmt.Errorf("global index %q: %w", gi.Name, err)
+	}
 	raw, err := json.Marshal(gi)
 	if err != nil {
 		return types.GlobalIndexDescriptor{}, fmt.Errorf("marshal global-index: %w", err)
 	}
-	batch := c.db.Batch()
-	defer batch.Close()
 	if err := batch.Set(storage.KeyGlobalIndex(gi.Name), raw, nil); err != nil {
 		return types.GlobalIndexDescriptor{}, fmt.Errorf("batch global-index: %w", err)
 	}
@@ -82,7 +90,7 @@ func (c *Catalog) CreateGlobalIndex(gi types.GlobalIndexDescriptor) (types.Globa
 	if err := batch.Set(storage.KeyCatalog(updatedBase.Name), baseRaw, nil); err != nil {
 		return types.GlobalIndexDescriptor{}, fmt.Errorf("batch base attach: %w", err)
 	}
-	if err := c.db.CommitBatch(batch); err != nil {
+	if err := c.commit(batch, now); err != nil {
 		return types.GlobalIndexDescriptor{}, fmt.Errorf("persist global-index: %w", err)
 	}
 	c.globalIndexes[gi.Name] = gi
@@ -90,13 +98,12 @@ func (c *Catalog) CreateGlobalIndex(gi types.GlobalIndexDescriptor) (types.Globa
 	return gi, nil
 }
 
+// appendUnique does not write to in, which readers of the old descriptor may have.
 func appendUnique(in []string, v string) []string {
-	for _, s := range in {
-		if s == v {
-			return in
-		}
+	if slices.Contains(in, v) {
+		return in
 	}
-	return append(in, v)
+	return append(slices.Clip(in), v)
 }
 
 // DescribeGlobalIndex returns the cached descriptor; falls back to a
@@ -104,34 +111,35 @@ func appendUnique(in []string, v string) []string {
 // warmed for this index will hit this path the first time, similar
 // to MV's #536 fallback).
 func (c *Catalog) DescribeGlobalIndex(name string) (types.GlobalIndexDescriptor, error) {
-	c.mu.RLock()
+	c.rlock()
 	gi, ok := c.globalIndexes[name]
 	c.mu.RUnlock()
 	if ok {
 		return gi, nil
 	}
 	raw, err := c.db.Get(storage.KeyGlobalIndex(name))
-	if err != nil {
+	if errors.Is(err, pebble.ErrNotFound) {
 		return types.GlobalIndexDescriptor{}, types.ErrGlobalIndexNotFound
+	}
+	if err != nil {
+		return types.GlobalIndexDescriptor{}, err
 	}
 	var out types.GlobalIndexDescriptor
 	if err := json.Unmarshal(raw, &out); err != nil {
 		return types.GlobalIndexDescriptor{}, fmt.Errorf("decode global-index %s: %w", name, err)
 	}
-	c.mu.Lock()
-	c.globalIndexes[out.Name] = out
-	c.mu.Unlock()
+	c.remember(storage.KeyGlobalIndex(name))
 	return out, nil
 }
 
-// DropGlobalIndex removes the descriptor. The pointer data persisted
-// by Phase 2 onwards is left for the operator's reclaim path; the
-// catalog-only DDL semantics match DROP MATERIALIZED VIEW.
+// DropGlobalIndex removes an index, with the rows that this store has of it.
 func (c *Catalog) DropGlobalIndex(name string) error {
 	if name == "" {
 		return fmt.Errorf("global index name required")
 	}
-	c.mu.Lock()
+	if err := c.lockToChange(); err != nil {
+		return err
+	}
 	defer c.mu.Unlock()
 	gi, exists := c.globalIndexes[name]
 	if !exists {
@@ -139,11 +147,11 @@ func (c *Catalog) DropGlobalIndex(name string) error {
 	}
 	batch := c.db.Batch()
 	defer batch.Close()
-	if err := batch.Delete(storage.KeyGlobalIndex(name), nil); err != nil {
+	if err := c.dropDerivedLocked(name, storage.KeyGlobalIndex(name), batch); err != nil {
 		return fmt.Errorf("batch delete global-index: %w", err)
 	}
-	if base, ok := c.tables[gi.BaseTable]; ok {
-		updatedBase := base
+	updatedBase, hasBase := c.tables[gi.BaseTable]
+	if hasBase {
 		updatedBase.GlobalIndexes = removeString(updatedBase.GlobalIndexes, name)
 		baseRaw, err := json.Marshal(updatedBase)
 		if err != nil {
@@ -152,10 +160,12 @@ func (c *Catalog) DropGlobalIndex(name string) error {
 		if err := batch.Set(storage.KeyCatalog(updatedBase.Name), baseRaw, nil); err != nil {
 			return fmt.Errorf("batch base detach: %w", err)
 		}
-		c.tables[updatedBase.Name] = updatedBase
 	}
-	if err := c.db.CommitBatch(batch); err != nil {
+	if err := c.commit(batch, c.next()); err != nil {
 		return fmt.Errorf("persist drop: %w", err)
+	}
+	if hasBase {
+		c.tables[updatedBase.Name] = updatedBase
 	}
 	delete(c.globalIndexes, name)
 	return nil
@@ -174,7 +184,7 @@ func removeString(in []string, v string) []string {
 // ListGlobalIndexes returns every descriptor optionally filtered to
 // a base table. Order is unspecified.
 func (c *Catalog) ListGlobalIndexes(baseTable string) []types.GlobalIndexDescriptor {
-	c.mu.RLock()
+	c.rlock()
 	defer c.mu.RUnlock()
 	out := make([]types.GlobalIndexDescriptor, 0, len(c.globalIndexes))
 	for _, gi := range c.globalIndexes {
@@ -194,58 +204,53 @@ func (c *Catalog) PauseGlobalIndex(name string) (types.GlobalIndexDescriptor, er
 	return c.setGlobalIndexPaused(name, true)
 }
 
-// ResumeGlobalIndex clears the Paused flag. The next cascade reads
-// the refreshed descriptor (Phase 2 hook calls DescribeGlobalIndex
-// per mutation; no caching layer to bust).
+// ResumeGlobalIndex clears the Paused flag. The index follows the writes again,
+// but needs a rebuild because of those that it missed.
 func (c *Catalog) ResumeGlobalIndex(name string) (types.GlobalIndexDescriptor, error) {
 	return c.setGlobalIndexPaused(name, false)
 }
 
 func (c *Catalog) setGlobalIndexPaused(name string, paused bool) (types.GlobalIndexDescriptor, error) {
+	return c.ChangeGlobalIndex(name, func(gi *types.GlobalIndexDescriptor) error {
+		if gi.Paused && !paused {
+			c.missedWrites(&gi.Derivation)
+		}
+		gi.Paused = paused
+		if paused {
+			gi.Status = types.GlobalIndexStatusPaused
+		} else if gi.Status == types.GlobalIndexStatusPaused {
+			gi.Status = types.GlobalIndexStatusActive
+		}
+		return nil
+	})
+}
+
+// ChangeGlobalIndex changes an index's descriptor and returns what it is now. Nobody
+// else changes the descriptor meanwhile.
+func (c *Catalog) ChangeGlobalIndex(name string, change func(gi *types.GlobalIndexDescriptor) error) (types.GlobalIndexDescriptor, error) {
 	if name == "" {
 		return types.GlobalIndexDescriptor{}, fmt.Errorf("global index name required")
 	}
-	c.mu.Lock()
+	if err := c.lockToChange(); err != nil {
+		return types.GlobalIndexDescriptor{}, err
+	}
 	defer c.mu.Unlock()
-	gi, ok := c.globalIndexes[name]
-	if !ok {
+	gi, exists := c.globalIndexes[name]
+	if !exists {
 		return types.GlobalIndexDescriptor{}, types.ErrGlobalIndexNotFound
 	}
-	gi.Paused = paused
-	if paused {
-		gi.Status = types.GlobalIndexStatusPaused
-	} else if gi.Status == types.GlobalIndexStatusPaused {
-		gi.Status = types.GlobalIndexStatusActive
+	if err := change(&gi); errors.Is(err, NoChange) {
+		return c.globalIndexes[name], nil
+	} else if err != nil {
+		return types.GlobalIndexDescriptor{}, err
 	}
 	raw, err := json.Marshal(gi)
 	if err != nil {
 		return types.GlobalIndexDescriptor{}, fmt.Errorf("marshal global-index: %w", err)
 	}
-	if err := c.db.Set(storage.KeyGlobalIndex(name), raw); err != nil {
+	if err := c.commitOne(storage.KeyGlobalIndex(name), raw); err != nil {
 		return types.GlobalIndexDescriptor{}, fmt.Errorf("persist global-index: %w", err)
 	}
 	c.globalIndexes[name] = gi
-	return gi, nil
-}
-
-// UpdateGlobalIndex replaces the persisted descriptor. Phase 2+
-// status updates (building → active, paused, etc.) go through here.
-func (c *Catalog) UpdateGlobalIndex(gi types.GlobalIndexDescriptor) (types.GlobalIndexDescriptor, error) {
-	if gi.Name == "" {
-		return types.GlobalIndexDescriptor{}, fmt.Errorf("global index name required")
-	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if _, exists := c.globalIndexes[gi.Name]; !exists {
-		return types.GlobalIndexDescriptor{}, types.ErrGlobalIndexNotFound
-	}
-	raw, err := json.Marshal(gi)
-	if err != nil {
-		return types.GlobalIndexDescriptor{}, fmt.Errorf("marshal global-index: %w", err)
-	}
-	if err := c.db.Set(storage.KeyGlobalIndex(gi.Name), raw); err != nil {
-		return types.GlobalIndexDescriptor{}, fmt.Errorf("persist global-index: %w", err)
-	}
-	c.globalIndexes[gi.Name] = gi
 	return gi, nil
 }

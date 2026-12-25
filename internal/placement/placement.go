@@ -1,12 +1,14 @@
 package placement
 
 import (
+	"cmp"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"math/big"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"time"
 )
@@ -77,6 +79,65 @@ func (r TokenRange) Contains(token uint64) bool {
 	return token >= r.Start || token < r.End
 }
 
+// Share returns how much of the token space is in r, from 0 to 1.
+func (r TokenRange) Share() float64 {
+	if r.Start == r.End {
+		return 1
+	}
+	return float64(r.End-r.Start) / (1 << 64)
+}
+
+// Unwrap returns the ranges that r is made of when none may go past the end of the
+// token space. An End of 0 is that end.
+func (r TokenRange) Unwrap() []TokenRange {
+	switch {
+	case r.Start == r.End:
+		return []TokenRange{{}}
+	case r.Start > r.End && r.End != 0:
+		return []TokenRange{{End: r.End}, {Start: r.Start}}
+	}
+	return []TokenRange{r}
+}
+
+// IntersectTokenRanges returns the tokens that are in both a and b.
+func IntersectTokenRanges(a, b []TokenRange) []TokenRange {
+	var out []TokenRange
+	for _, x := range a {
+		for _, p := range x.Unwrap() {
+			for _, y := range b {
+				for _, q := range y.Unwrap() {
+					// The last token, because an End of 0 is after all of them.
+					start, last := max(p.Start, q.Start), min(p.End-1, q.End-1)
+					if start <= last {
+						out = append(out, TokenRange{Start: start, End: last + 1})
+					}
+				}
+			}
+		}
+	}
+	return out
+}
+
+// Gaps returns the tokens that are in none of the ranges.
+func Gaps(ranges []TokenRange) []TokenRange {
+	var all, out []TokenRange
+	for _, r := range ranges {
+		all = append(all, r.Unwrap()...)
+	}
+	slices.SortFunc(all, func(a, b TokenRange) int { return cmp.Compare(a.Start, b.Start) })
+	next := uint64(0)
+	for _, r := range all {
+		if r.Start > next {
+			out = append(out, TokenRange{Start: next, End: r.Start})
+		}
+		if r.End == 0 {
+			return out
+		}
+		next = max(next, r.End)
+	}
+	return append(out, TokenRange{Start: next})
+}
+
 // NodeCapacity is advisory metadata used by placement decisions. Zero
 // values are accepted; the placement policy treats missing weight as 1
 // and missing resource dimensions as unknown capacity.
@@ -109,6 +170,10 @@ type ShardPlacement struct {
 	Voters     []string     `json:"voters,omitempty"`
 	NonVoters  []string     `json:"nonVoters,omitempty"`
 	LeaderHint string       `json:"leaderHint,omitempty"`
+	// Fence is the epoch of the placement that gave the shard its first rows,
+	// which it got from another shard. A replica has them all once its store has
+	// an ownership record of this epoch or a later one.
+	Fence uint64 `json:"fence,omitempty"`
 }
 
 // PlacementCatalog is the cluster-wide routing contract. Epoch changes
@@ -138,6 +203,13 @@ func (c PlacementCatalog) Clone() PlacementCatalog {
 		}
 	}
 	return out
+}
+
+// normalized is Normalize for a copy: others may be reading the catalog.
+func (c PlacementCatalog) normalized() PlacementCatalog {
+	c = c.Clone()
+	c.Normalize()
+	return c
 }
 
 func (c *PlacementCatalog) Normalize() {
@@ -345,7 +417,7 @@ func leaderHintForShard(voters []string, shardID uint32) string {
 // BackfillLeaderHints assigns deterministic per-shard leader targets to
 // catalogs produced before LeaderHint was populated.
 func BackfillLeaderHints(cat PlacementCatalog) PlacementCatalog {
-	cat.Normalize()
+	cat = cat.normalized()
 	for i := range cat.Shards {
 		if cat.Shards[i].LeaderHint == "" {
 			cat.Shards[i].LeaderHint = leaderHintForShard(cat.Shards[i].Voters, cat.Shards[i].ID)
@@ -385,7 +457,7 @@ func splitTokenRanges(n int) []TokenRange {
 // ValidatePlacement rejects catalogs that cannot drive deterministic
 // routing on this node.
 func ValidatePlacement(cat PlacementCatalog) error {
-	cat.Normalize()
+	cat = cat.normalized()
 	if cat.Version != PlacementVersion {
 		return fmt.Errorf("cluster: unsupported placement version %d", cat.Version)
 	}
@@ -496,12 +568,15 @@ func LoadPlacementFile(path string) (PlacementCatalog, error) {
 	return cat, nil
 }
 
+// SavePlacementFile replaces the file at once: whoever reads it, also after a
+// crash, finds the old placement or the new one.
 func SavePlacementFile(path string, cat PlacementCatalog) error {
-	cat.Normalize()
+	cat = cat.normalized()
 	if err := ValidatePlacement(cat); err != nil {
 		return err
 	}
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return fmt.Errorf("cluster: mkdir placement dir: %w", err)
 	}
 	b, err := json.MarshalIndent(cat, "", "  ")
@@ -509,7 +584,16 @@ func SavePlacementFile(path string, cat PlacementCatalog) error {
 		return fmt.Errorf("cluster: encode placement: %w", err)
 	}
 	b = append(b, '\n')
-	return os.WriteFile(path, b, 0o644)
+	tmp, err := os.CreateTemp(dir, filepath.Base(path)+".*.tmp")
+	if err != nil {
+		return fmt.Errorf("cluster: save placement: %w", err)
+	}
+	defer os.Remove(tmp.Name()) // unless the rename took it away
+	_, err = tmp.Write(b)
+	if err := errors.Join(err, tmp.Chmod(0o644), tmp.Sync(), tmp.Close()); err != nil {
+		return fmt.Errorf("cluster: save placement: %w", err)
+	}
+	return os.Rename(tmp.Name(), path)
 }
 
 func ParsePlacement(raw []byte) (PlacementCatalog, error) {
@@ -525,7 +609,7 @@ func ParsePlacement(raw []byte) (PlacementCatalog, error) {
 }
 
 func EncodePlacement(cat PlacementCatalog) ([]byte, error) {
-	cat.Normalize()
+	cat = cat.normalized()
 	if err := ValidatePlacement(cat); err != nil {
 		return nil, err
 	}

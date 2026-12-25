@@ -16,7 +16,7 @@ import (
 // Phase 1 of epic #509 — catalog only. Phase 2 (#511) will fire the
 // eager write hook, Phase 3 (#512) the read routing.
 func (s *GRPCServer) CreateGlobalIndex(ctx context.Context, req *cefaspb.CreateGlobalIndexRequest) (*cefaspb.CreateGlobalIndexResponse, error) {
-	_, span := tracing.Tracer().Start(ctx, "CreateGlobalIndex")
+	ctx, span := tracing.Tracer().Start(ctx, "CreateGlobalIndex")
 	defer span.End()
 	if err := requireTableScope(ctx, auth.ScopeTableCreate, req.GetDescriptor_().GetBaseTable(), req.GetDescriptor_().GetName()); err != nil {
 		return nil, err
@@ -25,7 +25,7 @@ func (s *GRPCServer) CreateGlobalIndex(ctx context.Context, req *cefaspb.CreateG
 	if desc.Name == "" {
 		return nil, status.Error(codes.InvalidArgument, "name required")
 	}
-	created, err := s.cat.CreateGlobalIndex(desc)
+	created, err := s.createGlobalIndex(ctx, desc)
 	if err != nil {
 		return nil, mapStorageErr(err)
 	}
@@ -51,14 +51,14 @@ func (s *GRPCServer) DropGlobalIndex(ctx context.Context, req *cefaspb.DropGloba
 	if err := requireScope(ctx, auth.ScopeTableCreate); err != nil {
 		return nil, err
 	}
-	if err := s.cat.DropGlobalIndex(req.GetName()); err != nil {
+	if err := s.dropGlobalIndex(req.GetName()); err != nil {
 		return nil, mapStorageErr(err)
 	}
 	return &cefaspb.DropGlobalIndexResponse{}, nil
 }
 
 func (s *GRPCServer) PauseGlobalIndex(ctx context.Context, req *cefaspb.PauseGlobalIndexRequest) (*cefaspb.PauseGlobalIndexResponse, error) {
-	_, span := tracing.Tracer().Start(ctx, "PauseGlobalIndex")
+	ctx, span := tracing.Tracer().Start(ctx, "PauseGlobalIndex")
 	defer span.End()
 	if err := requireScope(ctx, auth.ScopeTableCreate); err != nil {
 		return nil, err
@@ -70,11 +70,12 @@ func (s *GRPCServer) PauseGlobalIndex(ctx context.Context, req *cefaspb.PauseGlo
 	if err != nil {
 		return nil, mapStorageErr(err)
 	}
+	s.tellPeers(ctx)
 	return &cefaspb.PauseGlobalIndexResponse{Descriptor_: globalIndexDescriptorToPB(updated)}, nil
 }
 
 func (s *GRPCServer) ResumeGlobalIndex(ctx context.Context, req *cefaspb.ResumeGlobalIndexRequest) (*cefaspb.ResumeGlobalIndexResponse, error) {
-	_, span := tracing.Tracer().Start(ctx, "ResumeGlobalIndex")
+	ctx, span := tracing.Tracer().Start(ctx, "ResumeGlobalIndex")
 	defer span.End()
 	if err := requireScope(ctx, auth.ScopeTableCreate); err != nil {
 		return nil, err
@@ -86,6 +87,8 @@ func (s *GRPCServer) ResumeGlobalIndex(ctx context.Context, req *cefaspb.ResumeG
 	if err != nil {
 		return nil, mapStorageErr(err)
 	}
+	s.tellPeers(ctx)
+	s.buildNew(req.GetName())
 	return &cefaspb.ResumeGlobalIndexResponse{Descriptor_: globalIndexDescriptorToPB(updated)}, nil
 }
 

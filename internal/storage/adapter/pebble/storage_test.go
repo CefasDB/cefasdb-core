@@ -104,7 +104,15 @@ func TestRejectWritesBlocksCallerWritesButAllowsCommittedApply(t *testing.T) {
 	if err := db.Set([]byte("cefas/data/direct"), []byte("blocked")); !errors.Is(err, pebble.ErrDraining) {
 		t.Fatalf("Set while draining error = %v, want ErrDraining", err)
 	}
-	if err := db.ApplyCommittedBatch(repr); err != nil {
+	ddl := db.Batch()
+	defer ddl.Close()
+	if err := ddl.Set([]byte("cefas/data/ddl"), []byte("blocked"), nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.CommitForOthers(ddl, 0); !errors.Is(err, pebble.ErrDraining) {
+		t.Fatalf("CommitForOthers while draining error = %v, want ErrDraining", err)
+	}
+	if err := db.ApplyCommittedBatch(repr, nil); err != nil {
 		t.Fatalf("ApplyCommittedBatch while draining: %v", err)
 	}
 	got, err := db.Get([]byte("cefas/data/applied"))

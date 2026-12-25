@@ -1,6 +1,7 @@
 package backup
 
 import (
+	"context"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -35,10 +36,8 @@ type ChangeStream interface {
 	ListSnapshots() ([]SnapshotMetadata, error)
 }
 
-// ShardsFunc returns every pebble.DB this server manages. Shard 0
-// already has the descriptor by virtue of Catalog.Create; the restore
-// path uses this to mirror it onto every other shard.
-type ShardsFunc func() []*pebble.DB
+// CreateTableFunc creates a table on every shard, and returns its descriptor.
+type CreateTableFunc func(context.Context, types.TableDescriptor) (types.TableDescriptor, error)
 
 // CompactFunc runs a compaction across every shard, scoped either to
 // a table or a base64-encoded key range. The Server retains this
@@ -49,17 +48,21 @@ type CompactFunc func(table, lowerB64, upperB64 string, parallelize bool) ([]peb
 // Handlers carries the dependencies every backup/admin handler needs.
 type Handlers struct {
 	db      *pebble.DB
-	cat     *catalog.Catalog
 	stream  ChangeStream
-	shards  ShardsFunc
+	create  CreateTableFunc
 	compact CompactFunc
 }
 
 // New constructs the handler set. stream may be nil (no CDC source
-// attached); shards may be nil (single-shard mode); compact must be
+// attached); create may be nil (single-shard mode); compact must be
 // non-nil — handleCompact has no useful behaviour without it.
-func New(db *pebble.DB, cat *catalog.Catalog, stream ChangeStream, shards ShardsFunc, compact CompactFunc) *Handlers {
-	return &Handlers{db: db, cat: cat, stream: stream, shards: shards, compact: compact}
+func New(db *pebble.DB, cat *catalog.Catalog, stream ChangeStream, create CreateTableFunc, compact CompactFunc) *Handlers {
+	if create == nil {
+		create = func(_ context.Context, td types.TableDescriptor) (types.TableDescriptor, error) {
+			return td, cat.Create(td)
+		}
+	}
+	return &Handlers{db: db, stream: stream, create: create, compact: compact}
 }
 
 type restoreTableFromBackupRequest struct {
@@ -115,23 +118,7 @@ func (h *Handlers) HandleRestoreTableFromBackup(w http.ResponseWriter, r *http.R
 		httpx.WriteErr(w, http.StatusBadRequest, err)
 		return
 	}
-	register := func(td types.TableDescriptor) error {
-		if err := h.cat.Create(td); err != nil {
-			return err
-		}
-		if h.shards != nil {
-			shards := h.shards()
-			for i, sh := range shards {
-				if i == 0 {
-					continue
-				}
-				if cat, cerr := catalog.New(sh); cerr == nil {
-					_ = cat.Create(td)
-				}
-			}
-		}
-		return nil
-	}
+	register := func(td types.TableDescriptor) (types.TableDescriptor, error) { return h.create(ctx, td) }
 	res, err := h.db.RestoreTableFromBackupWithOptionsCtx(
 		ctx,
 		req.BackupName,

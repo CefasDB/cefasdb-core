@@ -121,7 +121,7 @@ func TestApplyCommittedBatchUsesWriteLane(t *testing.T) {
 		t.Fatalf("batch close: %v", err)
 	}
 
-	if err := db.ApplyCommittedBatch(repr); err != nil {
+	if err := db.ApplyCommittedBatch(repr, nil); err != nil {
 		t.Fatalf("ApplyCommittedBatch: %v", err)
 	}
 	got, err := db.Get([]byte("cefas/table/events/item/a"))

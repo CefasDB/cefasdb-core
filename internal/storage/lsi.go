@@ -31,15 +31,7 @@ func PlanLSI(
 		if err != nil {
 			return nil, fmt.Errorf("lsi %q (next): %w", l.Name, err)
 		}
-		if priorKey != nil && nextKey != nil && BytesEqual(priorKey, nextKey) {
-			continue
-		}
-		if priorKey != nil {
-			ops = append(ops, IndexOp{Op: IndexOpDelete, Key: priorKey})
-		}
-		if nextKey != nil {
-			ops = append(ops, IndexOp{Op: IndexOpSet, Key: nextKey, Value: nextVal})
-		}
+		ops = moveEntry(ops, priorKey, nextKey, nextVal, l.Projection)
 	}
 	return ops, nil
 }
@@ -58,7 +50,7 @@ func lsiEntry(
 		// Sparse: item not indexed by this LSI.
 		return nil, nil, nil
 	}
-	lsiSKBytes, err := AttrCanonicalBytes(skAttr)
+	lsiSKBytes, err := IndexSortKey(ks, skAttr)
 	if err != nil {
 		return nil, nil, fmt.Errorf("lsi SK %q: %w", l.SK, err)
 	}
@@ -76,7 +68,7 @@ func lsiEntry(
 		if !ok {
 			return nil, nil, fmt.Errorf("primary SK %q missing on item", ks.SK)
 		}
-		primarySKBytes, err = AttrCanonicalBytes(skAttr)
+		primarySKBytes, err = SortKey(ks, skAttr)
 		if err != nil {
 			return nil, nil, fmt.Errorf("primary SK %q: %w", ks.SK, err)
 		}

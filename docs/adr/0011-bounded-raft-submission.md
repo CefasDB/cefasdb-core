@@ -13,7 +13,9 @@ and increase the number of synchronous flushes.
 ## Decision
 
 Keep the default width of one. With `-raft-quorum-sync` every voter uses
-synchronous Pebble writes for its Raft log, term and vote. The existing
+synchronous Pebble writes for its Raft log. Votes are synchronous without it
+too: otherwise a crash of a majority could make them use a term twice, and Raft
+tells the entries of its log apart only by index and term. The existing
 state database sync setting is independent. Configure every voter the same
 way. No change to the Raft transport, log bytes or client API is required.
 

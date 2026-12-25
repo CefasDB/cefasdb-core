@@ -16,14 +16,14 @@ const rangeMoveFinalizeStatePrefix = storage.Namespace + "cluster/range-move/fin
 type RangeMoveFinalizePhase string
 
 const (
-	RangeMoveFinalizePhaseCopying      RangeMoveFinalizePhase = "copying"
-	RangeMoveFinalizePhaseCopied       RangeMoveFinalizePhase = "copied"
-	RangeMoveFinalizePhaseVerified     RangeMoveFinalizePhase = "verified"
-	RangeMoveFinalizePhasePublishing   RangeMoveFinalizePhase = "publishing"
-	RangeMoveFinalizePhasePublished    RangeMoveFinalizePhase = "published"
-	RangeMoveFinalizePhaseCleanup      RangeMoveFinalizePhase = "cleanup"
-	RangeMoveFinalizePhaseDone         RangeMoveFinalizePhase = "done"
-	RangeMoveFinalizePhaseVerifyFailed RangeMoveFinalizePhase = "verify_failed"
+	RangeMoveFinalizePhaseCopying      RangeMoveFinalizePhase = phaseCopying
+	RangeMoveFinalizePhaseCopied       RangeMoveFinalizePhase = phaseCopied
+	RangeMoveFinalizePhaseVerified     RangeMoveFinalizePhase = phaseVerified
+	RangeMoveFinalizePhasePublishing   RangeMoveFinalizePhase = phasePublishing
+	RangeMoveFinalizePhasePublished    RangeMoveFinalizePhase = phasePublished
+	RangeMoveFinalizePhaseCleanup      RangeMoveFinalizePhase = phaseCleanup
+	RangeMoveFinalizePhaseDone         RangeMoveFinalizePhase = phaseDone
+	RangeMoveFinalizePhaseVerifyFailed RangeMoveFinalizePhase = phaseVerifyFailed
 )
 
 type RangeMoveFinalizeRequest struct {
@@ -66,202 +66,66 @@ type RangeMoveFinalizeResult struct {
 	Placement          placement.PlacementCatalog `json:"placement"`
 }
 
-var rangeMoveFinalizeTestHook func(phase RangeMoveFinalizePhase, state RangeMoveFinalizeState) error
-
-func (m *Manager) FinalizeRangeMove(ctx context.Context, req RangeMoveFinalizeRequest) (RangeMoveFinalizeResult, error) {
-	m.splitMu.Lock()
-	defer m.splitMu.Unlock()
-
-	if err := m.RefreshPlacement(); err != nil {
-		return RangeMoveFinalizeResult{}, err
-	}
-	current := m.Placement()
-	if result, ok, err := m.resumePublishedRangeMove(ctx, current, req); ok || err != nil {
-		return result, err
-	}
-	sourceIdx, targetIdx, source, target, sourceRangesAfter, err := validateFinalizeRangeMove(current, req)
-	if err != nil {
-		return RangeMoveFinalizeResult{}, err
-	}
-	sourceShard, ok := m.Shard(req.SourceShardID)
-	if !ok || sourceShard == nil || sourceShard.Storage == nil {
-		return RangeMoveFinalizeResult{}, placement.InvalidPlan("source shard %d is not open locally", req.SourceShardID)
-	}
-	targetShard, ok := m.Shard(req.TargetShardID)
-	if !ok || targetShard == nil || targetShard.Storage == nil {
-		return RangeMoveFinalizeResult{}, placement.InvalidPlan("target shard %d is not open locally", req.TargetShardID)
-	}
-	if err := m.requireRangeMoveFinalizeLeaders(sourceShard, targetShard); err != nil {
-		return RangeMoveFinalizeResult{}, err
-	}
-	tables, err := loadSplitCopyTables(sourceShard.Storage)
-	if err != nil {
-		return RangeMoveFinalizeResult{}, err
-	}
-
-	state := RangeMoveFinalizeState{
-		SourceShardID:      req.SourceShardID,
-		TargetShardID:      req.TargetShardID,
-		BeforeEpoch:        current.Epoch,
-		SourceRangesBefore: append([]placement.TokenRange(nil), source.Ranges...),
-		SourceRangesAfter:  append([]placement.TokenRange(nil), sourceRangesAfter...),
-		MovedRange:         target.Ranges[0],
-		Phase:              RangeMoveFinalizePhaseCopying,
-	}
-	if err := m.saveRangeMoveFinalizeState(state); err != nil {
-		return RangeMoveFinalizeResult{}, err
-	}
-	if err := runRangeMoveFinalizeHook(RangeMoveFinalizePhaseCopying, state); err != nil {
-		return RangeMoveFinalizeResult{}, err
-	}
-
-	catalogKeys, err := copyCatalogKeys(ctx, sourceShard.Storage, targetShard.Storage)
-	if err != nil {
-		return RangeMoveFinalizeResult{}, fmt.Errorf("copy catalog keys: %w", err)
-	}
-	copied, err := copyPrimaryTokenRangeWithIndexes(ctx, tables, sourceShard.Storage, targetShard.Storage, target.Ranges[0])
-	if err != nil {
-		return RangeMoveFinalizeResult{}, fmt.Errorf("copy token range: %w", err)
-	}
-	state.CopiedCatalogKeys = catalogKeys
-	state.CopiedKeys = copied
-	state.Phase = RangeMoveFinalizePhaseCopied
-	if err := m.saveRangeMoveFinalizeState(state); err != nil {
-		return RangeMoveFinalizeResult{}, err
-	}
-	if err := runRangeMoveFinalizeHook(RangeMoveFinalizePhaseCopied, state); err != nil {
-		return RangeMoveFinalizeResult{}, err
-	}
-
-	verification, err := verifySplitRange(ctx, tables, sourceShard.Storage, targetShard.Storage, target.Ranges[0])
-	state.Verification = verification
-	if err != nil {
-		state.Phase = RangeMoveFinalizePhaseVerifyFailed
-		state.LastError = err.Error()
-		_ = m.saveRangeMoveFinalizeState(state)
-		return RangeMoveFinalizeResult{}, err
-	}
-	state.Phase = RangeMoveFinalizePhaseVerified
-	if err := m.saveRangeMoveFinalizeState(state); err != nil {
-		return RangeMoveFinalizeResult{}, err
-	}
-	if err := runRangeMoveFinalizeHook(RangeMoveFinalizePhaseVerified, state); err != nil {
-		return RangeMoveFinalizeResult{}, err
-	}
-
-	after := placement.NextCatalog(current)
-	after.Shards[sourceIdx].Ranges = append([]placement.TokenRange(nil), sourceRangesAfter...)
-	if len(sourceRangesAfter) == 0 {
-		after.Shards[sourceIdx].State = placement.ShardStateDecommissioned
-	} else {
-		after.Shards[sourceIdx].State = placement.ShardStateActive
-	}
-	after.Shards[sourceIdx].Epoch = after.Epoch
-	after.Shards[targetIdx].State = placement.ShardStateActive
-	after.Shards[targetIdx].Epoch = after.Epoch
-	after.Normalize()
-	if err := placement.ValidatePlacement(after); err != nil {
-		return RangeMoveFinalizeResult{}, err
-	}
-	state.AfterEpoch = after.Epoch
-	state.Phase = RangeMoveFinalizePhasePublishing
-	if err := m.saveRangeMoveFinalizeState(state); err != nil {
-		return RangeMoveFinalizeResult{}, err
-	}
-	if err := runRangeMoveFinalizeHook(RangeMoveFinalizePhasePublishing, state); err != nil {
-		return RangeMoveFinalizeResult{}, err
-	}
-	if err := m.persistPlacementSnapshotStrict(m.placementPath, after); err != nil {
-		return RangeMoveFinalizeResult{}, err
-	}
-	if err := m.applyPlacement(after, false); err != nil {
-		return RangeMoveFinalizeResult{}, err
-	}
-	state.Phase = RangeMoveFinalizePhasePublished
-	if err := m.saveRangeMoveFinalizeState(state); err != nil {
-		return RangeMoveFinalizeResult{}, err
-	}
-	if err := runRangeMoveFinalizeHook(RangeMoveFinalizePhasePublished, state); err != nil {
-		return RangeMoveFinalizeResult{}, err
-	}
-
-	state.Phase = RangeMoveFinalizePhaseCleanup
-	if err := m.saveRangeMoveFinalizeState(state); err != nil {
-		return RangeMoveFinalizeResult{}, err
-	}
-	deleted, err := deletePrimaryTokenRangeWithIndexes(ctx, tables, sourceShard.Storage, target.Ranges[0])
-	if err != nil {
-		return RangeMoveFinalizeResult{}, fmt.Errorf("delete source token range after final placement epoch %d: %w", after.Epoch, err)
-	}
-	state.DeletedKeys = deleted
-	state.Phase = RangeMoveFinalizePhaseDone
-	if err := m.saveRangeMoveFinalizeState(state); err != nil {
-		return RangeMoveFinalizeResult{}, err
-	}
-
-	return RangeMoveFinalizeResult{
-		SourceShardID:      req.SourceShardID,
-		TargetShardID:      req.TargetShardID,
-		BeforeEpoch:        current.Epoch,
-		AfterEpoch:         after.Epoch,
-		SourceRangesBefore: append([]placement.TokenRange(nil), source.Ranges...),
-		SourceRangesAfter:  append([]placement.TokenRange(nil), sourceRangesAfter...),
-		MovedRange:         target.Ranges[0],
-		CopiedKeys:         copied,
-		CopiedCatalogKeys:  catalogKeys,
-		DeletedKeys:        deleted,
-		Phase:              string(state.Phase),
-		Verification:       verification,
-		Placement:          after.Clone(),
-	}, nil
-}
-
-func (m *Manager) resumePublishedRangeMove(ctx context.Context, current placement.PlacementCatalog, req RangeMoveFinalizeRequest) (RangeMoveFinalizeResult, bool, error) {
-	state, ok, err := m.loadRangeMoveFinalizeState(req.SourceShardID, req.TargetShardID)
-	if err != nil || !ok {
-		return RangeMoveFinalizeResult{}, false, err
-	}
-	if !rangeMovePhasePublishedOrDone(state.Phase) {
-		return RangeMoveFinalizeResult{}, false, nil
-	}
-	if req.ExpectedEpoch != 0 && req.ExpectedEpoch != current.Epoch && req.ExpectedEpoch != state.BeforeEpoch {
-		return RangeMoveFinalizeResult{}, true, &StaleRouteError{ClientEpoch: req.ExpectedEpoch, CurrentEpoch: current.Epoch}
-	}
-	sourceShard, ok := m.Shard(req.SourceShardID)
-	if !ok || sourceShard == nil || sourceShard.Storage == nil {
-		return RangeMoveFinalizeResult{}, true, placement.InvalidPlan("source shard %d is not open locally", req.SourceShardID)
-	}
-	targetShard, ok := m.Shard(req.TargetShardID)
-	if !ok || targetShard == nil || targetShard.Storage == nil {
-		return RangeMoveFinalizeResult{}, true, placement.InvalidPlan("target shard %d is not open locally", req.TargetShardID)
-	}
-	if err := m.requireRangeMoveFinalizeLeaders(sourceShard, targetShard); err != nil {
-		return RangeMoveFinalizeResult{}, true, err
-	}
-	if err := validatePublishedRangeMovePlacement(current, state); err != nil {
-		return RangeMoveFinalizeResult{}, true, err
-	}
-	if state.Phase == RangeMoveFinalizePhaseDone {
-		return rangeMoveFinalizeResultFromState(state, current), true, nil
-	}
-	tables, err := loadSplitCopyTables(sourceShard.Storage)
-	if err != nil {
-		return RangeMoveFinalizeResult{}, true, err
-	}
-	state.Phase = RangeMoveFinalizePhaseCleanup
-	if err := m.saveRangeMoveFinalizeState(state); err != nil {
-		return RangeMoveFinalizeResult{}, true, err
-	}
-	deleted, err := deletePrimaryTokenRangeWithIndexes(ctx, tables, sourceShard.Storage, state.MovedRange)
-	if err != nil {
-		return RangeMoveFinalizeResult{}, true, fmt.Errorf("delete source token range after final placement epoch %d: %w", state.AfterEpoch, err)
-	}
-	state.DeletedKeys += deleted
-	state.Phase = RangeMoveFinalizePhaseDone
-	if err := m.saveRangeMoveFinalizeState(state); err != nil {
-		return RangeMoveFinalizeResult{}, true, err
-	}
-	return rangeMoveFinalizeResultFromState(state, current), true, nil
+// FinalizeRangeMove moves the rows of the range from the source, and makes the
+// target serve them. After an error, a second call goes on from where the first one
+// stopped. This node must lead shard 0, the source and the target.
+func (m *Manager) FinalizeRangeMove(ctx context.Context, req RangeMoveFinalizeRequest) (result RangeMoveFinalizeResult, err error) {
+	timeout := finalizeTimeout(req.TimeoutMS)
+	err = m.change(ctx, timeout, func(ctx context.Context, c *change) error {
+		state, _, err := m.loadRangeMoveFinalizeState(req.SourceShardID, req.TargetShardID)
+		if err != nil {
+			return err
+		}
+		h := &handover{
+			m: m, c: c, timeout: timeout,
+			key:    rangeMoveFinalizeStateKey(req.SourceShardID, req.TargetShardID),
+			fromID: req.SourceShardID,
+			toID:   req.TargetShardID,
+			last:   attempt{string(state.Phase), state.BeforeEpoch, state.AfterEpoch, state.MovedRange},
+			moved:  moved{state.CopiedKeys, state.CopiedCatalogKeys, state.DeletedKeys, state.Verification, state.LastError},
+		}
+		h.plan = func(epoch uint64) (placement.TokenRange, placement.PlacementCatalog, error) {
+			sourceIdx, targetIdx, source, target, sourceRangesAfter, err := validateFinalizeRangeMove(c.before, req)
+			if err != nil {
+				return placement.TokenRange{}, placement.PlacementCatalog{}, err
+			}
+			state = RangeMoveFinalizeState{
+				SourceShardID:      req.SourceShardID,
+				TargetShardID:      req.TargetShardID,
+				BeforeEpoch:        c.before.Epoch,
+				AfterEpoch:         state.AfterEpoch,
+				SourceRangesBefore: source.Ranges,
+				SourceRangesAfter:  sourceRangesAfter,
+				MovedRange:         target.Ranges[0],
+			}
+			after := c.before.Clone()
+			after.Shards[sourceIdx].Ranges = sourceRangesAfter
+			after.Shards[sourceIdx].State = placement.ShardStateActive
+			if len(sourceRangesAfter) == 0 {
+				after.Shards[sourceIdx].State = placement.ShardStateDecommissioned
+			}
+			after.Shards[sourceIdx].Epoch = epoch
+			after.Shards[targetIdx].State = placement.ShardStateActive
+			after.Shards[targetIdx].Epoch = epoch
+			return target.Ranges[0], after, nil
+		}
+		h.save = func(phase string) error {
+			state.Phase = RangeMoveFinalizePhase(phase)
+			state.AfterEpoch = max(state.AfterEpoch, h.publishing)
+			state.CopiedKeys = h.moved.rows
+			state.CopiedCatalogKeys = h.moved.catalogKeys
+			state.DeletedKeys = h.moved.deleted
+			state.Verification = h.moved.verification
+			state.LastError = h.moved.failure
+			return saveRangeMoveFinalizeState(c, state)
+		}
+		if err := h.run(ctx, req.ExpectedEpoch); err != nil {
+			return err
+		}
+		result = rangeMoveFinalizeResultFromState(state, m.Placement())
+		return nil
+	})
+	return result, err
 }
 
 func validateFinalizeRangeMove(cat placement.PlacementCatalog, req RangeMoveFinalizeRequest) (int, int, placement.ShardPlacement, placement.ShardPlacement, []placement.TokenRange, error) {
@@ -298,33 +162,6 @@ func validateFinalizeRangeMove(cat placement.PlacementCatalog, req RangeMoveFina
 	return sourceIdx, targetIdx, source, target, sourceRangesAfter, nil
 }
 
-func validatePublishedRangeMovePlacement(cat placement.PlacementCatalog, state RangeMoveFinalizeState) error {
-	if cat.Strategy != placement.PlacementStrategyTokenRange {
-		return placement.InvalidPlan("resume range_move cleanup requires %s placement, got %s", placement.PlacementStrategyTokenRange, cat.Strategy)
-	}
-	_, source, err := placement.FindShard(cat, state.SourceShardID)
-	if err != nil {
-		return err
-	}
-	_, target, err := placement.FindShard(cat, state.TargetShardID)
-	if err != nil {
-		return err
-	}
-	if source.State != placement.ShardStateActive && source.State != placement.ShardStateDecommissioned {
-		return placement.InvalidPlan("resume range_move cleanup requires active or decommissioned source, got %s", source.State)
-	}
-	if target.State != placement.ShardStateActive {
-		return placement.InvalidPlan("resume range_move cleanup requires active target, got %s", target.State)
-	}
-	if !sameTokenRanges(source.Ranges, state.SourceRangesAfter) {
-		return placement.InvalidPlan("resume range_move cleanup source ranges mismatch")
-	}
-	if len(target.Ranges) != 1 || target.Ranges[0] != state.MovedRange {
-		return placement.InvalidPlan("resume range_move cleanup target range mismatch")
-	}
-	return nil
-}
-
 func rangeMoveFinalizeResultFromState(state RangeMoveFinalizeState, cat placement.PlacementCatalog) RangeMoveFinalizeResult {
 	return RangeMoveFinalizeResult{
 		SourceShardID:      state.SourceShardID,
@@ -343,43 +180,13 @@ func rangeMoveFinalizeResultFromState(state RangeMoveFinalizeState, cat placemen
 	}
 }
 
-func rangeMovePhasePublishedOrDone(phase RangeMoveFinalizePhase) bool {
-	switch phase {
-	case RangeMoveFinalizePhasePublished, RangeMoveFinalizePhaseCleanup, RangeMoveFinalizePhaseDone:
-		return true
-	default:
-		return false
-	}
-}
-
-func (m *Manager) requireRangeMoveFinalizeLeaders(source, target *Shard) error {
-	shard0, ok := m.Shard(0)
-	if !ok || shard0 == nil {
-		return fmt.Errorf("cluster: shard 0 unavailable")
-	}
-	seen := map[uint32]struct{}{}
-	for _, sh := range []*Shard{source, target, shard0} {
-		if sh == nil {
-			continue
-		}
-		if _, ok := seen[sh.ID]; ok {
-			continue
-		}
-		seen[sh.ID] = struct{}{}
-		if sh.Raft != nil && !sh.Raft.IsLeader() {
-			return fmt.Errorf("cluster: shard %d must be led by this node to finalize range move", sh.ID)
-		}
-	}
-	return nil
-}
-
 func (m *Manager) RangeMoveFinalizeState(sourceShardID, targetShardID uint32) (RangeMoveFinalizeState, bool, error) {
 	return m.loadRangeMoveFinalizeState(sourceShardID, targetShardID)
 }
 
 func (m *Manager) loadRangeMoveFinalizeState(sourceShardID, targetShardID uint32) (RangeMoveFinalizeState, bool, error) {
 	shard0, ok := m.Shard(0)
-	if !ok || shard0 == nil || shard0.Storage == nil {
+	if !ok || shard0.Storage == nil {
 		return RangeMoveFinalizeState{}, false, fmt.Errorf("cluster: shard 0 unavailable")
 	}
 	raw, err := shard0.Storage.Get(rangeMoveFinalizeStateKey(sourceShardID, targetShardID))
@@ -396,26 +203,15 @@ func (m *Manager) loadRangeMoveFinalizeState(sourceShardID, targetShardID uint32
 	return state, true, nil
 }
 
-func (m *Manager) saveRangeMoveFinalizeState(state RangeMoveFinalizeState) error {
-	shard0, ok := m.Shard(0)
-	if !ok || shard0 == nil || shard0.Storage == nil {
-		return fmt.Errorf("cluster: shard 0 unavailable")
-	}
+func saveRangeMoveFinalizeState(c *change, state RangeMoveFinalizeState) error {
 	state.UpdatedAtUnix = time.Now().Unix()
 	raw, err := json.Marshal(state)
 	if err != nil {
 		return fmt.Errorf("encode range_move finalize state: %w", err)
 	}
-	return shard0.Storage.Set(rangeMoveFinalizeStateKey(state.SourceShardID, state.TargetShardID), raw)
+	return c.set(rangeMoveFinalizeStateKey(state.SourceShardID, state.TargetShardID), raw)
 }
 
 func rangeMoveFinalizeStateKey(sourceShardID, targetShardID uint32) []byte {
 	return []byte(fmt.Sprintf("%s%d/%d", rangeMoveFinalizeStatePrefix, sourceShardID, targetShardID))
-}
-
-func runRangeMoveFinalizeHook(phase RangeMoveFinalizePhase, state RangeMoveFinalizeState) error {
-	if rangeMoveFinalizeTestHook == nil {
-		return nil
-	}
-	return rangeMoveFinalizeTestHook(phase, state)
 }

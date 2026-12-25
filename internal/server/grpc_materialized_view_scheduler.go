@@ -8,89 +8,103 @@ import (
 	"github.com/CefasDb/cefasdb/pkg/types"
 )
 
-// mvScheduler iterates SCHEDULED materialized views, invoking
-// refreshComplete when each view's interval has elapsed since the
-// last refresh.
+// mvScheduler refreshes the SCHEDULED and FAST views when their interval has elapsed
+// since the last refresh, and builds the derived tables that follow the writes if their
+// build did not end. Those of an earlier version have no rows to read before they are built
+// again, so it does that for ON_DEMAND views too, which otherwise refresh only on request.
 //
-// One goroutine per server. Tick cadence is fixed at 30s; this is
-// the smallest window an operator can ask for is REFRESH EVERY 30
-// SECONDS, anything finer would burn CPU on busy polling. ON_DEMAND
-// views are not scheduled — they only refresh via the explicit RPC.
-//
-// The scheduler delegates the single-flight guard to
-// refreshSingleFlight (defined alongside refreshComplete), so a
-// long-running refresh blocks subsequent scheduled triggers for the
-// same view without blocking other views.
+// It looks every 30 s, and every second while a node runs an earlier version. Only one node
+// does this, the one that can record that it did: the leader of shard 0. A new one begins at
+// once.
 type mvScheduler struct {
 	srv      *GRPCServer
 	interval time.Duration
 
-	stopOnce sync.Once
-	stopCh   chan struct{}
-	wg       sync.WaitGroup
+	stop  context.CancelFunc
+	ended <-chan struct{}
 }
 
 func newMVScheduler(srv *GRPCServer, interval time.Duration) *mvScheduler {
 	if interval <= 0 {
 		interval = 30 * time.Second
 	}
-	return &mvScheduler{srv: srv, interval: interval, stopCh: make(chan struct{})}
+	return &mvScheduler{srv: srv, interval: interval}
 }
 
-// Start kicks off the scheduler goroutine. Safe to call once.
-func (m *mvScheduler) Start(ctx context.Context) {
-	m.wg.Add(1)
-	go m.loop(ctx)
+// Start kicks off the scheduler goroutine, which ends with Stop, and at the latest when
+// the store closes.
+func (m *mvScheduler) Start() {
+	stopped, stop := context.WithCancel(context.Background())
+	m.stop = stop
+	m.ended = m.srv.db.Go(func(ctx context.Context) {
+		ctx, cancel := context.WithCancel(ctx)
+		defer cancel()
+		defer context.AfterFunc(stopped, cancel)()
+		m.loop(ctx)
+	})
 }
 
-// Stop cancels the scheduler. Idempotent.
+// Stop interrupts the refreshes that are running and waits for their end.
+// Idempotent.
 func (m *mvScheduler) Stop() {
-	m.stopOnce.Do(func() { close(m.stopCh) })
-	m.wg.Wait()
+	m.stop()
+	<-m.ended
 }
 
 func (m *mvScheduler) loop(ctx context.Context) {
-	defer m.wg.Done()
-	ticker := time.NewTicker(m.interval)
-	defer ticker.Stop()
+	var refreshes sync.WaitGroup
+	defer refreshes.Wait()
+	soon := min(m.interval, time.Second)
+	timer := time.NewTimer(soon)
+	defer timer.Stop()
 	for {
 		select {
 		case <-ctx.Done():
 			return
-		case <-m.stopCh:
-			return
-		case <-ticker.C:
-			m.tick(ctx)
+		case <-timer.C:
+		}
+		if !m.leads() || !m.srv.learnUpgraded(ctx) {
+			timer.Reset(soon)
+			continue
+		}
+		timer.Reset(m.interval)
+		for _, refresh := range m.due() {
+			refreshes.Go(func() { refresh(ctx) })
 		}
 	}
 }
 
-func (m *mvScheduler) tick(ctx context.Context) {
-	if m.srv == nil || m.srv.cat == nil {
-		return
+func (m *mvScheduler) leads() bool { return m.srv.cluster == nil || m.srv.cluster.IsLeader() }
+
+// due returns a refresh for each view that needs one. They have their own
+// single-flight.
+func (m *mvScheduler) due() (refreshes []func(ctx context.Context)) {
+	if !m.leads() {
+		return nil
+	}
+	add := func(name string, refresh func(ctx context.Context, name string) (int64, error)) {
+		refreshes = append(refreshes, func(ctx context.Context) { _, _ = refresh(ctx, name) })
 	}
 	now := time.Now().Unix()
 	for _, mv := range m.srv.cat.ListViews("") {
-		if mv.Status == types.MVStatusPaused {
-			continue
-		}
-		if !dueForRefreshUnix(mv, now) {
-			continue
-		}
-		switch mv.RefreshPolicy.Mode {
-		case types.RefreshModeScheduled:
-			// Complete rescan; refreshComplete has its own single-flight.
-			go func(name string) {
-				_, _ = m.srv.refreshComplete(ctx, name)
-			}(mv.Name)
-		case types.RefreshModeFast:
-			// Incremental from changelog; refreshFast has its own
-			// single-flight via refreshSingleFlight.
-			go func(name string) {
-				_, _ = m.srv.refreshFast(ctx, name)
-			}(mv.Name)
+		d, mode := mv.Derivation, mv.RefreshPolicy.Mode
+		timed := mode == types.RefreshModeScheduled || mode == types.RefreshModeFast
+		switch {
+		case mv.Status == types.MVStatusPaused:
+		case d.Created == 0, mode == types.RefreshModeEager && d.Built < d.Generation, timed && dueForRefreshUnix(mv, now):
+			if mode == types.RefreshModeFast { // incremental, from the changelog
+				add(mv.Name, m.srv.refreshFast)
+			} else {
+				add(mv.Name, m.srv.rebuild)
+			}
 		}
 	}
+	for _, gi := range m.srv.cat.ListGlobalIndexes("") {
+		if d := gi.Derivation; !gi.Paused && (d.Created == 0 || d.Built < d.Generation) {
+			add(gi.Name, m.srv.rebuild)
+		}
+	}
+	return refreshes
 }
 
 // dueForRefresh decides whether the view's interval has elapsed

@@ -113,32 +113,16 @@ func (h *Handlers) handleText(w http.ResponseWriter, r *http.Request, aggregate 
 		httpx.WriteErr(w, http.StatusBadRequest, err)
 		return
 	}
-	db, err := h.storageFor(pk)
-	if err != nil {
-		httpx.WriteErr(w, http.StatusServiceUnavailable, err)
-		return
-	}
-	if q.Consistency == "strong" {
-		if h.textStrongRead != nil {
-			if !h.textStrongRead(w, r, db) {
-				return
-			}
-		} else {
-			if err := db.ReadBarrier(5 * time.Second); err != nil {
-				var redirect *pebble.NotLeaderError
-				if errors.As(err, &redirect) && redirect.LeaderURL != "" {
-					w.Header().Set("Location", redirect.LeaderURL+r.URL.RequestURI())
-					httpx.WriteErr(w, http.StatusTemporaryRedirect, errors.New("strong read must use partition leader"))
-					return
-				}
-				httpx.WriteErr(w, http.StatusServiceUnavailable, errors.New("partition strong-read barrier unavailable"))
-				return
-			}
-		}
-	}
 	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
 	defer cancel()
+	read := func(do func(*pebble.DB) error) error {
+		return h.reads.Partition(ctx, pk, q.Consistency == "strong", do)
+	}
 	status := func(err error) {
+		if errors.Is(err, pebble.ErrNotLeader) {
+			h.reads.WriteErr(w, r, err)
+			return
+		}
 		code := http.StatusServiceUnavailable
 		if errors.Is(err, pebble.ErrTextQueryInvalid) {
 			code = http.StatusBadRequest
@@ -149,7 +133,11 @@ func (h *Handlers) handleText(w http.ResponseWriter, r *http.Request, aggregate 
 		httpx.WriteErr(w, code, err)
 	}
 	if aggregate {
-		result, err := db.TextAggregate(ctx, td, types.TextAggregate{TextQuery: q, TimeField: req.TimeField, IntervalSeconds: req.IntervalSeconds, GroupBy: req.GroupBy, ErrorField: req.ErrorField, ErrorValues: req.ErrorValues})
+		var result types.TextAggregateResult
+		err := read(func(db *pebble.DB) (err error) {
+			result, err = db.TextAggregate(ctx, td, types.TextAggregate{TextQuery: q, TimeField: req.TimeField, IntervalSeconds: req.IntervalSeconds, GroupBy: req.GroupBy, ErrorField: req.ErrorField, ErrorValues: req.ErrorValues})
+			return err
+		})
 		if err != nil {
 			status(err)
 			return
@@ -161,7 +149,11 @@ func (h *Handlers) handleText(w http.ResponseWriter, r *http.Request, aggregate 
 		httpx.WriteErr(w, http.StatusBadRequest, errors.New("aggregate fields are not accepted by TextQuery"))
 		return
 	}
-	result, err := db.TextQuery(ctx, td, q)
+	var result types.TextQueryResult
+	err = read(func(db *pebble.DB) (err error) {
+		result, err = db.TextQuery(ctx, td, q)
+		return err
+	})
 	if err != nil {
 		status(err)
 		return

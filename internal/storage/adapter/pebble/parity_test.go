@@ -3,6 +3,7 @@ package pebble_test
 import (
 	"context"
 	"fmt"
+	"maps"
 	"testing"
 	"time"
 
@@ -277,6 +278,61 @@ func TestGSIProjectionInclude(t *testing.T) {
 	}
 	if _, ok := got[0]["agent"]; ok {
 		t.Fatalf("non-projected attribute leaked: %+v", got[0])
+	}
+}
+
+// An index entry that carries attributes of its row follows every change of them,
+// also when the change leaves the entry's key as it was.
+func TestIndexProjectionFollowsTheRow(t *testing.T) {
+	key := types.Item{"user_id": sAttr("alice"), "ts": sAttr("001")}
+	row := func(city string) types.Item {
+		item := maps.Clone(key)
+		item["event"], item["city"], item["visits"] = sAttr("login"), sAttr(city), nAttr("1")
+		return item
+	}
+	for _, tc := range []struct {
+		mode    string
+		include []string
+	}{{"ALL", nil}, {"INCLUDE", []string{"event", "city", "visits"}}, {"KEYS_ONLY", nil}} {
+		td := tableWithProjectedGSI(tc.mode, tc.include)
+		td.LSIs = []types.LSIDescriptor{{Name: "by_event_local", SK: "event", Projection: td.GSIs[0].Projection}}
+		for name, write := range map[string]func(db *pebble.DB) error{
+			"put": func(db *pebble.DB) error { return db.PutItemWith(td, row("Porto"), pebble.PutOptions{}) },
+			"update": func(db *pebble.DB) error {
+				_, _, err := db.UpdateItemFunc(td, key, func(types.Item) (types.Item, error) { return row("Porto"), nil })
+				return err
+			},
+			"batch": func(db *pebble.DB) error {
+				return db.BatchWriteItem(td, []pebble.BatchOp{{Op: pebble.BatchOpPut, Item: row("Porto")}})
+			},
+			"atomic update": func(db *pebble.DB) error {
+				_, err := db.AtomicUpdate(td, key, pebble.AtomicOptions{Actions: []pebble.AtomicAction{
+					{Kind: pebble.AtomicActionSet, Attribute: "city", Value: sAttr("Porto")},
+				}})
+				return err
+			},
+		} {
+			t.Run(tc.mode+"/"+name, func(t *testing.T) {
+				db := openTestDB(t)
+				mustPut(t, db, td, row("Lisboa"))
+				if err := write(db); err != nil {
+					t.Fatal(err)
+				}
+				for index, query := range map[string]func() ([]types.Item, error){
+					"GSI": func() ([]types.Item, error) {
+						return db.QueryByGSI(td, "by_event", sAttr("login"), pebble.QueryOptions{})
+					},
+					"LSI": func() ([]types.Item, error) {
+						return db.QueryByLSI(td, "by_event_local", sAttr("alice"), pebble.QueryOptions{})
+					},
+				} {
+					got, err := query()
+					if err != nil || len(got) != 1 || got[0]["city"].S != "Porto" || got[0]["visits"].N != "1" {
+						t.Errorf("%s = %v, %v; want one row with city Porto", index, got, err)
+					}
+				}
+			})
+		}
 	}
 }
 

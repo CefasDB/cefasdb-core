@@ -48,11 +48,12 @@ type RestorePreflightResult struct {
 // going forward.
 //
 // `register` is the catalog-level hook that persists the new
-// descriptor. Callers pass catalog.Catalog.Create (or a shard-fanout
-// wrapper) so the writer doesn't depend on the catalog package.
+// descriptor, so that the writer doesn't depend on the catalog package.
+// It returns the descriptor as stored, which can order its keys in another
+// way than the one in the backup.
 func (d *DB) RestoreTableFromBackup(
 	backupName, sourceTable, targetTable string,
-	register func(types.TableDescriptor) error,
+	register func(types.TableDescriptor) (types.TableDescriptor, error),
 ) (RestoreResult, error) {
 	return d.RestoreTableFromBackupWithOptions(backupName, sourceTable, targetTable, RestoreOptions{}, register)
 }
@@ -85,7 +86,7 @@ func (e *RestorePartialError) Unwrap() error        { return e.Cause }
 func (d *DB) RestoreTableFromBackupWithOptions(
 	backupName, sourceTable, targetTable string,
 	opts RestoreOptions,
-	register func(types.TableDescriptor) error,
+	register func(types.TableDescriptor) (types.TableDescriptor, error),
 ) (RestoreResult, error) {
 	return d.RestoreTableFromBackupWithOptionsCtx(context.Background(), backupName, sourceTable, targetTable, opts, register)
 }
@@ -99,7 +100,7 @@ func (d *DB) RestoreTableFromBackupWithOptionsCtx(
 	ctx context.Context,
 	backupName, sourceTable, targetTable string,
 	opts RestoreOptions,
-	register func(types.TableDescriptor) error,
+	register func(types.TableDescriptor) (types.TableDescriptor, error),
 ) (RestoreResult, error) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -133,7 +134,7 @@ func (d *DB) RestoreTableFromBackupWithOptionsCtx(
 	if err := ctx.Err(); err != nil {
 		return RestoreResult{}, fmt.Errorf("restore not started: %w", err)
 	}
-	if err := register(preflight.TargetTable); err != nil {
+	if preflight.TargetTable, err = register(preflight.TargetTable); err != nil {
 		return RestoreResult{}, fmt.Errorf("register target descriptor: %w", err)
 	}
 

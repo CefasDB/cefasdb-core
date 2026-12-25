@@ -81,8 +81,8 @@ type PlacementApplyResult struct {
 }
 
 // SplitFinalizeRequest finalises an in-progress shard split: the
-// parent / child shard IDs, the epoch the caller expects, and whether
-// writes have already been quiesced server-side.
+// parent / child shard IDs and the epoch the caller expects.
+// WritesQuiesced has no effect: writes may go on during a split.
 type SplitFinalizeRequest struct {
 	ParentShardID  uint32
 	ChildShardID   uint32

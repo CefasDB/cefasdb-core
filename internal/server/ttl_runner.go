@@ -25,7 +25,7 @@ func (s *Server) StartTTLReapers(parent context.Context, cfg pebble.ReaperConfig
 		tick := func() {
 			canonical, err := catalog.New(s.db)
 			if err != nil {
-				for _, db := range s.allShards() {
+				for _, db := range s.allStores() {
 					if db != nil {
 						db.ObserveTTLFailure()
 					}
@@ -50,7 +50,7 @@ func (s *Server) StartTTLReapers(parent context.Context, cfg pebble.ReaperConfig
 				return
 			}
 			for _, sh := range s.manager.Shards() {
-				if sh == nil || sh.Storage == nil {
+				if !sh.HasReplica() {
 					continue
 				}
 				if sh.Raft != nil {

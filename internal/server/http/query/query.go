@@ -1,15 +1,14 @@
 package query
 
 import (
+	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"net/http"
 	"time"
 
 	"github.com/CefasDb/cefasdb/internal/auth"
 	"github.com/CefasDb/cefasdb/internal/catalog"
-	"github.com/CefasDb/cefasdb/internal/cluster"
 	"github.com/CefasDb/cefasdb/internal/compat/ddbjson"
 	"github.com/CefasDb/cefasdb/internal/server/http/httpx"
 	"github.com/CefasDb/cefasdb/internal/spatial"
@@ -20,17 +19,25 @@ import (
 	"github.com/CefasDb/cefasdb/pkg/types"
 )
 
-// StorageForFunc returns the pebble.DB that owns the supplied
-// partition-key bytes. Single-shard mode always returns the same DB.
-type StorageForFunc func(pkBytes []byte) (*pebble.DB, error)
-
-// AllShardsFunc enumerates every local shard replica needed for a
-// complete scatter read.
-type AllShardsFunc func() ([]*pebble.DB, error)
-
-// SpatialAllShardsFunc fans a spatial query across every shard and
-// merges the results, honouring the global limit.
-type SpatialAllShardsFunc func(td types.TableDescriptor, idxName string, q pebble.SpatialQuery) ([]types.Item, error)
+// Reads are how the handlers read the shards that have the rows.
+type Reads struct {
+	// Partition runs do on the store that has a partition, for a strong read
+	// only if that is current. It can run do again when do fails, on another
+	// store.
+	Partition func(ctx context.Context, pk []byte, strong bool, do func(*pebble.DB) error) error
+	// Query reads the rows of a table or a view with a partition key and a sort key in
+	// [low, high), where null is no bound.
+	Query func(ctx context.Context, td types.TableDescriptor, pkVal, low, high types.AttributeValue, limit int, strong bool) ([]types.Item, error)
+	// Index reads the rows of an index of any kind.
+	Index func(ctx context.Context, td types.TableDescriptor, index string, pkVal types.AttributeValue, opts pebble.QueryOptions, strong bool) ([]types.Item, error)
+	// Spatial returns the rows of all shards, up to the limit of q.
+	Spatial func(ctx context.Context, td types.TableDescriptor, index string, q pebble.SpatialQuery) ([]types.Item, error)
+	// SQL runs a statement.
+	SQL func(context.Context, cefassql.Plan) (*cefassql.Result, error)
+	// WriteErr answers with an error, or with a redirect when another node must
+	// take the request.
+	WriteErr func(http.ResponseWriter, *http.Request, error)
+}
 
 // EnsureStrongReadFunc gates a "strong" read on the raft leader and a
 // barrier. It writes the redirect/error response and returns false when
@@ -54,43 +61,17 @@ const (
 // the methods with its existing middleware stack.
 type Handlers struct {
 	cat              *catalog.Catalog
-	db               *pebble.DB
-	storageFor       StorageForFunc
-	allShards        AllShardsFunc
-	spatialAllShards SpatialAllShardsFunc
+	reads            Reads
 	ensureStrongRead EnsureStrongReadFunc
 	observeRange     ObserveRangeMetricFunc
-	textStrongRead   func(http.ResponseWriter, *http.Request, *pebble.DB) bool
-}
-
-// AttachTextStrongRead binds native partition reads to the composition root's
-// cluster authority. A handler without this hook uses the store's replicator.
-func (h *Handlers) AttachTextStrongRead(fn func(http.ResponseWriter, *http.Request, *pebble.DB) bool) {
-	h.textStrongRead = fn
 }
 
 // New constructs the handler set. observeRange may be nil — in that
 // case the handlers skip the metric callback (metrics disabled).
 // ensureStrongRead must not be nil; pass a function that always
 // returns true to keep the route open in single-node setups.
-func New(
-	cat *catalog.Catalog,
-	db *pebble.DB,
-	storageFor StorageForFunc,
-	allShards AllShardsFunc,
-	spatialAllShards SpatialAllShardsFunc,
-	ensureStrongRead EnsureStrongReadFunc,
-	observeRange ObserveRangeMetricFunc,
-) *Handlers {
-	return &Handlers{
-		cat:              cat,
-		db:               db,
-		storageFor:       storageFor,
-		allShards:        allShards,
-		spatialAllShards: spatialAllShards,
-		ensureStrongRead: ensureStrongRead,
-		observeRange:     observeRange,
-	}
+func New(cat *catalog.Catalog, reads Reads, ensureStrongRead EnsureStrongReadFunc, observeRange ObserveRangeMetricFunc) *Handlers {
+	return &Handlers{cat: cat, reads: reads, ensureStrongRead: ensureStrongRead, observeRange: observeRange}
 }
 
 // ---------- request types ----------
@@ -151,7 +132,7 @@ type zboxJSON struct {
 // HandleQuery serves /v1/Query — primary-key, range and indexed
 // queries.
 func (h *Handlers) HandleQuery(w http.ResponseWriter, r *http.Request) {
-	_, span := tracing.Tracer().Start(r.Context(), "Query")
+	ctx, span := tracing.Tracer().Start(r.Context(), "Query")
 	defer span.End()
 	if r.Method != http.MethodPost {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
@@ -168,7 +149,8 @@ func (h *Handlers) HandleQuery(w http.ResponseWriter, r *http.Request) {
 		auth.WildcardScope(auth.ScopeQuery)) {
 		return
 	}
-	if req.Consistency == "strong" && !h.ensureStrongRead(w, r) {
+	strong := req.Consistency == "strong"
+	if strong && !h.ensureStrongRead(w, r) {
 		return
 	}
 	td, err := h.cat.Describe(req.Table)
@@ -204,28 +186,12 @@ func (h *Handlers) HandleQuery(w http.ResponseWriter, r *http.Request) {
 	}
 	var items []types.Item
 	if req.IndexName != "" {
-		items, err = h.queryByIndex(td, req.IndexName, pkVal, pebble.QueryOptions{
-			SKLow:  lo,
-			SKHigh: hi,
-			Limit:  req.Limit,
-		})
-	} else if req.SKLow == nil && req.SKHigh == nil {
-		queryDB, err := h.storageFor(pkBytes)
-		if err != nil {
-			httpx.WriteErr(w, mapReadErr(err), err)
-			return
-		}
-		items, err = queryDB.QueryByPK(req.Table, td.KeySchema, pkVal, req.Limit)
+		items, err = h.reads.Index(ctx, td, req.IndexName, pkVal, pebble.QueryOptions{SKLow: lo, SKHigh: hi, Limit: req.Limit}, strong)
 	} else {
-		queryDB, err := h.storageFor(pkBytes)
-		if err != nil {
-			httpx.WriteErr(w, mapReadErr(err), err)
-			return
-		}
-		items, err = queryDB.QueryByPKRange(req.Table, td.KeySchema, pkVal, lo, hi, req.Limit)
+		items, err = h.reads.Query(ctx, td, pkVal, lo, hi, req.Limit, strong)
 	}
 	if err != nil {
-		httpx.WriteErr(w, mapReadErr(err), err)
+		h.reads.WriteErr(w, r, err)
 		return
 	}
 	if h.observeRange != nil {
@@ -242,7 +208,7 @@ func (h *Handlers) HandleQuery(w http.ResponseWriter, r *http.Request) {
 // HandleSpatialQuery serves /v1/SpatialQuery — bbox / radius / Z-box
 // lookups against a table's spatial index.
 func (h *Handlers) HandleSpatialQuery(w http.ResponseWriter, r *http.Request) {
-	_, span := tracing.Tracer().Start(r.Context(), "SpatialQuery")
+	ctx, span := tracing.Tracer().Start(r.Context(), "SpatialQuery")
 	defer span.End()
 	if r.Method != http.MethodPost {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
@@ -285,15 +251,9 @@ func (h *Handlers) HandleSpatialQuery(w http.ResponseWriter, r *http.Request) {
 		httpx.WriteErr(w, http.StatusBadRequest, fmt.Errorf("one of bbox/radius/z required"))
 		return
 	}
-	items, err := h.spatialAllShards(td, req.IndexName, q)
+	items, err := h.reads.Spatial(ctx, td, req.IndexName, q)
 	if err != nil {
-		status := mapReadErr(err)
-		if errors.Is(err, types.ErrSpatialNotFound) {
-			status = http.StatusNotFound
-		} else if errors.Is(err, types.ErrInvalidSpatial) {
-			status = http.StatusBadRequest
-		}
-		httpx.WriteErr(w, status, err)
+		h.reads.WriteErr(w, r, err)
 		return
 	}
 	out := make([]map[string]ddbjson.Attribute, 0, len(items))
@@ -369,10 +329,9 @@ func (h *Handlers) executeSQL(w http.ResponseWriter, r *http.Request, stmt cefas
 		httpx.WriteErr(w, http.StatusBadRequest, err)
 		return
 	}
-	ex := &cefassql.Executor{Storage: h.db, Catalog: h.cat}
-	res, err := ex.Execute(plan)
+	res, err := h.reads.SQL(r.Context(), plan)
 	if err != nil {
-		httpx.WriteErr(w, http.StatusInternalServerError, err)
+		h.reads.WriteErr(w, r, err)
 		return
 	}
 	out := struct {
@@ -423,113 +382,6 @@ func sqlEnforceScope(w http.ResponseWriter, r *http.Request, stmt cefassql.Stmt)
 		return auth.RequireAnyScope(w, r, auth.TableScopes(auth.ScopeTableDrop, s.Table)...)
 	}
 	return true
-}
-
-// ---------- index routing ----------
-
-// queryByIndex picks the right shard pattern for an indexed query. GSI
-// hits scatter-gather across every shard; LSI hits target the single
-// shard that owns the primary PK.
-func (h *Handlers) queryByIndex(td types.TableDescriptor, indexName string, pkVal types.AttributeValue, opts pebble.QueryOptions) ([]types.Item, error) {
-	if hasGSI(td, indexName) {
-		dbs, err := h.allShards()
-		if err != nil {
-			return nil, err
-		}
-		return queryGSIAcrossShards(dbs, td, indexName, pkVal, opts)
-	}
-	if hasLSI(td, indexName) {
-		pkBytes, err := storage.AttrCanonicalBytes(pkVal)
-		if err != nil {
-			return nil, fmt.Errorf("primary PK: %w", err)
-		}
-		db, err := h.storageFor(pkBytes)
-		if err != nil {
-			return nil, err
-		}
-		return db.QueryByLSI(td, indexName, pkVal, opts)
-	}
-	return nil, fmt.Errorf("table %q has no index named %q", td.Name, indexName)
-}
-
-func queryGSIAcrossShards(dbs []*pebble.DB, td types.TableDescriptor, indexName string, pkVal types.AttributeValue, opts pebble.QueryOptions) ([]types.Item, error) {
-	var out []types.Item
-	seen := make(map[string]struct{})
-	shardOpts := opts
-	shardOpts.Limit = 0
-	for _, db := range dbs {
-		got, err := db.QueryByGSI(td, indexName, pkVal, shardOpts)
-		if err != nil {
-			return nil, err
-		}
-		for _, item := range got {
-			id, err := primaryIdentity(item, td.KeySchema)
-			if err != nil {
-				return nil, err
-			}
-			if _, ok := seen[id]; ok {
-				continue
-			}
-			seen[id] = struct{}{}
-			out = append(out, item)
-			if opts.Limit > 0 && len(out) >= opts.Limit {
-				return out, nil
-			}
-		}
-	}
-	return out, nil
-}
-
-func hasGSI(td types.TableDescriptor, name string) bool {
-	for _, g := range td.GSIs {
-		if g.Name == name {
-			return true
-		}
-	}
-	return false
-}
-
-func hasLSI(td types.TableDescriptor, name string) bool {
-	for _, l := range td.LSIs {
-		if l.Name == name {
-			return true
-		}
-	}
-	return false
-}
-
-func mapReadErr(err error) int {
-	switch {
-	case errors.Is(err, cluster.ErrNoLocalReplica):
-		return http.StatusServiceUnavailable
-	case errors.Is(err, cluster.ErrStaleRoute):
-		return http.StatusConflict
-	default:
-		return http.StatusInternalServerError
-	}
-}
-
-func primaryIdentity(item types.Item, ks types.KeySchema) (string, error) {
-	pk, ok := item[ks.PK]
-	if !ok {
-		return "", fmt.Errorf("primary PK %q missing on item", ks.PK)
-	}
-	pkBytes, err := storage.AttrCanonicalBytes(pk)
-	if err != nil {
-		return "", err
-	}
-	var skBytes []byte
-	if ks.SK != "" {
-		sk, ok := item[ks.SK]
-		if !ok {
-			return "", fmt.Errorf("primary SK %q missing on item", ks.SK)
-		}
-		skBytes, err = storage.AttrCanonicalBytes(sk)
-		if err != nil {
-			return "", err
-		}
-	}
-	return fmt.Sprintf("%d:%s/%d:%s", len(pkBytes), string(pkBytes), len(skBytes), string(skBytes)), nil
 }
 
 // ---------- size estimation ----------

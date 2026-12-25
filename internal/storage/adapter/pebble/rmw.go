@@ -27,11 +27,15 @@ func (d *DB) UpdateItemFunc(td types.TableDescriptor, keyAttrs types.Item, fn fu
 		return nil, nil, err
 	}
 	primaryKey := storage.KeyPrimary(td.Name, pk, sk)
+	d.memoryKeep(td)
 	if err := d.rmwReadBarrier(); err != nil {
 		return nil, nil, err
 	}
-	guard := d.lockPrimaryKey(primaryKey)
-	defer guard.unlock()
+	w, err := d.lockRow(td, primaryKey)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer w.unlock()
 
 	prior, err = d.readPriorLocked(td, primaryKey, keyAttrs[td.KeySchema.PK].T, pk)
 	if err != nil {
@@ -54,7 +58,7 @@ func (d *DB) UpdateItemFunc(td types.TableDescriptor, keyAttrs types.Item, fn fu
 	if err := validateDescriptorItem(td, next); err != nil {
 		return prior, nil, err
 	}
-	if err := d.putItemLocked(td, next, PutOptions{AllowCounterWrite: true}, primaryKey, pk); err != nil {
+	if err := d.putItemLocked(&w, next, PutOptions{AllowCounterWrite: true}, primaryKey, pk); err != nil {
 		return prior, nil, err
 	}
 	return prior, next, nil
@@ -80,11 +84,15 @@ func (d *DB) PutItemFunc(td types.TableDescriptor, item types.Item, opts PutOpti
 		return nil, err
 	}
 	primaryKey := storage.KeyPrimary(td.Name, pk, sk)
+	d.memoryKeep(td)
 	if err := d.rmwReadBarrier(); err != nil {
 		return nil, err
 	}
-	guard := d.lockPrimaryKey(primaryKey)
-	defer guard.unlock()
+	w, err := d.lockRow(td, primaryKey)
+	if err != nil {
+		return nil, err
+	}
+	defer w.unlock()
 
 	prior, err = d.readPriorLocked(td, primaryKey, item[td.KeySchema.PK].T, pk)
 	if err != nil {
@@ -95,7 +103,7 @@ func (d *DB) PutItemFunc(td types.TableDescriptor, item types.Item, opts PutOpti
 			return prior, err
 		}
 	}
-	if err := d.putItemLocked(td, item, opts, primaryKey, pk); err != nil {
+	if err := d.putItemLocked(&w, item, opts, primaryKey, pk); err != nil {
 		return prior, err
 	}
 	return prior, nil
@@ -116,8 +124,11 @@ func (d *DB) DeleteItemFunc(td types.TableDescriptor, keyAttrs types.Item, check
 	if err := d.rmwReadBarrier(); err != nil {
 		return nil, err
 	}
-	guard := d.lockPrimaryKey(primaryKey)
-	defer guard.unlock()
+	w, err := d.lockRow(td, primaryKey)
+	if err != nil {
+		return nil, err
+	}
+	defer w.unlock()
 
 	prior, err = d.readPriorLocked(td, primaryKey, keyAttrs[td.KeySchema.PK].T, pk)
 	if err != nil {
@@ -128,7 +139,7 @@ func (d *DB) DeleteItemFunc(td types.TableDescriptor, keyAttrs types.Item, check
 			return prior, err
 		}
 	}
-	if err := d.deleteItemLocked(td, keyAttrs, DeleteOptions{}, primaryKey, pk); err != nil {
+	if err := d.deleteItemLocked(&w, keyAttrs, DeleteOptions{}, primaryKey, pk); err != nil {
 		return prior, err
 	}
 	return prior, nil
@@ -143,12 +154,38 @@ func (d *DB) rmwReadBarrier() error {
 	return d.ReadBarrier(5 * time.Second)
 }
 
+// LeaderRead makes this leader's store current for a write that depends on the
+// row it replaces. A new leader may still have to apply what earlier leaders
+// committed; after that, every write of its term goes through this node, which
+// applies it before it confirms it. So one barrier per term is enough: if another
+// node leads by the time of the commit, the commit fails. On a node that does not
+// lead it is a NotLeaderError at once: what such a node reads can be old, and would
+// give the write another error than that of its commit.
+func (d *DB) LeaderRead() error {
+	raft, ok := d.repl.(interface{ Term() uint64 })
+	if !ok {
+		return nil
+	}
+	term := raft.Term()
+	if !d.repl.IsLeader() {
+		return &NotLeaderError{LeaderURL: d.repl.LeaderHTTPAddr()}
+	}
+	if term == d.readTerm.Load() {
+		return nil
+	}
+	if err := d.ReadBarrier(5 * time.Second); err != nil {
+		return err
+	}
+	d.readTerm.Store(term)
+	return nil
+}
+
 // readPriorLocked reads the current item for a read-modify-write. The
 // caller holds the primary-key lock. An item hidden from GetItem (TTL
 // visibility) reads as absent; an item of a colliding partition key is
 // ErrKeyCollision.
 func (d *DB) readPriorLocked(td types.TableDescriptor, primaryKey []byte, pkType types.AttrType, pk []byte) (types.Item, error) {
-	raw, err := d.snapshotGet(primaryKey)
+	raw, err := d.readPrimary(primaryKey)
 	if errors.Is(err, ErrNotFound) {
 		return nil, nil
 	}

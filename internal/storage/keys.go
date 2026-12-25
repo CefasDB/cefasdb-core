@@ -54,6 +54,13 @@ const (
 
 var ChangeCounterKey = []byte(pAdmin + "change/counter")
 
+// OwnershipKey has the record of the partitions that a shard's store owns.
+var OwnershipKey = []byte(pInternal + "ownership")
+
+// AppliedKey says up to which entry of its Raft log a store has the writes. It belongs to
+// one replica: snapshots do not have it.
+var AppliedKey = []byte(pInternal + "applied")
+
 func KeyChangeLog(index uint64) []byte {
 	base := []byte(pChangeLog)
 	var b [8]byte
@@ -214,19 +221,45 @@ func PrefixTable(table string) (lower, upper []byte) {
 // PrimaryTokenFromKey extracts the uint64 partition token from a primary-row
 // storage key. It returns false for catalog, index, TTL, and malformed keys.
 func PrimaryTokenFromKey(key []byte) (uint64, bool) {
-	if !bytes.HasPrefix(key, []byte(pTables)) {
+	rest, ok := bytes.CutPrefix(key, []byte(pTables))
+	// The table's name ends at the first '/'. An index entry can have a "/p/"
+	// of its own, in the values it holds.
+	end := bytes.IndexByte(rest, '/')
+	if !ok || end < 0 {
 		return 0, false
 	}
-	rest := key[len(pTables):]
-	pos := bytes.Index(rest, []byte(SegPrimary))
-	if pos < 0 {
+	token, ok := bytes.CutPrefix(rest[end:], []byte(SegPrimary))
+	if !ok || len(token) < 8 {
 		return 0, false
 	}
-	tokenStart := len(pTables) + pos + len(SegPrimary)
-	if len(key) < tokenStart+8 {
-		return 0, false
+	return binary.BigEndian.Uint64(token), true
+}
+
+// TableFromKey returns the table of a row or an index entry.
+func TableFromKey(key []byte) (string, bool) {
+	rest, ok := bytes.CutPrefix(key, []byte(pTables))
+	end := bytes.IndexByte(rest, '/')
+	if !ok || end < 0 {
+		return "", false
 	}
-	return binary.BigEndian.Uint64(key[tokenStart : tokenStart+8]), true
+	return string(rest[:end]), true
+}
+
+// TokenForPK returns the token of a partition key: its place in the token
+// ranges of the shards, and the first bytes of its rows' keys.
+func TokenForPK(pkSerialized []byte) uint64 {
+	return pkHashSum(pkSerialized)
+}
+
+// RangePrimaryByToken returns the bounds of a table's primary rows whose token
+// is in [start, end). End 0 is the end of the token space.
+func RangePrimaryByToken(table string, start, end uint64) (lower, upper []byte) {
+	base := []byte(TableBase(table) + SegPrimary)
+	lower = binary.BigEndian.AppendUint64(bytes.Clone(base), start)
+	if end == 0 {
+		return lower, prefixUpper(base)
+	}
+	return lower, binary.BigEndian.AppendUint64(base, end)
 }
 
 // PrefixPrimaryByPK returns the [lower, upper) bound covering every SK
@@ -238,34 +271,6 @@ func PrefixPrimaryByPK(table string, pkSerialized []byte) (lower, upper []byte) 
 	p = append(p, base...)
 	p = append(p, h...)
 	return p, prefixUpper(p)
-}
-
-// RangePrimaryBySK returns the [lower, upper) bound for a Query that
-// constrains SK to [skLow, skHigh) inside a single PK. skLow / skHigh are
-// the raw serialized SK byte forms. skHigh may be nil to mean "open
-// upper bound within this PK" (i.e. equivalent to PrefixPrimaryByPK).
-func RangePrimaryBySK(table string, pkSerialized, skLow, skHigh []byte) (lower, upper []byte) {
-	base := TableBase(table) + SegPrimary
-	h := pkHash8(pkSerialized)
-
-	lower = make([]byte, 0, len(base)+8+len(skLow))
-	lower = append(lower, base...)
-	lower = append(lower, h...)
-	lower = append(lower, skLow...)
-
-	if skHigh == nil {
-		// Open upper within the bucket.
-		p := make([]byte, 0, len(base)+8)
-		p = append(p, base...)
-		p = append(p, h...)
-		upper = prefixUpper(p)
-	} else {
-		upper = make([]byte, 0, len(base)+8+len(skHigh))
-		upper = append(upper, base...)
-		upper = append(upper, h...)
-		upper = append(upper, skHigh...)
-	}
-	return lower, upper
 }
 
 func TableBase(table string) string { return pTables + table }
@@ -290,6 +295,9 @@ func pkHash8(serialized []byte) []byte {
 	binary.BigEndian.PutUint64(b[:], h)
 	return b[:]
 }
+
+// PrefixEnd is prefixUpper for the prefix of a part of a key.
+func PrefixEnd(p []byte) []byte { return prefixUpper(p) }
 
 // prefixUpper returns the smallest key strictly greater than every key
 // starting with p. The cefas namespace ends with ASCII-safe bytes, so
@@ -359,32 +367,6 @@ func PrefixGSIByPK(table, idxName string, gsiPK []byte) (lower, upper []byte) {
 	return p, prefixUpper(p)
 }
 
-// RangeGSIBySK constrains the GSI scan to entries where gsi_sk falls in
-// [skLow, skHigh) within a single gsi_pk. Either bound may be nil for
-// open-ended ranges on that side.
-func RangeGSIBySK(table, idxName string, gsiPK, skLow, skHigh []byte) (lower, upper []byte) {
-	base := TableBase(table) + segGSI + idxName + "/"
-	gph := pkHash8(gsiPK)
-
-	lower = make([]byte, 0, len(base)+8+len(skLow))
-	lower = append(lower, base...)
-	lower = append(lower, gph...)
-	lower = append(lower, skLow...)
-
-	if skHigh == nil {
-		p := make([]byte, 0, len(base)+8)
-		p = append(p, base...)
-		p = append(p, gph...)
-		upper = prefixUpper(p)
-	} else {
-		upper = make([]byte, 0, len(base)+8+len(skHigh))
-		upper = append(upper, base...)
-		upper = append(upper, gph...)
-		upper = append(upper, skHigh...)
-	}
-	return lower, upper
-}
-
 // primaryDisambiguator hashes the full primary key (PK + SK) into 8
 // bytes. The pair is stable per item, so two GSI entries for the same
 // (gsi_pk, gsi_sk) belonging to different items get distinct suffixes
@@ -442,32 +424,6 @@ func PrefixLSIByPK(table, idxName string, primaryPK []byte) (lower, upper []byte
 	p = append(p, base...)
 	p = append(p, pkh...)
 	return p, prefixUpper(p)
-}
-
-// RangeLSIBySK constrains the LSI scan to entries whose lsi_sk falls
-// in [skLow, skHigh) inside a single primary partition. Either bound
-// may be nil for an open-ended range.
-func RangeLSIBySK(table, idxName string, primaryPK, skLow, skHigh []byte) (lower, upper []byte) {
-	base := TableBase(table) + segLSI + idxName + "/"
-	pkh := pkHash8(primaryPK)
-
-	lower = make([]byte, 0, len(base)+8+len(skLow))
-	lower = append(lower, base...)
-	lower = append(lower, pkh...)
-	lower = append(lower, skLow...)
-
-	if skHigh == nil {
-		p := make([]byte, 0, len(base)+8)
-		p = append(p, base...)
-		p = append(p, pkh...)
-		upper = prefixUpper(p)
-	} else {
-		upper = make([]byte, 0, len(base)+8+len(skHigh))
-		upper = append(upper, base...)
-		upper = append(upper, pkh...)
-		upper = append(upper, skHigh...)
-	}
-	return lower, upper
 }
 
 // ---------- TTL keys ----------

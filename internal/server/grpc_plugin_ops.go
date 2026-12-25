@@ -8,11 +8,10 @@ package server
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"strconv"
 	"strings"
-	"sync"
+	"sync/atomic"
 	"time"
 
 	"google.golang.org/grpc/codes"
@@ -31,21 +30,6 @@ import (
 	cefaspb "github.com/CefasDb/cefasdb/pkg/protocol"
 	"github.com/CefasDb/cefasdb/pkg/types"
 )
-
-// pluginIndexBook is the in-memory descriptor cache for plugin-backed
-// indexes. Durable descriptor records live in storage under the
-// cefas/internal/plugin-index/ keyspace; reads hydrate this cache.
-var pluginIndexBook = struct {
-	createMu         sync.Mutex
-	mu               sync.RWMutex
-	entries          map[string]index.Descriptor // "table/name" → descriptor
-	tableRefreshedAt map[string]time.Time
-}{
-	entries:          map[string]index.Descriptor{},
-	tableRefreshedAt: map[string]time.Time{},
-}
-
-func indexKey(table, name string) string { return table + "/" + name }
 
 type annConfig struct {
 	Field         string `json:"field"`
@@ -68,6 +52,9 @@ func (s *GRPCServer) CreateIndex(ctx context.Context, req *cefaspb.CreateIndexRe
 	if d == nil || d.GetTable() == "" || d.GetName() == "" || d.GetPluginName() == "" {
 		return nil, status.Error(codes.InvalidArgument, "table / name / plugin_name required")
 	}
+	if err := s.db.LeaderRead(); err != nil { // a follower may not know of the last change
+		return nil, mapStorageErr(err)
+	}
 	td, err := s.cat.Describe(d.GetTable())
 	if err != nil {
 		return nil, mapStorageErr(err)
@@ -76,39 +63,44 @@ func (s *GRPCServer) CreateIndex(ctx context.Context, req *cefaspb.CreateIndexRe
 	if desc.KeySchema.PK == "" {
 		desc.KeySchema = td.KeySchema
 	}
-	storedDesc, buildDesc, err := normalizePluginIndexDescriptor(desc, td)
+	stored, build, err := normalizePluginIndexDescriptor(desc, td)
 	if err != nil {
 		return nil, status.Error(codes.InvalidArgument, err.Error())
 	}
-	pluginIndexBook.createMu.Lock()
-	defer pluginIndexBook.createMu.Unlock()
-	if _, ok, err := s.lookupPluginIndexDescriptor(storedDesc.Table, storedDesc.Name); err != nil {
+	if _, ok := s.pluginRegistry().Lookup(build.PluginName); !ok {
+		return nil, status.Errorf(codes.NotFound, "plugin %q not registered", build.PluginName)
+	}
+	s.newIndexes.Lock()
+	defer s.newIndexes.Unlock()
+	if _, ok, err := s.db.GetPluginIndexDescriptor(stored.Table, stored.Name); err != nil {
 		return nil, mapStorageErr(err)
 	} else if ok {
-		return nil, status.Errorf(codes.AlreadyExists, "index %s/%s already exists", storedDesc.Table, storedDesc.Name)
+		return nil, status.Errorf(codes.AlreadyExists, "index %s/%s already exists", stored.Table, stored.Name)
 	}
-
-	plug, ok := s.pluginRegistry().Lookup(buildDesc.PluginName)
-	if !ok {
-		return nil, status.Errorf(codes.NotFound, "plugin %q not registered", buildDesc.PluginName)
-	}
-	ip, ok := plug.(plugin.IndexPlugin)
-	if !ok {
-		return nil, status.Errorf(codes.InvalidArgument, "plugin %q is not an IndexPlugin", buildDesc.PluginName)
-	}
-	source, _, err := s.localIndexItemSourceFor(buildDesc.Table)
+	x, err := s.pluginIndexOf(stored)
 	if err != nil {
 		return nil, err
 	}
-	if err := ip.Build(buildDesc, source); err != nil {
-		return nil, status.Errorf(codes.Internal, "plugin build: %v", err)
+	x.isNew.Store(true)
+	defer x.isNew.Store(false)
+	created := false
+	defer func() {
+		if !created {
+			s.dropPluginIndexes(func(d index.Descriptor) bool { return d.Table == stored.Table && d.Name == stored.Name })
+		}
+	}()
+	// It must be able to take every row that this node has now.
+	if err := x.onEachStore(ctx, func(ix *pluginIndex) error {
+		_, refused := ix.taken()
+		return refused
+	}); err != nil {
+		return nil, mapStorageErr(fmt.Errorf("plugin build: %w", err))
 	}
-	s.markPluginIndexLocalStateBuilt(storedDesc)
-	if err := s.db.PutPluginIndexDescriptor(storedDesc); err != nil {
+	if err := s.db.PutPluginIndexDescriptor(stored); err != nil {
 		return nil, mapStorageErr(err)
 	}
-	cachePluginIndexDescriptor(storedDesc)
-	return &cefaspb.CreateIndexResponse{Descriptor_: pluginIndexToPB(storedDesc)}, nil
+	created = true
+	return &cefaspb.CreateIndexResponse{Descriptor_: pluginIndexToPB(stored)}, nil
 }
 
 func (s *GRPCServer) DescribeIndex(ctx context.Context, req *cefaspb.DescribeIndexRequest) (*cefaspb.DescribeIndexResponse, error) {
@@ -117,7 +109,7 @@ func (s *GRPCServer) DescribeIndex(ctx context.Context, req *cefaspb.DescribeInd
 	if err := requireTableScope(ctx, auth.ScopeTableDescribe, req.GetTable()); err != nil {
 		return nil, err
 	}
-	d, ok, err := s.lookupPluginIndexDescriptor(req.GetTable(), req.GetName())
+	d, ok, err := s.db.GetPluginIndexDescriptor(req.GetTable(), req.GetName())
 	if err != nil {
 		return nil, mapStorageErr(err)
 	}
@@ -133,38 +125,29 @@ func (s *GRPCServer) RebuildIndex(ctx context.Context, req *cefaspb.RebuildIndex
 	if err := requireTableScope(ctx, auth.ScopeTableCreate, req.GetTable()); err != nil {
 		return nil, err
 	}
-	d, ok, err := s.lookupPluginIndexDescriptor(req.GetTable(), req.GetName())
+	d, ok, err := s.db.GetPluginIndexDescriptor(req.GetTable(), req.GetName())
 	if err != nil {
 		return nil, mapStorageErr(err)
 	}
 	if !ok {
 		return nil, status.Errorf(codes.NotFound, "index %s/%s not found", req.GetTable(), req.GetName())
 	}
-	td, err := s.cat.Describe(d.Table)
-	if err != nil {
-		return nil, mapStorageErr(err)
-	}
-	_, buildDesc, err := normalizePluginIndexDescriptor(d, td)
-	if err != nil {
-		return nil, status.Error(codes.InvalidArgument, err.Error())
-	}
-	plug, ok := s.pluginRegistry().Lookup(buildDesc.PluginName)
-	if !ok {
-		return nil, status.Errorf(codes.NotFound, "plugin %q not registered", buildDesc.PluginName)
-	}
-	ip, ok := plug.(plugin.IndexPlugin)
-	if !ok {
-		return nil, status.Errorf(codes.InvalidArgument, "plugin %q is not an IndexPlugin", buildDesc.PluginName)
-	}
-	source, count, err := s.localIndexItemSourceFor(buildDesc.Table)
+	x, err := s.pluginIndexOf(d)
 	if err != nil {
 		return nil, err
 	}
-	if err := ip.Build(buildDesc, source); err != nil {
-		return nil, status.Errorf(codes.Internal, "rebuild: %v", err)
+	for _, db := range s.allStores() {
+		db.ResetIndex(d.Table, d.Name)
 	}
-	s.markPluginIndexLocalStateBuilt(d)
-	return &cefaspb.RebuildIndexResponse{ItemsIndexed: int64(count)}, nil
+	var indexed atomic.Int64
+	if err := x.onEachStore(ctx, func(ix *pluginIndex) error {
+		rows, _ := ix.taken()
+		indexed.Add(rows)
+		return nil
+	}); err != nil {
+		return nil, mapStorageErr(fmt.Errorf("rebuild: %w", err))
+	}
+	return &cefaspb.RebuildIndexResponse{ItemsIndexed: indexed.Load()}, nil
 }
 
 func normalizePluginIndexDescriptor(desc index.Descriptor, td model.TableDescriptor) (index.Descriptor, index.Descriptor, error) {
@@ -243,75 +226,6 @@ func tableVectorDim(td model.TableDescriptor, field string) (int, bool) {
 	return 0, false
 }
 
-// localIndexItemSourceFor builds the in-memory item set that seeds a
-// plugin index Build/Rebuild from this node's local shards only.
-//
-// Each node owns the slice of the plugin index corresponding to the
-// data it replicates; cross-node query fanout (see #478) joins the
-// per-node slices on read. The dedup map keeps a single copy per
-// primary key even when a transitional placement leaves two local
-// shards holding the same row.
-func (s *GRPCServer) localIndexItemSourceFor(table string) (func(yield func(model.Item) bool), int, error) {
-	td, err := s.cat.Describe(table)
-	if err != nil {
-		return nil, 0, mapStorageErr(err)
-	}
-
-	seen := make(map[string]struct{})
-	items := make([]model.Item, 0)
-	appendItem := func(it model.Item) {
-		id, err := primaryIdentity(it, td.KeySchema)
-		if err != nil {
-			return
-		}
-		if _, ok := seen[id]; ok {
-			return
-		}
-		seen[id] = struct{}{}
-		items = append(items, it)
-	}
-
-	// Single-shard / no-manager fallback: the local pebble.DB holds
-	// every row already.
-	if s.manager == nil {
-		scanned, err := s.db.ScanTable(table, 0)
-		if err != nil {
-			return nil, 0, mapStorageErr(err)
-		}
-		for _, it := range scanned {
-			appendItem(it)
-		}
-		return materialiseSource(items), len(items), nil
-	}
-
-	for _, sh := range s.manager.Shards() {
-		if sh == nil || !(sh.IsLocalVoter || sh.IsLocalNonVoter) {
-			continue
-		}
-		if sh.Storage == nil {
-			return nil, 0, status.Errorf(codes.Unavailable, "cluster: local shard %d has no storage", sh.ID)
-		}
-		scanned, err := sh.Storage.ScanTable(table, 0)
-		if err != nil {
-			return nil, 0, mapStorageErr(err)
-		}
-		for _, it := range scanned {
-			appendItem(it)
-		}
-	}
-	return materialiseSource(items), len(items), nil
-}
-
-func materialiseSource(items []model.Item) func(yield func(model.Item) bool) {
-	return func(yield func(model.Item) bool) {
-		for _, it := range items {
-			if !yield(it) {
-				return
-			}
-		}
-	}
-}
-
 // ---------- Explain ----------
 
 func (s *GRPCServer) Explain(ctx context.Context, req *cefaspb.ExplainRequest) (*cefaspb.ExplainResponse, error) {
@@ -372,7 +286,7 @@ func (s *GRPCServer) TopK(ctx context.Context, req *cefaspb.TopKRequest) (*cefas
 	if err != nil {
 		return nil, err
 	}
-	if ann, ok, err := s.indexedANNTopK(req.GetTable(), req.GetField(), target, int(req.GetK()), req.GetDistanceOperator()); err != nil {
+	if ann, ok, err := s.indexedANNTopK(ctx, req.GetTable(), req.GetField(), target, int(req.GetK()), req.GetDistanceOperator()); err != nil {
 		return nil, err
 	} else if ok {
 		return &cefaspb.TopKResponse{Rows: topKRowsToPB(ann.rows)}, nil
@@ -380,7 +294,7 @@ func (s *GRPCServer) TopK(ctx context.Context, req *cefaspb.TopKRequest) (*cefas
 	if strings.TrimSpace(req.GetDistanceOperator()) == "" {
 		return nil, status.Errorf(codes.FailedPrecondition, "no ann index for %s.%s", req.GetTable(), req.GetField())
 	}
-	rows, _, err := s.exactScanTopK(req.GetTable(), req.GetField(), target, int(req.GetK()), dist, req.GetDistanceOperator())
+	rows, _, err := s.exactScanTopK(ctx, req.GetTable(), req.GetField(), target, int(req.GetK()), dist, req.GetDistanceOperator())
 	if err != nil {
 		return nil, err
 	}
@@ -450,7 +364,7 @@ func (s *GRPCServer) CohortCreate(ctx context.Context, req *cefaspb.CohortCreate
 		PluginConfig: []byte(fmt.Sprintf(`{"field":%q}`, req.GetField())),
 		KeySchema:    model.KeySchema{PK: req.GetField()},
 	}
-	items, err := s.db.ScanTable(req.GetTable(), 0)
+	items, err := s.allItems(ctx, req.GetTable())
 	if err != nil {
 		return nil, mapStorageErr(err)
 	}
@@ -486,7 +400,7 @@ func (s *GRPCServer) CohortEstimate(ctx context.Context, req *cefaspb.CohortEsti
 		return nil, status.Error(codes.FailedPrecondition, "hll plugin not registered")
 	}
 	ep := plug.(plugin.EstimatorPlugin)
-	items, err := s.db.ScanTable(req.GetTable(), 0)
+	items, err := s.allItems(ctx, req.GetTable())
 	if err != nil {
 		return nil, mapStorageErr(err)
 	}
@@ -516,153 +430,61 @@ func (s *GRPCServer) GeoAudience(req *cefaspb.GeoAudienceRequest, stream cefaspb
 		auth.WildcardScope(auth.ScopeItemRead)); err != nil {
 		return err
 	}
-	plug, ok := s.pluginRegistry().Lookup("audience")
-	if !ok {
-		return status.Error(codes.FailedPrecondition, "audience plugin not registered")
+	if req.GetRadiusMeters() <= 0 {
+		return status.Error(codes.InvalidArgument, "radius must be positive")
 	}
-	a := plug.(*audience.Plugin)
 	idxName := req.GetIndex()
 	if idxName == "" {
 		idxName = "loc_geo"
 	}
-	d, ok, err := s.lookupPluginIndexDescriptor(req.GetTable(), idxName)
+	d, ok, err := s.db.GetPluginIndexDescriptor(req.GetTable(), idxName)
 	if err != nil {
-		return status.Errorf(codes.Internal, "index lookup: %v", err)
+		return mapStorageErr(fmt.Errorf("index lookup: %w", err))
 	}
-	if !ok {
+	if !ok || !strings.EqualFold(d.PluginName, "geohash") {
 		return status.Errorf(codes.FailedPrecondition,
 			"geohash index %s/%s not registered; create with cefas create-index --type geohash", req.GetTable(), idxName)
 	}
-	if err := s.ensurePluginIndexLocalState(d); err != nil {
-		return err
-	}
-	a.Bind(audience.IndexBinding{Geohash: d})
-
-	candidates, err := s.fanOutGeoAudience(ctx, a, d, req)
+	x, err := s.pluginIndexOf(d)
 	if err != nil {
 		return err
 	}
-	sent := 0
-	for _, c := range candidates {
+	number := func(v float64) types.AttributeValue {
+		return types.AttributeValue{T: types.AttrN, N: strconv.FormatFloat(v, 'f', -1, 64)}
+	}
+	limit, field := max(int(req.GetLimit()), 0), geoFieldFor(d)
+	found, err := s.queryPluginIndex(ctx, x, pluginQuery{
+		binds: map[string]types.AttributeValue{":center": {T: types.AttrM, M: map[string]types.AttributeValue{
+			"lat": number(req.GetLat()), "lon": number(req.GetLon()),
+		}}},
+		limit: limit,
+		first: geoAudienceCandidateLimit(limit),
+		// The index finds what is in the cells around the center.
+		keep: func(row types.Item) bool {
+			return audienceWithinRadius(row, field, req.GetLat(), req.GetLon(), req.GetRadiusMeters())
+		},
+	})
+	if err != nil {
+		return err
+	}
+	for _, c := range found {
 		if err := stream.Send(&cefaspb.Item{Attributes: itemToPB(c.Key)}); err != nil {
 			return err
-		}
-		sent++
-		if req.GetLimit() > 0 && sent >= int(req.GetLimit()) {
-			return nil
 		}
 	}
 	return nil
 }
 
-// fanOutGeoAudience runs the local audience.Select, fans QueryIndex
-// out across every peer that hosts a replica of the table, then
-// merges the candidates so the caller sees the full table-wide
-// result regardless of which node it hit. Dedup happens by primary
-// key; haversine filtering already ran inside each node's
-// audience.Select.
-func (s *GRPCServer) fanOutGeoAudience(ctx context.Context, a *audience.Plugin, d index.Descriptor, req *cefaspb.GeoAudienceRequest) ([]plugin.Candidate, error) {
-	seen := make(map[string]struct{})
-	out := make([]plugin.Candidate, 0)
-	appendCandidate := func(c plugin.Candidate) {
-		id, err := primaryIdentity(c.Key, d.KeySchema)
-		if err != nil {
-			return
-		}
-		if _, dup := seen[id]; dup {
-			return
-		}
-		seen[id] = struct{}{}
-		out = append(out, c)
-	}
-
-	cs, err := a.Select(plugin.AudienceRequest{
-		Lat:    req.GetLat(),
-		Lon:    req.GetLon(),
-		Radius: req.GetRadiusMeters(),
-		Limit:  int(req.GetLimit()),
-	})
-	if err != nil {
-		return nil, status.Errorf(codes.Internal, "select: %v", err)
-	}
-	for {
-		c, ok := cs.Next()
-		if !ok {
-			break
-		}
-		appendCandidate(c)
-		if geoAudienceLimitReached(out, req.GetLimit()) {
-			break
-		}
-	}
-	cs.Close()
-
-	if s.manager == nil {
-		return out, nil
-	}
-	binds := map[string]*cefaspb.AttributeValue{
-		":center": {Value: &cefaspb.AttributeValue_M{M: &cefaspb.Map{Values: map[string]*cefaspb.AttributeValue{
-			"lat": {Value: &cefaspb.AttributeValue_N{N: strconv.FormatFloat(req.GetLat(), 'f', -1, 64)}},
-			"lon": {Value: &cefaspb.AttributeValue_N{N: strconv.FormatFloat(req.GetLon(), 'f', -1, 64)}},
-		}}}},
-	}
-	for _, peerID := range s.manager.PeersForTable() {
-		if geoAudienceLimitReached(out, req.GetLimit()) {
-			break
-		}
-		peerCtx, cancel := context.WithCancel(ctx)
-		itemCh, errCh := s.manager.PeerQueryIndex(peerCtx, peerID, d.Table, d.Name, binds, int32(geoAudienceCandidateLimit(int(req.GetLimit()))))
-		for cand := range itemCh {
-			key, err := pbToItem(cand.GetKey())
-			if err != nil {
-				continue
-			}
-			// Apply the same haversine post-filter the local
-			// audience.Select runs. Remote nodes return raw
-			// geohash candidates; the cell-boundary false
-			// positives drop out here.
-			if !audienceWithinRadius(key, req.GetLat(), req.GetLon(), req.GetRadiusMeters(), d) {
-				continue
-			}
-			appendCandidate(plugin.Candidate{Key: key, Score: cand.GetScore()})
-			if geoAudienceLimitReached(out, req.GetLimit()) {
-				cancel()
-				break
-			}
-		}
-		if err := <-errCh; err != nil && !errors.Is(err, context.Canceled) {
-			cancel()
-			return nil, status.Errorf(codes.Unavailable, "peer %s query index: %v", peerID, err)
-		}
-		cancel()
-	}
-	return out, nil
-}
-
-func geoAudienceLimitReached(out []plugin.Candidate, limit int32) bool {
-	return limit > 0 && len(out) >= int(limit)
-}
-
+// geoAudienceCandidateLimit is how many rows of the cells to look at for so many in the
+// radius.
 func geoAudienceCandidateLimit(limit int) int {
 	if limit <= 0 {
 		return 0
 	}
-	n := limit * 10
-	if n < 100 {
-		return 100
-	}
-	return n
+	return max(limit*10, 100)
 }
 
-// audienceWithinRadius applies the same haversine filter the local
-// audience.Select uses. Repeated here so candidates streamed back
-// from peers (which return raw geohash buckets, not filtered) drop
-// cell-boundary false positives before reaching the client.
-func audienceWithinRadius(key types.Item, lat, lon, radius float64, d index.Descriptor) bool {
-	field := geoFieldFor(d)
-	if field == "" {
-		return true
-	}
+func audienceWithinRadius(key types.Item, field string, lat, lon, radius float64) bool {
 	loc, ok := key[field]
 	if !ok || loc.T != types.AttrM {
 		return false
@@ -742,7 +564,7 @@ func (s *GRPCServer) Aggregate(ctx context.Context, req *cefaspb.AggregateReques
 		auth.WildcardScope(auth.ScopeItemRead)); err != nil {
 		return nil, err
 	}
-	items, err := s.db.ScanTable(req.GetTable(), 0)
+	items, err := s.allItems(ctx, req.GetTable())
 	if err != nil {
 		return nil, mapStorageErr(err)
 	}

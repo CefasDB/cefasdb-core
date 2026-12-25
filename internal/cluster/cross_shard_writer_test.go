@@ -44,65 +44,18 @@ func startFakeCefasPeer(t *testing.T, addr string, fc *fakeCefas) *fakePeer {
 	return &fakePeer{addr: addr, server: srv, lis: lis}
 }
 
-func TestLeaderEndpoint_SelfLeader(t *testing.T) {
-	m := &Manager{
-		cfg:    Config{SelfID: "n1", PeerGRPCAddrs: map[string]string{"n2": "n2:9090"}},
-		shards: []*Shard{{ID: 0, LeaderHint: "n1"}},
-	}
-	peerID, addr, isSelf, err := m.LeaderEndpoint(0)
-	if err != nil {
-		t.Fatalf("LeaderEndpoint: %v", err)
-	}
-	if !isSelf || peerID != "n1" || addr != "" {
-		t.Fatalf("self-leader mismatch: peer=%q addr=%q isSelf=%v", peerID, addr, isSelf)
-	}
-}
-
-func TestLeaderEndpoint_RemoteLeader(t *testing.T) {
-	m := &Manager{
-		cfg:    Config{SelfID: "n1", PeerGRPCAddrs: map[string]string{"n2": "n2:9090"}},
-		shards: []*Shard{{ID: 0, LeaderHint: "n2"}},
-	}
-	peerID, addr, isSelf, err := m.LeaderEndpoint(0)
-	if err != nil {
-		t.Fatalf("LeaderEndpoint: %v", err)
-	}
-	if isSelf || peerID != "n2" || addr != "n2:9090" {
-		t.Fatalf("remote-leader mismatch: peer=%q addr=%q isSelf=%v", peerID, addr, isSelf)
-	}
-}
-
-func TestLeaderEndpoint_NoHint(t *testing.T) {
-	m := &Manager{
-		cfg:    Config{SelfID: "n1"},
-		shards: []*Shard{{ID: 0}},
-	}
-	if _, _, _, err := m.LeaderEndpoint(0); err == nil {
-		t.Fatal("expected error when LeaderHint empty")
-	}
-}
-
-func TestLeaderEndpoint_UnknownPeer(t *testing.T) {
-	m := &Manager{
-		cfg:    Config{SelfID: "n1", PeerGRPCAddrs: map[string]string{}},
-		shards: []*Shard{{ID: 0, LeaderHint: "n2"}},
-	}
-	if _, _, _, err := m.LeaderEndpoint(0); err == nil {
-		t.Fatal("expected error when peer addr missing")
-	}
+// testManager returns a manager of shards that have no store.
+func testManager(cfg Config, shards ...*Shard) *Manager {
+	m := newManager(cfg, "")
+	m.now.Store(&view{shards: shards})
+	return m
 }
 
 func TestBatchWriteItemToPeer_ForwardsRequest(t *testing.T) {
 	fc := &fakeCefas{}
 	peer := startFakeCefasPeer(t, "n2:9090", fc)
-	m := &Manager{
-		cfg: Config{
-			SelfID:        "n1",
-			PeerGRPCAddrs: map[string]string{"n2": "n2:9090"},
-		},
-		shards:     []*Shard{{ID: 0, LeaderHint: "n2"}},
-		peerDialer: bufconnDialer(map[string]*fakePeer{"n2:9090": peer}),
-	}
+	m := testManager(Config{SelfID: "n1", PeerGRPCAddrs: map[string]string{"n2": "n2:9090"}}, &Shard{ID: 0, LeaderHint: "n2"})
+	m.peerDialer = bufconnDialer(map[string]*fakePeer{"n2:9090": peer})
 	defer m.closePeerWriters()
 
 	req := &cefaspb.BatchWriteItemRequest{
@@ -128,14 +81,8 @@ func TestBatchWriteItemToPeer_ForwardsRequest(t *testing.T) {
 func TestBatchWriteItemToPeer_ReusesConnection(t *testing.T) {
 	fc := &fakeCefas{}
 	peer := startFakeCefasPeer(t, "n2:9090", fc)
-	m := &Manager{
-		cfg: Config{
-			SelfID:        "n1",
-			PeerGRPCAddrs: map[string]string{"n2": "n2:9090"},
-		},
-		shards:     []*Shard{{ID: 0, LeaderHint: "n2"}},
-		peerDialer: bufconnDialer(map[string]*fakePeer{"n2:9090": peer}),
-	}
+	m := testManager(Config{SelfID: "n1", PeerGRPCAddrs: map[string]string{"n2": "n2:9090"}}, &Shard{ID: 0, LeaderHint: "n2"})
+	m.peerDialer = bufconnDialer(map[string]*fakePeer{"n2:9090": peer})
 	defer m.closePeerWriters()
 
 	ctx := context.Background()

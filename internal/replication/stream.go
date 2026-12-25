@@ -1,10 +1,13 @@
 package replication
 
 import (
+	"bytes"
 	"context"
 	"sync"
 
 	pebbledb "github.com/cockroachdb/pebble"
+
+	"github.com/CefasDb/cefasdb/internal/storage"
 )
 
 // ChangeOp is the verb on a ChangeEvent.
@@ -114,7 +117,7 @@ func (p *Publisher) SubscriberCount() int {
 // applyAndPublish replays a serialized batch against the local
 // Pebble store while collecting the (key, op) pairs the FSM emits to
 // its publisher. Used by fsm.Apply when a publisher is attached.
-func applyAndPublish(db *pebbledb.DB, repr []byte, raftIndex uint64, pub *Publisher, applier CommittedBatchApplier) error {
+func applyAndPublish(db *pebbledb.DB, repr, applied []byte, raftIndex uint64, pub *Publisher, applier CommittedBatchApplier) error {
 	batch := db.NewBatch()
 	defer batch.Close()
 	if err := batch.SetRepr(repr); err != nil {
@@ -134,7 +137,7 @@ func applyAndPublish(db *pebbledb.DB, repr []byte, raftIndex uint64, pub *Publis
 			break
 		}
 		// Filter raft state-keeping keys; only emit cefas/ user data.
-		if len(k) >= 5 && string(k[:5]) == "raft/" {
+		if len(k) >= 5 && string(k[:5]) == "raft/" || bytes.Equal(k, storage.AppliedKey) {
 			continue
 		}
 		switch kind {
@@ -155,10 +158,15 @@ func applyAndPublish(db *pebbledb.DB, repr []byte, raftIndex uint64, pub *Publis
 	}
 
 	if applier != nil {
-		if err := applier.ApplyCommittedBatch(repr); err != nil {
+		if err := applier.ApplyCommittedBatch(repr, applied); err != nil {
 			return err
 		}
 	} else {
+		if applied != nil {
+			if err := batch.Set(storage.AppliedKey, applied, nil); err != nil {
+				return err
+			}
+		}
 		if err := batch.Commit(pebbledb.NoSync); err != nil {
 			return err
 		}

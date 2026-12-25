@@ -2,6 +2,7 @@ package pebble
 
 import (
 	"hash/maphash"
+	"maps"
 	"slices"
 	"sync"
 )
@@ -76,9 +77,11 @@ func (d *DB) lockPrimaryKeys(keys [][]byte) func() {
 	if d.keyLocks == nil {
 		return lockPrimaryKeys(keys)
 	}
-	if len(keys) == 1 {
-		return d.lockPrimaryKey(keys[0]).unlock
-	}
+	return d.keyLocks.lockAll(keys)
+}
+
+// lockAll locks rows by their keys. It returns the function that unlocks them.
+func (locks *primaryLocks) lockAll(keys [][]byte) func() {
 	ids := make([]uint64, len(keys))
 	for i, key := range keys {
 		ids[i] = maphash.Bytes(atomicSeed, key)
@@ -88,11 +91,31 @@ func (d *DB) lockPrimaryKeys(keys [][]byte) func() {
 	ids = slices.Compact(ids)
 	rows := make([]*activeRow, len(ids))
 	for i, id := range ids {
-		rows[i] = d.keyLocks.acquire(id)
+		rows[i] = locks.acquire(id)
 	}
 	return func() {
 		for i := len(ids) - 1; i >= 0; i-- {
-			d.keyLocks.release(ids[i], rows[i])
+			locks.release(ids[i], rows[i])
+		}
+	}
+}
+
+// waitForWrites returns when every write that had a row locked at the call is over.
+func (d *DB) waitForWrites() {
+	if d.keyLocks == nil {
+		for i := range atomicMu {
+			atomicMu[i].Lock()
+			atomicMu[i].Unlock() //nolint:staticcheck // it is the wait that counts
+		}
+		return
+	}
+	for i := range d.keyLocks {
+		part := &d.keyLocks[i]
+		part.mu.Lock()
+		ids := slices.Collect(maps.Keys(part.rows))
+		part.mu.Unlock()
+		for _, id := range ids {
+			d.keyLocks.release(id, d.keyLocks.acquire(id))
 		}
 	}
 }

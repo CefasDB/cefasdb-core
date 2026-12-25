@@ -4,12 +4,12 @@ import (
 	"context"
 	"errors"
 	"io"
-	"net"
 	"testing"
 	"time"
 
 	craft "github.com/CefasDb/cefasdb/internal/replication"
 	pebble "github.com/CefasDb/cefasdb/internal/storage/adapter/pebble"
+	"github.com/CefasDb/cefasdb/internal/testutil/ports"
 	"github.com/CefasDb/cefasdb/internal/testutil/wait"
 	"github.com/CefasDb/cefasdb/pkg/types"
 )
@@ -31,19 +31,6 @@ func (n *node) close() {
 	}
 }
 
-// pickPort grabs an ephemeral TCP port the test can hand to raft. The
-// listener closes immediately; raft re-binds the same port a moment
-// later. Race-prone in theory, fine in practice for tests.
-func pickPort(t testing.TB) string {
-	t.Helper()
-	l, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("listen: %v", err)
-	}
-	defer l.Close()
-	return l.Addr().String()
-}
-
 // All three test voters bootstrap from the same peer set on loopback.
 func startCluster(tb testing.TB) []*node {
 	tb.Helper()
@@ -55,7 +42,7 @@ func testPeers(tb testing.TB) ([]string, map[string]string, map[string]string) {
 	ids := []string{"n0", "n1", "n2"}
 	peers, httpPeers := make(map[string]string, len(ids)), make(map[string]string, len(ids))
 	for _, id := range ids {
-		peers[id] = pickPort(tb)
+		peers[id] = ports.Free(tb)
 		httpPeers[id] = "http://" + peers[id]
 	}
 	return ids, peers, httpPeers

@@ -170,7 +170,9 @@ the immediate fix to the data-path fan-in.
    RUNS=3` that plugin index attach now succeeds on the 8-node RF=3
    cluster (the assertion #458 could not make).
 4. Follow-up #470 — same treatment for `Scan`.
-5. Follow-up (new issue) — mTLS / shared token for `Replica`.
+5. Follow-up (new issue) — mTLS / shared token for `Replica`. Done: the
+   nodes send `identity.peerToken`, and use TLS if the gRPC port has it. See
+   "Calls between the nodes" in `docs/auth-scopes.md`.
 
 ## References
 

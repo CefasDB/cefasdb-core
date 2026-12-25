@@ -288,7 +288,7 @@ func parseFlags() cfg {
 	flag.BoolVar(&c.ClientRouteAwareReads, "client-route-aware-reads", false, "serve mixed/read phases through the Go client route-aware eventual-read path")
 	flag.BoolVar(&c.WithStream, "with-stream", false, "create the bench table with StreamSpecification enabled (NEW_AND_OLD_IMAGES) so write paths exercise the changelog + retention loop; required to validate Wave 1+ retention/changelog initiatives")
 	flag.StringVar(&c.WithPluginIndex, "with-plugin-index", "", "comma-separated list of plugin names. After CreateTable, attaches one bench-idx-<plugin> per name so write paths exercise applyPluginIndexPlan with as many descriptors as supplied. Empty disables.")
-	flag.BoolVar(&c.WithMVEager, "with-mv-eager", false, "after CreateTable, attach a materialized view (REFRESH EAGER) so write paths exercise applyMVEagerPut. The view's PK is the base SK, SK is the base PK — gives a non-trivial reshuffle.")
+	flag.BoolVar(&c.WithMVEager, "with-mv-eager", false, "after CreateTable, attach a materialized view (REFRESH EAGER) so that every write changes the view too. The view's PK is the base SK, SK is the base PK — gives a non-trivial reshuffle.")
 	flag.BoolVar(&c.WithMVFast, "with-mv-fast", false, "after CreateTable, attach a materialized view (REFRESH FAST) — the base table is created with streams enabled and the view is reconciled from the changelog on the scheduler tick. Mutually exclusive with -with-mv-eager.")
 	flag.Int64Var(&c.MVFastIntervalSeconds, "mv-fast-interval", 5, "REFRESH FAST interval in seconds (used with -with-mv-fast)")
 	flag.StringVar(&c.JSONOutput, "json-output", "", "write benchmark summary JSON to this file")
@@ -553,12 +553,11 @@ func createTableWithRetry(ctx context.Context, c cfg, cs *clients, target routeT
 
 // ensurePluginIndexes attaches every plugin named in -with-plugin-index
 // (comma-separated) to the bench table. Each plugin becomes
-// "bench-idx-<plugin>" so the server's applyPluginIndexPlan loop sees
-// as many descriptors as the caller supplied.
+// "bench-idx-<plugin>", so that every node keeps as many indexes as the
+// caller supplied.
 //
-// CreateIndex works against any node since epic #475 (local plugin
-// indexes with cross-node query fanout). The loadtest still walks
-// every node so that a single peer down does not abort the run.
+// Only the node that leads shard 0 creates an index, so the loadtest
+// walks every node until one does.
 func ensurePluginIndexes(ctx context.Context, c cfg, cs *clients) error {
 	if c.WithPluginIndex == "" {
 		return nil

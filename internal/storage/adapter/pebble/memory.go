@@ -1,9 +1,8 @@
 package pebble
 
 import (
-	"bytes"
 	"fmt"
-	"sort"
+	"slices"
 	"strings"
 
 	"github.com/CefasDb/cefasdb/internal/storage"
@@ -83,176 +82,60 @@ func tableHasCounterDefinition(td types.TableDescriptor) bool {
 	return false
 }
 
-func (d *DB) memorySet(table string, key, value []byte) {
-	d.memMu.Lock()
-	defer d.memMu.Unlock()
-	if d.memTables == nil {
-		d.memTables = make(map[string]map[string][]byte)
-	}
-	if d.memLoaded == nil {
-		d.memLoaded = make(map[string]bool)
-	}
-	m := d.memTables[table]
-	if m == nil {
-		m = make(map[string][]byte)
-		d.memTables[table] = m
-	}
-	d.memLoaded[table] = true
-	m[string(key)] = append([]byte(nil), value...)
-}
-
-func (d *DB) memoryDelete(table string, key []byte) {
-	d.memMu.Lock()
-	defer d.memMu.Unlock()
-	if d.memTables == nil {
-		return
-	}
-	if m := d.memTables[table]; m != nil {
-		delete(m, string(key))
-	}
-}
-
 func (d *DB) memoryHasTable(table string) bool {
-	d.memMu.RLock()
+	if !d.memQueue.has(table) {
+		return false
+	}
+	rows := d.memoryRows(table)
 	defer d.memMu.RUnlock()
-	return d.memLoaded != nil && d.memLoaded[table]
+	return rows != nil
 }
 
 func (d *DB) memoryGet(table string, key []byte) ([]byte, bool) {
-	d.memMu.RLock()
-	defer d.memMu.RUnlock()
-	m := d.memTables[table]
-	if m == nil {
+	if !d.memQueue.has(table) {
 		return nil, false
 	}
-	v, ok := m[string(key)]
+	v, ok := d.memoryRows(table)[string(key)]
+	defer d.memMu.RUnlock()
 	if !ok {
 		return nil, false
 	}
 	return append([]byte(nil), v...), true
 }
 
-func (d *DB) memoryScan(table string, lower, upper []byte, limit int) ([]types.Item, error) {
+type memRow struct {
+	key string
+	row []byte
+}
+
+// memorySorted returns the rows in [lower, upper) of the in-memory copy of a
+// table, in the order of a scan. Stored rows are replaced, never modified, so
+// they need no copy, and no lock after this.
+func (d *DB) memorySorted(table string, lower, upper []byte, desc bool) []memRow {
+	var rows []memRow
+	low, high := string(lower), string(upper)
 	d.memMu.RLock()
-	m := d.memTables[table]
-	if m == nil {
-		d.memMu.RUnlock()
-		return nil, nil
-	}
-	keys := make([]string, 0, len(m))
-	for k := range m {
-		kb := []byte(k)
-		if bytes.Compare(kb, lower) >= 0 && (upper == nil || bytes.Compare(kb, upper) < 0) {
-			keys = append(keys, k)
-		}
-	}
-	sort.Strings(keys)
-	raw := make([][]byte, 0, len(keys))
-	for _, k := range keys {
-		raw = append(raw, append([]byte(nil), m[k]...))
-		if limit > 0 && len(raw) >= limit {
-			break
+	for k, v := range d.memTables[table] {
+		if k >= low && (upper == nil || k < high) {
+			rows = append(rows, memRow{k, v})
 		}
 	}
 	d.memMu.RUnlock()
-
-	out := make([]types.Item, 0, len(raw))
-	for i, v := range raw {
-		item, err := storage.DecodeItem(v)
-		if err != nil {
-			return nil, fmt.Errorf("decode memory item %d: %w", i, err)
+	slices.SortFunc(rows, func(a, b memRow) int {
+		if desc {
+			a, b = b, a
 		}
-		out = append(out, item)
-	}
-	return out, nil
-}
-
-// memoryScanWith is the streaming counterpart of memoryScan used by
-// ScanTableWith. Snapshots the key set under the read lock so the
-// visit callback can run without holding it (visit may be slow:
-// filter evaluation, network sends, decoding upstream).
-func (d *DB) memoryScanWith(table string, lower, upper []byte, visit func(types.Item) bool) error {
-	d.memMu.RLock()
-	m := d.memTables[table]
-	if m == nil {
-		d.memMu.RUnlock()
-		return nil
-	}
-	keys := make([]string, 0, len(m))
-	values := make([][]byte, 0, len(m))
-	for k, v := range m {
-		kb := []byte(k)
-		if bytes.Compare(kb, lower) >= 0 && (upper == nil || bytes.Compare(kb, upper) < 0) {
-			keys = append(keys, k)
-			values = append(values, append([]byte(nil), v...))
-		}
-	}
-	d.memMu.RUnlock()
-
-	order := make([]int, len(keys))
-	for i := range order {
-		order[i] = i
-	}
-	sort.Slice(order, func(i, j int) bool { return keys[order[i]] < keys[order[j]] })
-
-	for _, idx := range order {
-		item, err := storage.DecodeItem(values[idx])
-		if err != nil {
-			return fmt.Errorf("decode memory item %q: %w", keys[idx], err)
-		}
-		if !visit(item) {
-			return nil
-		}
-	}
-	return nil
-}
-
-func (d *DB) ensureMemoryTableLoaded(table string) error {
-	if d.memoryHasTable(table) {
-		return nil
-	}
-	lower, upper := storage.PrefixPrimaryAll(table)
-	it, err := d.Iter(lower, upper)
-	if err != nil {
-		return err
-	}
-	defer it.Close()
-
-	loaded := make(map[string][]byte)
-	for valid := it.First(); valid; valid = it.Next() {
-		key := append([]byte(nil), it.Key()...)
-		value := append([]byte(nil), it.Value()...)
-		loaded[string(key)] = value
-	}
-	if err := it.Error(); err != nil {
-		return err
-	}
-
-	d.memMu.Lock()
-	defer d.memMu.Unlock()
-	if d.memTables == nil {
-		d.memTables = make(map[string]map[string][]byte)
-	}
-	if d.memLoaded == nil {
-		d.memLoaded = make(map[string]bool)
-	}
-	if !d.memLoaded[table] {
-		d.memTables[table] = loaded
-		d.memLoaded[table] = true
-	}
-	return nil
+		return strings.Compare(a.key, b.key)
+	})
+	return rows
 }
 
 func (d *DB) MemoryTableFootprint(table string) int64 {
-	d.memMu.RLock()
+	rows := d.memoryRows(table)
 	defer d.memMu.RUnlock()
 	var total int64
-	for k, v := range d.memTables[table] {
+	for k, v := range rows {
 		total += int64(len(k) + len(v))
 	}
 	return total
-}
-
-func (d *DB) LoadMemoryTable(table string) error {
-	return d.ensureMemoryTableLoaded(table)
 }

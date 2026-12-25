@@ -412,6 +412,62 @@ func (BatchWriteOp_Kind) EnumDescriptor() ([]byte, []int) {
 	return file_cefas_proto_rawDescGZIP(), []int{159, 0}
 }
 
+type ChangePartRequest_Change int32
+
+const (
+	ChangePartRequest_CHANGE_UNSPECIFIED ChangePartRequest_Change = 0 // wait until the catalog of the node reaches the clock, and
+	// note that in the logs of the shards that the node leads
+	ChangePartRequest_CHANGE_BUILD  ChangePartRequest_Change = 1 // write the rows of a view or a global index again
+	ChangePartRequest_CHANGE_FORGET ChangePartRequest_Change = 2 // delete the rows of a dropped view or global index
+	ChangePartRequest_CHANGE_CLEAR  ChangePartRequest_Change = 3 // delete the rows of a dropped table
+	ChangePartRequest_CHANGE_NOTE   ChangePartRequest_Change = 4 // note the clock in the log of the shard
+)
+
+// Enum value maps for ChangePartRequest_Change.
+var (
+	ChangePartRequest_Change_name = map[int32]string{
+		0: "CHANGE_UNSPECIFIED",
+		1: "CHANGE_BUILD",
+		2: "CHANGE_FORGET",
+		3: "CHANGE_CLEAR",
+		4: "CHANGE_NOTE",
+	}
+	ChangePartRequest_Change_value = map[string]int32{
+		"CHANGE_UNSPECIFIED": 0,
+		"CHANGE_BUILD":       1,
+		"CHANGE_FORGET":      2,
+		"CHANGE_CLEAR":       3,
+		"CHANGE_NOTE":        4,
+	}
+)
+
+func (x ChangePartRequest_Change) Enum() *ChangePartRequest_Change {
+	p := new(ChangePartRequest_Change)
+	*p = x
+	return p
+}
+
+func (x ChangePartRequest_Change) String() string {
+	return protoimpl.X.EnumStringOf(x.Descriptor(), protoreflect.EnumNumber(x))
+}
+
+func (ChangePartRequest_Change) Descriptor() protoreflect.EnumDescriptor {
+	return file_cefas_proto_enumTypes[7].Descriptor()
+}
+
+func (ChangePartRequest_Change) Type() protoreflect.EnumType {
+	return &file_cefas_proto_enumTypes[7]
+}
+
+func (x ChangePartRequest_Change) Number() protoreflect.EnumNumber {
+	return protoreflect.EnumNumber(x)
+}
+
+// Deprecated: Use ChangePartRequest_Change.Descriptor instead.
+func (ChangePartRequest_Change) EnumDescriptor() ([]byte, []int) {
+	return file_cefas_proto_rawDescGZIP(), []int{238, 0}
+}
+
 type GlobalIndexDescriptor struct {
 	state             protoimpl.MessageState `protogen:"open.v1"`
 	Name              string                 `protobuf:"bytes,1,opt,name=name,proto3" json:"name,omitempty"`
@@ -1769,11 +1825,14 @@ func (x *ScanShardRequest) GetShardId() uint32 {
 }
 
 type QueryIndexRequest struct {
-	state         protoimpl.MessageState     `protogen:"open.v1"`
-	Table         string                     `protobuf:"bytes,1,opt,name=table,proto3" json:"table,omitempty"`
-	IndexName     string                     `protobuf:"bytes,2,opt,name=index_name,json=indexName,proto3" json:"index_name,omitempty"`
-	Binds         map[string]*AttributeValue `protobuf:"bytes,3,rep,name=binds,proto3" json:"binds,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
-	Limit         int32                      `protobuf:"varint,4,opt,name=limit,proto3" json:"limit,omitempty"`
+	state     protoimpl.MessageState     `protogen:"open.v1"`
+	Table     string                     `protobuf:"bytes,1,opt,name=table,proto3" json:"table,omitempty"`
+	IndexName string                     `protobuf:"bytes,2,opt,name=index_name,json=indexName,proto3" json:"index_name,omitempty"`
+	Binds     map[string]*AttributeValue `protobuf:"bytes,3,rep,name=binds,proto3" json:"binds,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
+	Limit     int32                      `protobuf:"varint,4,opt,name=limit,proto3" json:"limit,omitempty"`
+	// shard_id asks for the rows of one shard. Without it, and on a node of an
+	// older version, the answer has those of all shards of the node.
+	ShardId       *uint32 `protobuf:"varint,5,opt,name=shard_id,json=shardId,proto3,oneof" json:"shard_id,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -1832,6 +1891,13 @@ func (x *QueryIndexRequest) GetBinds() map[string]*AttributeValue {
 func (x *QueryIndexRequest) GetLimit() int32 {
 	if x != nil {
 		return x.Limit
+	}
+	return 0
+}
+
+func (x *QueryIndexRequest) GetShardId() uint32 {
+	if x != nil && x.ShardId != nil {
+		return *x.ShardId
 	}
 	return 0
 }
@@ -6713,9 +6779,16 @@ func (x *Item) GetAttributes() map[string]*AttributeValue {
 }
 
 type KeySchema struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Pk            string                 `protobuf:"bytes,1,opt,name=pk,proto3" json:"pk,omitempty"`
-	Sk            string                 `protobuf:"bytes,2,opt,name=sk,proto3" json:"sk,omitempty"`
+	state protoimpl.MessageState `protogen:"open.v1"`
+	Pk    string                 `protobuf:"bytes,1,opt,name=pk,proto3" json:"pk,omitempty"`
+	Sk    string                 `protobuf:"bytes,2,opt,name=sk,proto3" json:"sk,omitempty"`
+	// ordered is in the key schema of a table, not in that of an index or a view.
+	// It means that the rows, and the entries of the GSIs and LSIs, are in the
+	// order of the values of their sort keys. In a table of an earlier version
+	// numbers are in the order of their text, where 10 comes before 9, and a range
+	// of an index can lack rows whose sort key is the beginning of its upper bound,
+	// like ab in one up to abc. The server sets it, and ignores what a client sends.
+	Ordered       bool `protobuf:"varint,3,opt,name=ordered,proto3" json:"ordered,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -6762,6 +6835,13 @@ func (x *KeySchema) GetSk() string {
 		return x.Sk
 	}
 	return ""
+}
+
+func (x *KeySchema) GetOrdered() bool {
+	if x != nil {
+		return x.Ordered
+	}
+	return false
 }
 
 type GSIDescriptor struct {
@@ -14875,6 +14955,410 @@ func (x *LSIDescriptor) GetProjection() *IndexProjection {
 	return nil
 }
 
+type ReadPartRequest struct {
+	state          protoimpl.MessageState `protogen:"open.v1"`
+	ShardId        uint32                 `protobuf:"varint,1,opt,name=shard_id,json=shardId,proto3" json:"shard_id,omitempty"`
+	Table          string                 `protobuf:"bytes,2,opt,name=table,proto3" json:"table,omitempty"` // the view or the global index, or the table of the GSI
+	Gsi            string                 `protobuf:"bytes,3,opt,name=gsi,proto3" json:"gsi,omitempty"`     // empty: none
+	Lower          []byte                 `protobuf:"bytes,4,opt,name=lower,proto3" json:"lower,omitempty"` // keys to begin and to end with, of a view or a global index; empty: no bound
+	Upper          []byte                 `protobuf:"bytes,5,opt,name=upper,proto3" json:"upper,omitempty"` // exclusive
+	GsiPk          *AttributeValue        `protobuf:"bytes,6,opt,name=gsi_pk,json=gsiPk,proto3" json:"gsi_pk,omitempty"`
+	GsiLow         *AttributeValue        `protobuf:"bytes,7,opt,name=gsi_low,json=gsiLow,proto3" json:"gsi_low,omitempty"`       // of the sort key, inclusive unless gsi_exclude_low is set
+	GsiHigh        *AttributeValue        `protobuf:"bytes,8,opt,name=gsi_high,json=gsiHigh,proto3" json:"gsi_high,omitempty"`    // exclusive unless gsi_include_high is set
+	GsiAfter       []byte                 `protobuf:"bytes,9,opt,name=gsi_after,json=gsiAfter,proto3" json:"gsi_after,omitempty"` // the key of the last row that the caller has
+	Descending     bool                   `protobuf:"varint,10,opt,name=descending,proto3" json:"descending,omitempty"`
+	Limit          int32                  `protobuf:"varint,11,opt,name=limit,proto3" json:"limit,omitempty"`
+	Strong         bool                   `protobuf:"varint,12,opt,name=strong,proto3" json:"strong,omitempty"` // with every earlier write: UNAVAILABLE unless the node leads the shard
+	GsiExcludeLow  bool                   `protobuf:"varint,13,opt,name=gsi_exclude_low,json=gsiExcludeLow,proto3" json:"gsi_exclude_low,omitempty"`
+	GsiIncludeHigh bool                   `protobuf:"varint,14,opt,name=gsi_include_high,json=gsiIncludeHigh,proto3" json:"gsi_include_high,omitempty"`
+	GsiWholeRows   bool                   `protobuf:"varint,15,opt,name=gsi_whole_rows,json=gsiWholeRows,proto3" json:"gsi_whole_rows,omitempty"` // with the attributes that the GSI does not have
+	Created        uint64                 `protobuf:"varint,16,opt,name=created,proto3" json:"created,omitempty"`                                 // of the view or the global index that the caller knows, and
+	Complete       uint64                 `protobuf:"varint,17,opt,name=complete,proto3" json:"complete,omitempty"`                               // the end of its first build, 0 before that: this node can know less
+	unknownFields  protoimpl.UnknownFields
+	sizeCache      protoimpl.SizeCache
+}
+
+func (x *ReadPartRequest) Reset() {
+	*x = ReadPartRequest{}
+	mi := &file_cefas_proto_msgTypes[235]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ReadPartRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ReadPartRequest) ProtoMessage() {}
+
+func (x *ReadPartRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_cefas_proto_msgTypes[235]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ReadPartRequest.ProtoReflect.Descriptor instead.
+func (*ReadPartRequest) Descriptor() ([]byte, []int) {
+	return file_cefas_proto_rawDescGZIP(), []int{235}
+}
+
+func (x *ReadPartRequest) GetShardId() uint32 {
+	if x != nil {
+		return x.ShardId
+	}
+	return 0
+}
+
+func (x *ReadPartRequest) GetTable() string {
+	if x != nil {
+		return x.Table
+	}
+	return ""
+}
+
+func (x *ReadPartRequest) GetGsi() string {
+	if x != nil {
+		return x.Gsi
+	}
+	return ""
+}
+
+func (x *ReadPartRequest) GetLower() []byte {
+	if x != nil {
+		return x.Lower
+	}
+	return nil
+}
+
+func (x *ReadPartRequest) GetUpper() []byte {
+	if x != nil {
+		return x.Upper
+	}
+	return nil
+}
+
+func (x *ReadPartRequest) GetGsiPk() *AttributeValue {
+	if x != nil {
+		return x.GsiPk
+	}
+	return nil
+}
+
+func (x *ReadPartRequest) GetGsiLow() *AttributeValue {
+	if x != nil {
+		return x.GsiLow
+	}
+	return nil
+}
+
+func (x *ReadPartRequest) GetGsiHigh() *AttributeValue {
+	if x != nil {
+		return x.GsiHigh
+	}
+	return nil
+}
+
+func (x *ReadPartRequest) GetGsiAfter() []byte {
+	if x != nil {
+		return x.GsiAfter
+	}
+	return nil
+}
+
+func (x *ReadPartRequest) GetDescending() bool {
+	if x != nil {
+		return x.Descending
+	}
+	return false
+}
+
+func (x *ReadPartRequest) GetLimit() int32 {
+	if x != nil {
+		return x.Limit
+	}
+	return 0
+}
+
+func (x *ReadPartRequest) GetStrong() bool {
+	if x != nil {
+		return x.Strong
+	}
+	return false
+}
+
+func (x *ReadPartRequest) GetGsiExcludeLow() bool {
+	if x != nil {
+		return x.GsiExcludeLow
+	}
+	return false
+}
+
+func (x *ReadPartRequest) GetGsiIncludeHigh() bool {
+	if x != nil {
+		return x.GsiIncludeHigh
+	}
+	return false
+}
+
+func (x *ReadPartRequest) GetGsiWholeRows() bool {
+	if x != nil {
+		return x.GsiWholeRows
+	}
+	return false
+}
+
+func (x *ReadPartRequest) GetCreated() uint64 {
+	if x != nil {
+		return x.Created
+	}
+	return 0
+}
+
+func (x *ReadPartRequest) GetComplete() uint64 {
+	if x != nil {
+		return x.Complete
+	}
+	return 0
+}
+
+type ReadPartResponse struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Rows          []*PartRow             `protobuf:"bytes,1,rep,name=rows,proto3" json:"rows,omitempty"`
+	More          bool                   `protobuf:"varint,2,opt,name=more,proto3" json:"more,omitempty"` // there can be rows after the last one
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ReadPartResponse) Reset() {
+	*x = ReadPartResponse{}
+	mi := &file_cefas_proto_msgTypes[236]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ReadPartResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ReadPartResponse) ProtoMessage() {}
+
+func (x *ReadPartResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_cefas_proto_msgTypes[236]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ReadPartResponse.ProtoReflect.Descriptor instead.
+func (*ReadPartResponse) Descriptor() ([]byte, []int) {
+	return file_cefas_proto_rawDescGZIP(), []int{236}
+}
+
+func (x *ReadPartResponse) GetRows() []*PartRow {
+	if x != nil {
+		return x.Rows
+	}
+	return nil
+}
+
+func (x *ReadPartResponse) GetMore() bool {
+	if x != nil {
+		return x.More
+	}
+	return false
+}
+
+type PartRow struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Key           []byte                 `protobuf:"bytes,1,opt,name=key,proto3" json:"key,omitempty"`
+	Row           []byte                 `protobuf:"bytes,2,opt,name=row,proto3" json:"row,omitempty"`    // the item, encoded as in the store
+	Time          int64                  `protobuf:"varint,3,opt,name=time,proto3" json:"time,omitempty"` // when it was written, in Unix nanoseconds; 0 in a GSI
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *PartRow) Reset() {
+	*x = PartRow{}
+	mi := &file_cefas_proto_msgTypes[237]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *PartRow) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*PartRow) ProtoMessage() {}
+
+func (x *PartRow) ProtoReflect() protoreflect.Message {
+	mi := &file_cefas_proto_msgTypes[237]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use PartRow.ProtoReflect.Descriptor instead.
+func (*PartRow) Descriptor() ([]byte, []int) {
+	return file_cefas_proto_rawDescGZIP(), []int{237}
+}
+
+func (x *PartRow) GetKey() []byte {
+	if x != nil {
+		return x.Key
+	}
+	return nil
+}
+
+func (x *PartRow) GetRow() []byte {
+	if x != nil {
+		return x.Row
+	}
+	return nil
+}
+
+func (x *PartRow) GetTime() int64 {
+	if x != nil {
+		return x.Time
+	}
+	return 0
+}
+
+type ChangePartRequest struct {
+	state         protoimpl.MessageState   `protogen:"open.v1"`
+	ShardId       uint32                   `protobuf:"varint,1,opt,name=shard_id,json=shardId,proto3" json:"shard_id,omitempty"`
+	Change        ChangePartRequest_Change `protobuf:"varint,2,opt,name=change,proto3,enum=cefas.v1.ChangePartRequest_Change" json:"change,omitempty"`
+	Table         string                   `protobuf:"bytes,3,opt,name=table,proto3" json:"table,omitempty"`
+	Clock         uint64                   `protobuf:"varint,4,opt,name=clock,proto3" json:"clock,omitempty"` // of the catalog: when the rebuild began, or the drop was
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ChangePartRequest) Reset() {
+	*x = ChangePartRequest{}
+	mi := &file_cefas_proto_msgTypes[238]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ChangePartRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ChangePartRequest) ProtoMessage() {}
+
+func (x *ChangePartRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_cefas_proto_msgTypes[238]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ChangePartRequest.ProtoReflect.Descriptor instead.
+func (*ChangePartRequest) Descriptor() ([]byte, []int) {
+	return file_cefas_proto_rawDescGZIP(), []int{238}
+}
+
+func (x *ChangePartRequest) GetShardId() uint32 {
+	if x != nil {
+		return x.ShardId
+	}
+	return 0
+}
+
+func (x *ChangePartRequest) GetChange() ChangePartRequest_Change {
+	if x != nil {
+		return x.Change
+	}
+	return ChangePartRequest_CHANGE_UNSPECIFIED
+}
+
+func (x *ChangePartRequest) GetTable() string {
+	if x != nil {
+		return x.Table
+	}
+	return ""
+}
+
+func (x *ChangePartRequest) GetClock() uint64 {
+	if x != nil {
+		return x.Clock
+	}
+	return 0
+}
+
+type ChangePartResponse struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Rows          int64                  `protobuf:"varint,1,opt,name=rows,proto3" json:"rows,omitempty"`          // of the base table that give a row
+	Noted         []uint32               `protobuf:"varint,2,rep,packed,name=noted,proto3" json:"noted,omitempty"` // the shards whose log has the clock now
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ChangePartResponse) Reset() {
+	*x = ChangePartResponse{}
+	mi := &file_cefas_proto_msgTypes[239]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ChangePartResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ChangePartResponse) ProtoMessage() {}
+
+func (x *ChangePartResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_cefas_proto_msgTypes[239]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ChangePartResponse.ProtoReflect.Descriptor instead.
+func (*ChangePartResponse) Descriptor() ([]byte, []int) {
+	return file_cefas_proto_rawDescGZIP(), []int{239}
+}
+
+func (x *ChangePartResponse) GetRows() int64 {
+	if x != nil {
+		return x.Rows
+	}
+	return 0
+}
+
+func (x *ChangePartResponse) GetNoted() []uint32 {
+	if x != nil {
+		return x.Noted
+	}
+	return nil
+}
+
 type TransactWriteOp_Put struct {
 	state         protoimpl.MessageState     `protogen:"open.v1"`
 	Table         string                     `protobuf:"bytes,1,opt,name=table,proto3" json:"table,omitempty"`
@@ -14885,7 +15369,7 @@ type TransactWriteOp_Put struct {
 
 func (x *TransactWriteOp_Put) Reset() {
 	*x = TransactWriteOp_Put{}
-	mi := &file_cefas_proto_msgTypes[260]
+	mi := &file_cefas_proto_msgTypes[265]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -14897,7 +15381,7 @@ func (x *TransactWriteOp_Put) String() string {
 func (*TransactWriteOp_Put) ProtoMessage() {}
 
 func (x *TransactWriteOp_Put) ProtoReflect() protoreflect.Message {
-	mi := &file_cefas_proto_msgTypes[260]
+	mi := &file_cefas_proto_msgTypes[265]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -14937,7 +15421,7 @@ type TransactWriteOp_Delete struct {
 
 func (x *TransactWriteOp_Delete) Reset() {
 	*x = TransactWriteOp_Delete{}
-	mi := &file_cefas_proto_msgTypes[261]
+	mi := &file_cefas_proto_msgTypes[266]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -14949,7 +15433,7 @@ func (x *TransactWriteOp_Delete) String() string {
 func (*TransactWriteOp_Delete) ProtoMessage() {}
 
 func (x *TransactWriteOp_Delete) ProtoReflect() protoreflect.Message {
-	mi := &file_cefas_proto_msgTypes[261]
+	mi := &file_cefas_proto_msgTypes[266]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -14989,7 +15473,7 @@ type TransactWriteOp_ConditionCheck struct {
 
 func (x *TransactWriteOp_ConditionCheck) Reset() {
 	*x = TransactWriteOp_ConditionCheck{}
-	mi := &file_cefas_proto_msgTypes[262]
+	mi := &file_cefas_proto_msgTypes[267]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -15001,7 +15485,7 @@ func (x *TransactWriteOp_ConditionCheck) String() string {
 func (*TransactWriteOp_ConditionCheck) ProtoMessage() {}
 
 func (x *TransactWriteOp_ConditionCheck) ProtoReflect() protoreflect.Message {
-	mi := &file_cefas_proto_msgTypes[262]
+	mi := &file_cefas_proto_msgTypes[267]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -15127,17 +15611,19 @@ const file_cefas_proto_rawDesc = "" +
 	"descriptor\"C\n" +
 	"\x10ScanShardRequest\x12\x14\n" +
 	"\x05table\x18\x01 \x01(\tR\x05table\x12\x19\n" +
-	"\bshard_id\x18\x02 \x01(\rR\ashardId\"\xf0\x01\n" +
+	"\bshard_id\x18\x02 \x01(\rR\ashardId\"\x9d\x02\n" +
 	"\x11QueryIndexRequest\x12\x14\n" +
 	"\x05table\x18\x01 \x01(\tR\x05table\x12\x1d\n" +
 	"\n" +
 	"index_name\x18\x02 \x01(\tR\tindexName\x12<\n" +
 	"\x05binds\x18\x03 \x03(\v2&.cefas.v1.QueryIndexRequest.BindsEntryR\x05binds\x12\x14\n" +
-	"\x05limit\x18\x04 \x01(\x05R\x05limit\x1aR\n" +
+	"\x05limit\x18\x04 \x01(\x05R\x05limit\x12\x1e\n" +
+	"\bshard_id\x18\x05 \x01(\rH\x00R\ashardId\x88\x01\x01\x1aR\n" +
 	"\n" +
 	"BindsEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12.\n" +
-	"\x05value\x18\x02 \x01(\v2\x18.cefas.v1.AttributeValueR\x05value:\x028\x01\"S\n" +
+	"\x05value\x18\x02 \x01(\v2\x18.cefas.v1.AttributeValueR\x05value:\x028\x01B\v\n" +
+	"\t_shard_id\"S\n" +
 	"\x13BatchWriteMVRequest\x12\x12\n" +
 	"\x04view\x18\x01 \x01(\tR\x04view\x12(\n" +
 	"\x03ops\x18\x02 \x03(\v2\x16.cefas.v1.BatchWriteOpR\x03ops\"\x16\n" +
@@ -15512,10 +15998,11 @@ const file_cefas_proto_rawDesc = "" +
 	"attributes\x1aW\n" +
 	"\x0fAttributesEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12.\n" +
-	"\x05value\x18\x02 \x01(\v2\x18.cefas.v1.AttributeValueR\x05value:\x028\x01\"+\n" +
+	"\x05value\x18\x02 \x01(\v2\x18.cefas.v1.AttributeValueR\x05value:\x028\x01\"E\n" +
 	"\tKeySchema\x12\x0e\n" +
 	"\x02pk\x18\x01 \x01(\tR\x02pk\x12\x0e\n" +
-	"\x02sk\x18\x02 \x01(\tR\x02sk\"\xb0\x01\n" +
+	"\x02sk\x18\x02 \x01(\tR\x02sk\x12\x18\n" +
+	"\aordered\x18\x03 \x01(\bR\aordered\"\xb0\x01\n" +
 	"\rGSIDescriptor\x12\x12\n" +
 	"\x04name\x18\x01 \x01(\tR\x04name\x122\n" +
 	"\n" +
@@ -16306,7 +16793,49 @@ const file_cefas_proto_rawDesc = "" +
 	"\x02sk\x18\x02 \x01(\tR\x02sk\x129\n" +
 	"\n" +
 	"projection\x18\x03 \x01(\v2\x19.cefas.v1.IndexProjectionR\n" +
-	"projection*\\\n" +
+	"projection\"\xb2\x04\n" +
+	"\x0fReadPartRequest\x12\x19\n" +
+	"\bshard_id\x18\x01 \x01(\rR\ashardId\x12\x14\n" +
+	"\x05table\x18\x02 \x01(\tR\x05table\x12\x10\n" +
+	"\x03gsi\x18\x03 \x01(\tR\x03gsi\x12\x14\n" +
+	"\x05lower\x18\x04 \x01(\fR\x05lower\x12\x14\n" +
+	"\x05upper\x18\x05 \x01(\fR\x05upper\x12/\n" +
+	"\x06gsi_pk\x18\x06 \x01(\v2\x18.cefas.v1.AttributeValueR\x05gsiPk\x121\n" +
+	"\agsi_low\x18\a \x01(\v2\x18.cefas.v1.AttributeValueR\x06gsiLow\x123\n" +
+	"\bgsi_high\x18\b \x01(\v2\x18.cefas.v1.AttributeValueR\agsiHigh\x12\x1b\n" +
+	"\tgsi_after\x18\t \x01(\fR\bgsiAfter\x12\x1e\n" +
+	"\n" +
+	"descending\x18\n" +
+	" \x01(\bR\n" +
+	"descending\x12\x14\n" +
+	"\x05limit\x18\v \x01(\x05R\x05limit\x12\x16\n" +
+	"\x06strong\x18\f \x01(\bR\x06strong\x12&\n" +
+	"\x0fgsi_exclude_low\x18\r \x01(\bR\rgsiExcludeLow\x12(\n" +
+	"\x10gsi_include_high\x18\x0e \x01(\bR\x0egsiIncludeHigh\x12$\n" +
+	"\x0egsi_whole_rows\x18\x0f \x01(\bR\fgsiWholeRows\x12\x18\n" +
+	"\acreated\x18\x10 \x01(\x04R\acreated\x12\x1a\n" +
+	"\bcomplete\x18\x11 \x01(\x04R\bcomplete\"M\n" +
+	"\x10ReadPartResponse\x12%\n" +
+	"\x04rows\x18\x01 \x03(\v2\x11.cefas.v1.PartRowR\x04rows\x12\x12\n" +
+	"\x04more\x18\x02 \x01(\bR\x04more\"A\n" +
+	"\aPartRow\x12\x10\n" +
+	"\x03key\x18\x01 \x01(\fR\x03key\x12\x10\n" +
+	"\x03row\x18\x02 \x01(\fR\x03row\x12\x12\n" +
+	"\x04time\x18\x03 \x01(\x03R\x04time\"\x80\x02\n" +
+	"\x11ChangePartRequest\x12\x19\n" +
+	"\bshard_id\x18\x01 \x01(\rR\ashardId\x12:\n" +
+	"\x06change\x18\x02 \x01(\x0e2\".cefas.v1.ChangePartRequest.ChangeR\x06change\x12\x14\n" +
+	"\x05table\x18\x03 \x01(\tR\x05table\x12\x14\n" +
+	"\x05clock\x18\x04 \x01(\x04R\x05clock\"h\n" +
+	"\x06Change\x12\x16\n" +
+	"\x12CHANGE_UNSPECIFIED\x10\x00\x12\x10\n" +
+	"\fCHANGE_BUILD\x10\x01\x12\x11\n" +
+	"\rCHANGE_FORGET\x10\x02\x12\x10\n" +
+	"\fCHANGE_CLEAR\x10\x03\x12\x0f\n" +
+	"\vCHANGE_NOTE\x10\x04\">\n" +
+	"\x12ChangePartResponse\x12\x12\n" +
+	"\x04rows\x18\x01 \x01(\x03R\x04rows\x12\x14\n" +
+	"\x05noted\x18\x02 \x03(\rR\x05noted*\\\n" +
 	"\vConsistency\x12\x1b\n" +
 	"\x17CONSISTENCY_UNSPECIFIED\x10\x00\x12\x18\n" +
 	"\x14CONSISTENCY_EVENTUAL\x10\x01\x12\x16\n" +
@@ -16409,14 +16938,17 @@ const file_cefas_proto_rawDesc = "" +
 	"\x11ListGlobalIndexes\x12\".cefas.v1.ListGlobalIndexesRequest\x1a#.cefas.v1.ListGlobalIndexesResponse\x12_\n" +
 	"\x12RebuildGlobalIndex\x12#.cefas.v1.RebuildGlobalIndexRequest\x1a$.cefas.v1.RebuildGlobalIndexResponse\x12Y\n" +
 	"\x10PauseGlobalIndex\x12!.cefas.v1.PauseGlobalIndexRequest\x1a\".cefas.v1.PauseGlobalIndexResponse\x12\\\n" +
-	"\x11ResumeGlobalIndex\x12\".cefas.v1.ResumeGlobalIndexRequest\x1a#.cefas.v1.ResumeGlobalIndexResponse2\xfe\x02\n" +
+	"\x11ResumeGlobalIndex\x12\".cefas.v1.ResumeGlobalIndexRequest\x1a#.cefas.v1.ResumeGlobalIndexResponse2\x8a\x04\n" +
 	"\aReplica\x129\n" +
 	"\tScanShard\x12\x1a.cefas.v1.ScanShardRequest\x1a\x0e.cefas.v1.Item0\x01\x12E\n" +
 	"\n" +
 	"QueryIndex\x12\x1b.cefas.v1.QueryIndexRequest\x1a\x18.cefas.v1.IndexCandidate0\x01\x12M\n" +
 	"\fBatchWriteMV\x12\x1d.cefas.v1.BatchWriteMVRequest\x1a\x1e.cefas.v1.BatchWriteMVResponse\x12S\n" +
 	"\x0eAtomicUpdateMV\x12\x1f.cefas.v1.AtomicUpdateMVRequest\x1a .cefas.v1.AtomicUpdateMVResponse\x12M\n" +
-	"\fBatchWriteGI\x12\x1d.cefas.v1.BatchWriteGIRequest\x1a\x1e.cefas.v1.BatchWriteGIResponse2\\\n" +
+	"\fBatchWriteGI\x12\x1d.cefas.v1.BatchWriteGIRequest\x1a\x1e.cefas.v1.BatchWriteGIResponse\x12A\n" +
+	"\bReadPart\x12\x19.cefas.v1.ReadPartRequest\x1a\x1a.cefas.v1.ReadPartResponse\x12G\n" +
+	"\n" +
+	"ChangePart\x12\x1b.cefas.v1.ChangePartRequest\x1a\x1c.cefas.v1.ChangePartResponse2\\\n" +
 	"\vCefasAtomic\x12M\n" +
 	"\fAtomicUpdate\x12\x1d.cefas.v1.AtomicUpdateRequest\x1a\x1e.cefas.v1.AtomicUpdateResponseB1Z/github.com/CefasDb/cefasdb/pkg/protocol;cefaspbb\x06proto3"
 
@@ -16432,8 +16964,8 @@ func file_cefas_proto_rawDescGZIP() []byte {
 	return file_cefas_proto_rawDescData
 }
 
-var file_cefas_proto_enumTypes = make([]protoimpl.EnumInfo, 7)
-var file_cefas_proto_msgTypes = make([]protoimpl.MessageInfo, 278)
+var file_cefas_proto_enumTypes = make([]protoimpl.EnumInfo, 8)
+var file_cefas_proto_msgTypes = make([]protoimpl.MessageInfo, 283)
 var file_cefas_proto_goTypes = []any{
 	(Consistency)(0),                          // 0: cefas.v1.Consistency
 	(ReturnValues)(0),                         // 1: cefas.v1.ReturnValues
@@ -16442,679 +16974,694 @@ var file_cefas_proto_goTypes = []any{
 	(RefreshPolicy_Mode)(0),                   // 4: cefas.v1.RefreshPolicy.Mode
 	(ChangeEvent_Op)(0),                       // 5: cefas.v1.ChangeEvent.Op
 	(BatchWriteOp_Kind)(0),                    // 6: cefas.v1.BatchWriteOp.Kind
-	(*GlobalIndexDescriptor)(nil),             // 7: cefas.v1.GlobalIndexDescriptor
-	(*CreateGlobalIndexRequest)(nil),          // 8: cefas.v1.CreateGlobalIndexRequest
-	(*CreateGlobalIndexResponse)(nil),         // 9: cefas.v1.CreateGlobalIndexResponse
-	(*DescribeGlobalIndexRequest)(nil),        // 10: cefas.v1.DescribeGlobalIndexRequest
-	(*DescribeGlobalIndexResponse)(nil),       // 11: cefas.v1.DescribeGlobalIndexResponse
-	(*DropGlobalIndexRequest)(nil),            // 12: cefas.v1.DropGlobalIndexRequest
-	(*DropGlobalIndexResponse)(nil),           // 13: cefas.v1.DropGlobalIndexResponse
-	(*ListGlobalIndexesRequest)(nil),          // 14: cefas.v1.ListGlobalIndexesRequest
-	(*ListGlobalIndexesResponse)(nil),         // 15: cefas.v1.ListGlobalIndexesResponse
-	(*RebuildGlobalIndexRequest)(nil),         // 16: cefas.v1.RebuildGlobalIndexRequest
-	(*RebuildGlobalIndexResponse)(nil),        // 17: cefas.v1.RebuildGlobalIndexResponse
-	(*PauseGlobalIndexRequest)(nil),           // 18: cefas.v1.PauseGlobalIndexRequest
-	(*PauseGlobalIndexResponse)(nil),          // 19: cefas.v1.PauseGlobalIndexResponse
-	(*ResumeGlobalIndexRequest)(nil),          // 20: cefas.v1.ResumeGlobalIndexRequest
-	(*ResumeGlobalIndexResponse)(nil),         // 21: cefas.v1.ResumeGlobalIndexResponse
-	(*ServiceLevelDescriptor)(nil),            // 22: cefas.v1.ServiceLevelDescriptor
-	(*CreateServiceLevelRequest)(nil),         // 23: cefas.v1.CreateServiceLevelRequest
-	(*CreateServiceLevelResponse)(nil),        // 24: cefas.v1.CreateServiceLevelResponse
-	(*AlterServiceLevelRequest)(nil),          // 25: cefas.v1.AlterServiceLevelRequest
-	(*AlterServiceLevelResponse)(nil),         // 26: cefas.v1.AlterServiceLevelResponse
-	(*DropServiceLevelRequest)(nil),           // 27: cefas.v1.DropServiceLevelRequest
-	(*DropServiceLevelResponse)(nil),          // 28: cefas.v1.DropServiceLevelResponse
-	(*ListServiceLevelsRequest)(nil),          // 29: cefas.v1.ListServiceLevelsRequest
-	(*ListServiceLevelsResponse)(nil),         // 30: cefas.v1.ListServiceLevelsResponse
-	(*PauseServiceLevelRequest)(nil),          // 31: cefas.v1.PauseServiceLevelRequest
-	(*PauseServiceLevelResponse)(nil),         // 32: cefas.v1.PauseServiceLevelResponse
-	(*ResumeServiceLevelRequest)(nil),         // 33: cefas.v1.ResumeServiceLevelRequest
-	(*ResumeServiceLevelResponse)(nil),        // 34: cefas.v1.ResumeServiceLevelResponse
-	(*ScanShardRequest)(nil),                  // 35: cefas.v1.ScanShardRequest
-	(*QueryIndexRequest)(nil),                 // 36: cefas.v1.QueryIndexRequest
-	(*BatchWriteMVRequest)(nil),               // 37: cefas.v1.BatchWriteMVRequest
-	(*BatchWriteMVResponse)(nil),              // 38: cefas.v1.BatchWriteMVResponse
-	(*AtomicUpdateMVRequest)(nil),             // 39: cefas.v1.AtomicUpdateMVRequest
-	(*AtomicUpdateMVResponse)(nil),            // 40: cefas.v1.AtomicUpdateMVResponse
-	(*BatchWriteGIRequest)(nil),               // 41: cefas.v1.BatchWriteGIRequest
-	(*BatchWriteGIResponse)(nil),              // 42: cefas.v1.BatchWriteGIResponse
-	(*IndexCandidate)(nil),                    // 43: cefas.v1.IndexCandidate
-	(*MaterializedViewDescriptor)(nil),        // 44: cefas.v1.MaterializedViewDescriptor
-	(*MaterializedViewAggregation)(nil),       // 45: cefas.v1.MaterializedViewAggregation
-	(*RefreshPolicy)(nil),                     // 46: cefas.v1.RefreshPolicy
-	(*CreateMaterializedViewRequest)(nil),     // 47: cefas.v1.CreateMaterializedViewRequest
-	(*CreateMaterializedViewResponse)(nil),    // 48: cefas.v1.CreateMaterializedViewResponse
-	(*DescribeMaterializedViewRequest)(nil),   // 49: cefas.v1.DescribeMaterializedViewRequest
-	(*DescribeMaterializedViewResponse)(nil),  // 50: cefas.v1.DescribeMaterializedViewResponse
-	(*DropMaterializedViewRequest)(nil),       // 51: cefas.v1.DropMaterializedViewRequest
-	(*DropMaterializedViewResponse)(nil),      // 52: cefas.v1.DropMaterializedViewResponse
-	(*ListMaterializedViewsRequest)(nil),      // 53: cefas.v1.ListMaterializedViewsRequest
-	(*ListMaterializedViewsResponse)(nil),     // 54: cefas.v1.ListMaterializedViewsResponse
-	(*RefreshMaterializedViewRequest)(nil),    // 55: cefas.v1.RefreshMaterializedViewRequest
-	(*RefreshMaterializedViewResponse)(nil),   // 56: cefas.v1.RefreshMaterializedViewResponse
-	(*PauseMaterializedViewRequest)(nil),      // 57: cefas.v1.PauseMaterializedViewRequest
-	(*PauseMaterializedViewResponse)(nil),     // 58: cefas.v1.PauseMaterializedViewResponse
-	(*ResumeMaterializedViewRequest)(nil),     // 59: cefas.v1.ResumeMaterializedViewRequest
-	(*ResumeMaterializedViewResponse)(nil),    // 60: cefas.v1.ResumeMaterializedViewResponse
-	(*StreamChangesRequest)(nil),              // 61: cefas.v1.StreamChangesRequest
-	(*ChangeEvent)(nil),                       // 62: cefas.v1.ChangeEvent
-	(*ListSnapshotsRequest)(nil),              // 63: cefas.v1.ListSnapshotsRequest
-	(*ListSnapshotsResponse)(nil),             // 64: cefas.v1.ListSnapshotsResponse
-	(*SnapshotMetadata)(nil),                  // 65: cefas.v1.SnapshotMetadata
-	(*CompactRequest)(nil),                    // 66: cefas.v1.CompactRequest
-	(*CompactResult)(nil),                     // 67: cefas.v1.CompactResult
-	(*CompactResponse)(nil),                   // 68: cefas.v1.CompactResponse
-	(*BackupDescriptor)(nil),                  // 69: cefas.v1.BackupDescriptor
-	(*BackupTableStats)(nil),                  // 70: cefas.v1.BackupTableStats
-	(*BackupShardCoverage)(nil),               // 71: cefas.v1.BackupShardCoverage
-	(*CreateBackupRequest)(nil),               // 72: cefas.v1.CreateBackupRequest
-	(*CreateBackupResponse)(nil),              // 73: cefas.v1.CreateBackupResponse
-	(*ListBackupsRequest)(nil),                // 74: cefas.v1.ListBackupsRequest
-	(*ListBackupsResponse)(nil),               // 75: cefas.v1.ListBackupsResponse
-	(*DeleteBackupRequest)(nil),               // 76: cefas.v1.DeleteBackupRequest
-	(*BackupDeletionResult)(nil),              // 77: cefas.v1.BackupDeletionResult
-	(*DeleteBackupResponse)(nil),              // 78: cefas.v1.DeleteBackupResponse
-	(*ApplyBackupRetentionRequest)(nil),       // 79: cefas.v1.ApplyBackupRetentionRequest
-	(*BackupRetentionCandidate)(nil),          // 80: cefas.v1.BackupRetentionCandidate
-	(*ApplyBackupRetentionResponse)(nil),      // 81: cefas.v1.ApplyBackupRetentionResponse
-	(*RestoreTableFromBackupRequest)(nil),     // 82: cefas.v1.RestoreTableFromBackupRequest
-	(*RestoreTableFromBackupResponse)(nil),    // 83: cefas.v1.RestoreTableFromBackupResponse
-	(*PluginDescriptor)(nil),                  // 84: cefas.v1.PluginDescriptor
-	(*ListPluginsRequest)(nil),                // 85: cefas.v1.ListPluginsRequest
-	(*ListPluginsResponse)(nil),               // 86: cefas.v1.ListPluginsResponse
-	(*DescribePluginRequest)(nil),             // 87: cefas.v1.DescribePluginRequest
-	(*DescribePluginResponse)(nil),            // 88: cefas.v1.DescribePluginResponse
-	(*PluginIndexDescriptor)(nil),             // 89: cefas.v1.PluginIndexDescriptor
-	(*CreateIndexRequest)(nil),                // 90: cefas.v1.CreateIndexRequest
-	(*CreateIndexResponse)(nil),               // 91: cefas.v1.CreateIndexResponse
-	(*DescribeIndexRequest)(nil),              // 92: cefas.v1.DescribeIndexRequest
-	(*DescribeIndexResponse)(nil),             // 93: cefas.v1.DescribeIndexResponse
-	(*RebuildIndexRequest)(nil),               // 94: cefas.v1.RebuildIndexRequest
-	(*RebuildIndexResponse)(nil),              // 95: cefas.v1.RebuildIndexResponse
-	(*ExplainRequest)(nil),                    // 96: cefas.v1.ExplainRequest
-	(*ExplainResponse)(nil),                   // 97: cefas.v1.ExplainResponse
-	(*TopKRequest)(nil),                       // 98: cefas.v1.TopKRequest
-	(*TopKRow)(nil),                           // 99: cefas.v1.TopKRow
-	(*TopKResponse)(nil),                      // 100: cefas.v1.TopKResponse
-	(*CohortCreateRequest)(nil),               // 101: cefas.v1.CohortCreateRequest
-	(*CohortCreateResponse)(nil),              // 102: cefas.v1.CohortCreateResponse
-	(*CohortEstimateRequest)(nil),             // 103: cefas.v1.CohortEstimateRequest
-	(*CohortEstimateResponse)(nil),            // 104: cefas.v1.CohortEstimateResponse
-	(*GeoAudienceRequest)(nil),                // 105: cefas.v1.GeoAudienceRequest
-	(*DedupRequest)(nil),                      // 106: cefas.v1.DedupRequest
-	(*DedupResponse)(nil),                     // 107: cefas.v1.DedupResponse
-	(*FreqCapRequest)(nil),                    // 108: cefas.v1.FreqCapRequest
-	(*FreqCapResponse)(nil),                   // 109: cefas.v1.FreqCapResponse
-	(*AggregateRequest)(nil),                  // 110: cefas.v1.AggregateRequest
-	(*AggregateRow)(nil),                      // 111: cefas.v1.AggregateRow
-	(*AggregateResponse)(nil),                 // 112: cefas.v1.AggregateResponse
-	(*SqlRequest)(nil),                        // 113: cefas.v1.SqlRequest
-	(*SqlResponse)(nil),                       // 114: cefas.v1.SqlResponse
-	(*AttributeValue)(nil),                    // 115: cefas.v1.AttributeValue
-	(*StringSet)(nil),                         // 116: cefas.v1.StringSet
-	(*BinarySet)(nil),                         // 117: cefas.v1.BinarySet
-	(*List)(nil),                              // 118: cefas.v1.List
-	(*Map)(nil),                               // 119: cefas.v1.Map
-	(*Vector)(nil),                            // 120: cefas.v1.Vector
-	(*Item)(nil),                              // 121: cefas.v1.Item
-	(*KeySchema)(nil),                         // 122: cefas.v1.KeySchema
-	(*GSIDescriptor)(nil),                     // 123: cefas.v1.GSIDescriptor
-	(*NumRange)(nil),                          // 124: cefas.v1.NumRange
-	(*SpatialIndexDescriptor)(nil),            // 125: cefas.v1.SpatialIndexDescriptor
-	(*AttributeDefinition)(nil),               // 126: cefas.v1.AttributeDefinition
-	(*StreamSpecification)(nil),               // 127: cefas.v1.StreamSpecification
-	(*TableDescriptor)(nil),                   // 128: cefas.v1.TableDescriptor
-	(*CreateTableRequest)(nil),                // 129: cefas.v1.CreateTableRequest
-	(*CreateTableResponse)(nil),               // 130: cefas.v1.CreateTableResponse
-	(*DescribeTableRequest)(nil),              // 131: cefas.v1.DescribeTableRequest
-	(*DescribeTableResponse)(nil),             // 132: cefas.v1.DescribeTableResponse
-	(*ListTablesRequest)(nil),                 // 133: cefas.v1.ListTablesRequest
-	(*ListTablesResponse)(nil),                // 134: cefas.v1.ListTablesResponse
-	(*DropTableRequest)(nil),                  // 135: cefas.v1.DropTableRequest
-	(*DropTableResponse)(nil),                 // 136: cefas.v1.DropTableResponse
-	(*ListStreamsRequest)(nil),                // 137: cefas.v1.ListStreamsRequest
-	(*StreamSummary)(nil),                     // 138: cefas.v1.StreamSummary
-	(*ListStreamsResponse)(nil),               // 139: cefas.v1.ListStreamsResponse
-	(*DescribeStreamRequest)(nil),             // 140: cefas.v1.DescribeStreamRequest
-	(*SequenceNumberRange)(nil),               // 141: cefas.v1.SequenceNumberRange
-	(*StreamShard)(nil),                       // 142: cefas.v1.StreamShard
-	(*StreamDescription)(nil),                 // 143: cefas.v1.StreamDescription
-	(*DescribeStreamResponse)(nil),            // 144: cefas.v1.DescribeStreamResponse
-	(*GetShardIteratorRequest)(nil),           // 145: cefas.v1.GetShardIteratorRequest
-	(*GetShardIteratorResponse)(nil),          // 146: cefas.v1.GetShardIteratorResponse
-	(*GetRecordsRequest)(nil),                 // 147: cefas.v1.GetRecordsRequest
-	(*StreamRecordData)(nil),                  // 148: cefas.v1.StreamRecordData
-	(*StreamRecordEntry)(nil),                 // 149: cefas.v1.StreamRecordEntry
-	(*GetRecordsResponse)(nil),                // 150: cefas.v1.GetRecordsResponse
-	(*UpdateStreamSpecificationRequest)(nil),  // 151: cefas.v1.UpdateStreamSpecificationRequest
-	(*UpdateStreamSpecificationResponse)(nil), // 152: cefas.v1.UpdateStreamSpecificationResponse
-	(*TimeToLiveSpecification)(nil),           // 153: cefas.v1.TimeToLiveSpecification
-	(*UpdateTimeToLiveRequest)(nil),           // 154: cefas.v1.UpdateTimeToLiveRequest
-	(*UpdateTimeToLiveResponse)(nil),          // 155: cefas.v1.UpdateTimeToLiveResponse
-	(*DescribeTimeToLiveRequest)(nil),         // 156: cefas.v1.DescribeTimeToLiveRequest
-	(*DescribeTimeToLiveResponse)(nil),        // 157: cefas.v1.DescribeTimeToLiveResponse
-	(*PutItemRequest)(nil),                    // 158: cefas.v1.PutItemRequest
-	(*PutItemResponse)(nil),                   // 159: cefas.v1.PutItemResponse
-	(*GetItemRequest)(nil),                    // 160: cefas.v1.GetItemRequest
-	(*GetItemResponse)(nil),                   // 161: cefas.v1.GetItemResponse
-	(*DeleteItemRequest)(nil),                 // 162: cefas.v1.DeleteItemRequest
-	(*DeleteItemResponse)(nil),                // 163: cefas.v1.DeleteItemResponse
-	(*UpdateItemRequest)(nil),                 // 164: cefas.v1.UpdateItemRequest
-	(*UpdateItemResponse)(nil),                // 165: cefas.v1.UpdateItemResponse
-	(*BatchWriteOp)(nil),                      // 166: cefas.v1.BatchWriteOp
-	(*BatchWriteItemRequest)(nil),             // 167: cefas.v1.BatchWriteItemRequest
-	(*BatchWriteItemResponse)(nil),            // 168: cefas.v1.BatchWriteItemResponse
-	(*BatchGetItemRequest)(nil),               // 169: cefas.v1.BatchGetItemRequest
-	(*KeyMap)(nil),                            // 170: cefas.v1.KeyMap
-	(*BatchGetItemResponse)(nil),              // 171: cefas.v1.BatchGetItemResponse
-	(*TransactWriteOp)(nil),                   // 172: cefas.v1.TransactWriteOp
-	(*TransactWriteItemsRequest)(nil),         // 173: cefas.v1.TransactWriteItemsRequest
-	(*TransactWriteItemsResponse)(nil),        // 174: cefas.v1.TransactWriteItemsResponse
-	(*TransactGet)(nil),                       // 175: cefas.v1.TransactGet
-	(*TransactGetItemsRequest)(nil),           // 176: cefas.v1.TransactGetItemsRequest
-	(*TransactGetItemsResponse)(nil),          // 177: cefas.v1.TransactGetItemsResponse
-	(*QueryRequest)(nil),                      // 178: cefas.v1.QueryRequest
-	(*ScanRequest)(nil),                       // 179: cefas.v1.ScanRequest
-	(*BBox)(nil),                              // 180: cefas.v1.BBox
-	(*Radius)(nil),                            // 181: cefas.v1.Radius
-	(*ZBBox)(nil),                             // 182: cefas.v1.ZBBox
-	(*SpatialQueryRequest)(nil),               // 183: cefas.v1.SpatialQueryRequest
-	(*ClusterStatusRequest)(nil),              // 184: cefas.v1.ClusterStatusRequest
-	(*ClusterStatusResponse)(nil),             // 185: cefas.v1.ClusterStatusResponse
-	(*ScheduledBackupStatus)(nil),             // 186: cefas.v1.ScheduledBackupStatus
-	(*TokenRange)(nil),                        // 187: cefas.v1.TokenRange
-	(*NodeCapacity)(nil),                      // 188: cefas.v1.NodeCapacity
-	(*NodeDescriptor)(nil),                    // 189: cefas.v1.NodeDescriptor
-	(*ShardPlacement)(nil),                    // 190: cefas.v1.ShardPlacement
-	(*RangeHotspotSummary)(nil),               // 191: cefas.v1.RangeHotspotSummary
-	(*AddVoterRequest)(nil),                   // 192: cefas.v1.AddVoterRequest
-	(*AddVoterResponse)(nil),                  // 193: cefas.v1.AddVoterResponse
-	(*RemoveServerRequest)(nil),               // 194: cefas.v1.RemoveServerRequest
-	(*RemoveServerResponse)(nil),              // 195: cefas.v1.RemoveServerResponse
-	(*PlacementCatalog)(nil),                  // 196: cefas.v1.PlacementCatalog
-	(*PlanPlacementRequest)(nil),              // 197: cefas.v1.PlanPlacementRequest
-	(*PlacementPlanStep)(nil),                 // 198: cefas.v1.PlacementPlanStep
-	(*PlacementPlan)(nil),                     // 199: cefas.v1.PlacementPlan
-	(*PlanPlacementResponse)(nil),             // 200: cefas.v1.PlanPlacementResponse
-	(*ApplyPlacementRequest)(nil),             // 201: cefas.v1.ApplyPlacementRequest
-	(*PlacementApplyStep)(nil),                // 202: cefas.v1.PlacementApplyStep
-	(*PlacementApplyResult)(nil),              // 203: cefas.v1.PlacementApplyResult
-	(*ApplyPlacementResponse)(nil),            // 204: cefas.v1.ApplyPlacementResponse
-	(*FinalizeSplitRequest)(nil),              // 205: cefas.v1.FinalizeSplitRequest
-	(*FinalizeSplitResult)(nil),               // 206: cefas.v1.FinalizeSplitResult
-	(*FinalizeSplitResponse)(nil),             // 207: cefas.v1.FinalizeSplitResponse
-	(*FinalizeRangeMoveRequest)(nil),          // 208: cefas.v1.FinalizeRangeMoveRequest
-	(*FinalizeRangeMoveResult)(nil),           // 209: cefas.v1.FinalizeRangeMoveResult
-	(*FinalizeRangeMoveResponse)(nil),         // 210: cefas.v1.FinalizeRangeMoveResponse
-	(*RerankCandidate)(nil),                   // 211: cefas.v1.RerankCandidate
-	(*RerankRequest)(nil),                     // 212: cefas.v1.RerankRequest
-	(*RerankResponse)(nil),                    // 213: cefas.v1.RerankResponse
-	(*PipelineStageTiming)(nil),               // 214: cefas.v1.PipelineStageTiming
-	(*RecommendRequest)(nil),                  // 215: cefas.v1.RecommendRequest
-	(*RecommendRow)(nil),                      // 216: cefas.v1.RecommendRow
-	(*RecommendResponse)(nil),                 // 217: cefas.v1.RecommendResponse
-	(*NBAAction)(nil),                         // 218: cefas.v1.NBAAction
-	(*NextBestActionRequest)(nil),             // 219: cefas.v1.NextBestActionRequest
-	(*NextBestActionResponse)(nil),            // 220: cefas.v1.NextBestActionResponse
-	(*RecordRewardRequest)(nil),               // 221: cefas.v1.RecordRewardRequest
-	(*RecordRewardResponse)(nil),              // 222: cefas.v1.RecordRewardResponse
-	(*DecisionRecord)(nil),                    // 223: cefas.v1.DecisionRecord
-	(*GetDecisionRequest)(nil),                // 224: cefas.v1.GetDecisionRequest
-	(*GetDecisionResponse)(nil),               // 225: cefas.v1.GetDecisionResponse
-	(*BanditArmSpec)(nil),                     // 226: cefas.v1.BanditArmSpec
-	(*BanditCreateRequest)(nil),               // 227: cefas.v1.BanditCreateRequest
-	(*BanditCreateResponse)(nil),              // 228: cefas.v1.BanditCreateResponse
-	(*BanditSampleRequest)(nil),               // 229: cefas.v1.BanditSampleRequest
-	(*BanditSampleResponse)(nil),              // 230: cefas.v1.BanditSampleResponse
-	(*BanditRewardRequest)(nil),               // 231: cefas.v1.BanditRewardRequest
-	(*BanditRewardResponse)(nil),              // 232: cefas.v1.BanditRewardResponse
-	(*BanditDescribeRequest)(nil),             // 233: cefas.v1.BanditDescribeRequest
-	(*BanditArmStats)(nil),                    // 234: cefas.v1.BanditArmStats
-	(*BanditDescribeResponse)(nil),            // 235: cefas.v1.BanditDescribeResponse
-	(*AtomicAction)(nil),                      // 236: cefas.v1.AtomicAction
-	(*AtomicUpdateRequest)(nil),               // 237: cefas.v1.AtomicUpdateRequest
-	(*AtomicUpdateResponse)(nil),              // 238: cefas.v1.AtomicUpdateResponse
-	(*TextIndexDescriptor)(nil),               // 239: cefas.v1.TextIndexDescriptor
-	(*IndexProjection)(nil),                   // 240: cefas.v1.IndexProjection
-	(*LSIDescriptor)(nil),                     // 241: cefas.v1.LSIDescriptor
-	nil,                                       // 242: cefas.v1.QueryIndexRequest.BindsEntry
-	nil,                                       // 243: cefas.v1.AtomicUpdateMVRequest.KeyEntry
-	nil,                                       // 244: cefas.v1.IndexCandidate.KeyEntry
-	nil,                                       // 245: cefas.v1.CohortCreateRequest.BindsEntry
-	nil,                                       // 246: cefas.v1.CohortEstimateRequest.BindsEntry
-	nil,                                       // 247: cefas.v1.AggregateRow.GroupKeyEntry
-	nil,                                       // 248: cefas.v1.AggregateRow.CountsEntry
-	nil,                                       // 249: cefas.v1.Map.ValuesEntry
-	nil,                                       // 250: cefas.v1.Item.AttributesEntry
-	nil,                                       // 251: cefas.v1.StreamRecordData.KeysEntry
-	nil,                                       // 252: cefas.v1.StreamRecordData.NewImageEntry
-	nil,                                       // 253: cefas.v1.StreamRecordData.OldImageEntry
-	nil,                                       // 254: cefas.v1.PutItemRequest.ItemEntry
-	nil,                                       // 255: cefas.v1.PutItemRequest.BindsEntry
-	nil,                                       // 256: cefas.v1.GetItemRequest.KeyEntry
-	nil,                                       // 257: cefas.v1.GetItemResponse.ItemEntry
-	nil,                                       // 258: cefas.v1.DeleteItemRequest.KeyEntry
-	nil,                                       // 259: cefas.v1.DeleteItemRequest.BindsEntry
-	nil,                                       // 260: cefas.v1.UpdateItemRequest.KeyEntry
-	nil,                                       // 261: cefas.v1.UpdateItemRequest.ExpressionAttributeNamesEntry
-	nil,                                       // 262: cefas.v1.UpdateItemRequest.ExpressionAttributeValuesEntry
-	nil,                                       // 263: cefas.v1.UpdateItemResponse.AttributesEntry
-	nil,                                       // 264: cefas.v1.BatchWriteOp.ItemEntry
-	nil,                                       // 265: cefas.v1.BatchWriteOp.KeyEntry
-	nil,                                       // 266: cefas.v1.KeyMap.AttributesEntry
-	(*TransactWriteOp_Put)(nil),               // 267: cefas.v1.TransactWriteOp.Put
-	(*TransactWriteOp_Delete)(nil),            // 268: cefas.v1.TransactWriteOp.Delete
-	(*TransactWriteOp_ConditionCheck)(nil),    // 269: cefas.v1.TransactWriteOp.ConditionCheck
-	nil,                                       // 270: cefas.v1.TransactWriteOp.BindsEntry
-	nil,                                       // 271: cefas.v1.TransactWriteOp.Put.ItemEntry
-	nil,                                       // 272: cefas.v1.TransactWriteOp.Delete.KeyEntry
-	nil,                                       // 273: cefas.v1.TransactWriteOp.ConditionCheck.KeyEntry
-	nil,                                       // 274: cefas.v1.TransactGet.KeyEntry
-	nil,                                       // 275: cefas.v1.ScanRequest.BindsEntry
-	nil,                                       // 276: cefas.v1.NBAAction.ContextEntry
-	nil,                                       // 277: cefas.v1.NextBestActionRequest.ContextEntry
-	nil,                                       // 278: cefas.v1.RecordRewardRequest.ContextEntry
-	nil,                                       // 279: cefas.v1.DecisionRecord.ContextEntry
-	nil,                                       // 280: cefas.v1.BanditSampleRequest.ContextEntry
-	nil,                                       // 281: cefas.v1.BanditRewardRequest.ContextEntry
-	nil,                                       // 282: cefas.v1.AtomicUpdateRequest.KeyEntry
-	nil,                                       // 283: cefas.v1.AtomicUpdateRequest.BindsEntry
-	nil,                                       // 284: cefas.v1.AtomicUpdateResponse.ItemEntry
+	(ChangePartRequest_Change)(0),             // 7: cefas.v1.ChangePartRequest.Change
+	(*GlobalIndexDescriptor)(nil),             // 8: cefas.v1.GlobalIndexDescriptor
+	(*CreateGlobalIndexRequest)(nil),          // 9: cefas.v1.CreateGlobalIndexRequest
+	(*CreateGlobalIndexResponse)(nil),         // 10: cefas.v1.CreateGlobalIndexResponse
+	(*DescribeGlobalIndexRequest)(nil),        // 11: cefas.v1.DescribeGlobalIndexRequest
+	(*DescribeGlobalIndexResponse)(nil),       // 12: cefas.v1.DescribeGlobalIndexResponse
+	(*DropGlobalIndexRequest)(nil),            // 13: cefas.v1.DropGlobalIndexRequest
+	(*DropGlobalIndexResponse)(nil),           // 14: cefas.v1.DropGlobalIndexResponse
+	(*ListGlobalIndexesRequest)(nil),          // 15: cefas.v1.ListGlobalIndexesRequest
+	(*ListGlobalIndexesResponse)(nil),         // 16: cefas.v1.ListGlobalIndexesResponse
+	(*RebuildGlobalIndexRequest)(nil),         // 17: cefas.v1.RebuildGlobalIndexRequest
+	(*RebuildGlobalIndexResponse)(nil),        // 18: cefas.v1.RebuildGlobalIndexResponse
+	(*PauseGlobalIndexRequest)(nil),           // 19: cefas.v1.PauseGlobalIndexRequest
+	(*PauseGlobalIndexResponse)(nil),          // 20: cefas.v1.PauseGlobalIndexResponse
+	(*ResumeGlobalIndexRequest)(nil),          // 21: cefas.v1.ResumeGlobalIndexRequest
+	(*ResumeGlobalIndexResponse)(nil),         // 22: cefas.v1.ResumeGlobalIndexResponse
+	(*ServiceLevelDescriptor)(nil),            // 23: cefas.v1.ServiceLevelDescriptor
+	(*CreateServiceLevelRequest)(nil),         // 24: cefas.v1.CreateServiceLevelRequest
+	(*CreateServiceLevelResponse)(nil),        // 25: cefas.v1.CreateServiceLevelResponse
+	(*AlterServiceLevelRequest)(nil),          // 26: cefas.v1.AlterServiceLevelRequest
+	(*AlterServiceLevelResponse)(nil),         // 27: cefas.v1.AlterServiceLevelResponse
+	(*DropServiceLevelRequest)(nil),           // 28: cefas.v1.DropServiceLevelRequest
+	(*DropServiceLevelResponse)(nil),          // 29: cefas.v1.DropServiceLevelResponse
+	(*ListServiceLevelsRequest)(nil),          // 30: cefas.v1.ListServiceLevelsRequest
+	(*ListServiceLevelsResponse)(nil),         // 31: cefas.v1.ListServiceLevelsResponse
+	(*PauseServiceLevelRequest)(nil),          // 32: cefas.v1.PauseServiceLevelRequest
+	(*PauseServiceLevelResponse)(nil),         // 33: cefas.v1.PauseServiceLevelResponse
+	(*ResumeServiceLevelRequest)(nil),         // 34: cefas.v1.ResumeServiceLevelRequest
+	(*ResumeServiceLevelResponse)(nil),        // 35: cefas.v1.ResumeServiceLevelResponse
+	(*ScanShardRequest)(nil),                  // 36: cefas.v1.ScanShardRequest
+	(*QueryIndexRequest)(nil),                 // 37: cefas.v1.QueryIndexRequest
+	(*BatchWriteMVRequest)(nil),               // 38: cefas.v1.BatchWriteMVRequest
+	(*BatchWriteMVResponse)(nil),              // 39: cefas.v1.BatchWriteMVResponse
+	(*AtomicUpdateMVRequest)(nil),             // 40: cefas.v1.AtomicUpdateMVRequest
+	(*AtomicUpdateMVResponse)(nil),            // 41: cefas.v1.AtomicUpdateMVResponse
+	(*BatchWriteGIRequest)(nil),               // 42: cefas.v1.BatchWriteGIRequest
+	(*BatchWriteGIResponse)(nil),              // 43: cefas.v1.BatchWriteGIResponse
+	(*IndexCandidate)(nil),                    // 44: cefas.v1.IndexCandidate
+	(*MaterializedViewDescriptor)(nil),        // 45: cefas.v1.MaterializedViewDescriptor
+	(*MaterializedViewAggregation)(nil),       // 46: cefas.v1.MaterializedViewAggregation
+	(*RefreshPolicy)(nil),                     // 47: cefas.v1.RefreshPolicy
+	(*CreateMaterializedViewRequest)(nil),     // 48: cefas.v1.CreateMaterializedViewRequest
+	(*CreateMaterializedViewResponse)(nil),    // 49: cefas.v1.CreateMaterializedViewResponse
+	(*DescribeMaterializedViewRequest)(nil),   // 50: cefas.v1.DescribeMaterializedViewRequest
+	(*DescribeMaterializedViewResponse)(nil),  // 51: cefas.v1.DescribeMaterializedViewResponse
+	(*DropMaterializedViewRequest)(nil),       // 52: cefas.v1.DropMaterializedViewRequest
+	(*DropMaterializedViewResponse)(nil),      // 53: cefas.v1.DropMaterializedViewResponse
+	(*ListMaterializedViewsRequest)(nil),      // 54: cefas.v1.ListMaterializedViewsRequest
+	(*ListMaterializedViewsResponse)(nil),     // 55: cefas.v1.ListMaterializedViewsResponse
+	(*RefreshMaterializedViewRequest)(nil),    // 56: cefas.v1.RefreshMaterializedViewRequest
+	(*RefreshMaterializedViewResponse)(nil),   // 57: cefas.v1.RefreshMaterializedViewResponse
+	(*PauseMaterializedViewRequest)(nil),      // 58: cefas.v1.PauseMaterializedViewRequest
+	(*PauseMaterializedViewResponse)(nil),     // 59: cefas.v1.PauseMaterializedViewResponse
+	(*ResumeMaterializedViewRequest)(nil),     // 60: cefas.v1.ResumeMaterializedViewRequest
+	(*ResumeMaterializedViewResponse)(nil),    // 61: cefas.v1.ResumeMaterializedViewResponse
+	(*StreamChangesRequest)(nil),              // 62: cefas.v1.StreamChangesRequest
+	(*ChangeEvent)(nil),                       // 63: cefas.v1.ChangeEvent
+	(*ListSnapshotsRequest)(nil),              // 64: cefas.v1.ListSnapshotsRequest
+	(*ListSnapshotsResponse)(nil),             // 65: cefas.v1.ListSnapshotsResponse
+	(*SnapshotMetadata)(nil),                  // 66: cefas.v1.SnapshotMetadata
+	(*CompactRequest)(nil),                    // 67: cefas.v1.CompactRequest
+	(*CompactResult)(nil),                     // 68: cefas.v1.CompactResult
+	(*CompactResponse)(nil),                   // 69: cefas.v1.CompactResponse
+	(*BackupDescriptor)(nil),                  // 70: cefas.v1.BackupDescriptor
+	(*BackupTableStats)(nil),                  // 71: cefas.v1.BackupTableStats
+	(*BackupShardCoverage)(nil),               // 72: cefas.v1.BackupShardCoverage
+	(*CreateBackupRequest)(nil),               // 73: cefas.v1.CreateBackupRequest
+	(*CreateBackupResponse)(nil),              // 74: cefas.v1.CreateBackupResponse
+	(*ListBackupsRequest)(nil),                // 75: cefas.v1.ListBackupsRequest
+	(*ListBackupsResponse)(nil),               // 76: cefas.v1.ListBackupsResponse
+	(*DeleteBackupRequest)(nil),               // 77: cefas.v1.DeleteBackupRequest
+	(*BackupDeletionResult)(nil),              // 78: cefas.v1.BackupDeletionResult
+	(*DeleteBackupResponse)(nil),              // 79: cefas.v1.DeleteBackupResponse
+	(*ApplyBackupRetentionRequest)(nil),       // 80: cefas.v1.ApplyBackupRetentionRequest
+	(*BackupRetentionCandidate)(nil),          // 81: cefas.v1.BackupRetentionCandidate
+	(*ApplyBackupRetentionResponse)(nil),      // 82: cefas.v1.ApplyBackupRetentionResponse
+	(*RestoreTableFromBackupRequest)(nil),     // 83: cefas.v1.RestoreTableFromBackupRequest
+	(*RestoreTableFromBackupResponse)(nil),    // 84: cefas.v1.RestoreTableFromBackupResponse
+	(*PluginDescriptor)(nil),                  // 85: cefas.v1.PluginDescriptor
+	(*ListPluginsRequest)(nil),                // 86: cefas.v1.ListPluginsRequest
+	(*ListPluginsResponse)(nil),               // 87: cefas.v1.ListPluginsResponse
+	(*DescribePluginRequest)(nil),             // 88: cefas.v1.DescribePluginRequest
+	(*DescribePluginResponse)(nil),            // 89: cefas.v1.DescribePluginResponse
+	(*PluginIndexDescriptor)(nil),             // 90: cefas.v1.PluginIndexDescriptor
+	(*CreateIndexRequest)(nil),                // 91: cefas.v1.CreateIndexRequest
+	(*CreateIndexResponse)(nil),               // 92: cefas.v1.CreateIndexResponse
+	(*DescribeIndexRequest)(nil),              // 93: cefas.v1.DescribeIndexRequest
+	(*DescribeIndexResponse)(nil),             // 94: cefas.v1.DescribeIndexResponse
+	(*RebuildIndexRequest)(nil),               // 95: cefas.v1.RebuildIndexRequest
+	(*RebuildIndexResponse)(nil),              // 96: cefas.v1.RebuildIndexResponse
+	(*ExplainRequest)(nil),                    // 97: cefas.v1.ExplainRequest
+	(*ExplainResponse)(nil),                   // 98: cefas.v1.ExplainResponse
+	(*TopKRequest)(nil),                       // 99: cefas.v1.TopKRequest
+	(*TopKRow)(nil),                           // 100: cefas.v1.TopKRow
+	(*TopKResponse)(nil),                      // 101: cefas.v1.TopKResponse
+	(*CohortCreateRequest)(nil),               // 102: cefas.v1.CohortCreateRequest
+	(*CohortCreateResponse)(nil),              // 103: cefas.v1.CohortCreateResponse
+	(*CohortEstimateRequest)(nil),             // 104: cefas.v1.CohortEstimateRequest
+	(*CohortEstimateResponse)(nil),            // 105: cefas.v1.CohortEstimateResponse
+	(*GeoAudienceRequest)(nil),                // 106: cefas.v1.GeoAudienceRequest
+	(*DedupRequest)(nil),                      // 107: cefas.v1.DedupRequest
+	(*DedupResponse)(nil),                     // 108: cefas.v1.DedupResponse
+	(*FreqCapRequest)(nil),                    // 109: cefas.v1.FreqCapRequest
+	(*FreqCapResponse)(nil),                   // 110: cefas.v1.FreqCapResponse
+	(*AggregateRequest)(nil),                  // 111: cefas.v1.AggregateRequest
+	(*AggregateRow)(nil),                      // 112: cefas.v1.AggregateRow
+	(*AggregateResponse)(nil),                 // 113: cefas.v1.AggregateResponse
+	(*SqlRequest)(nil),                        // 114: cefas.v1.SqlRequest
+	(*SqlResponse)(nil),                       // 115: cefas.v1.SqlResponse
+	(*AttributeValue)(nil),                    // 116: cefas.v1.AttributeValue
+	(*StringSet)(nil),                         // 117: cefas.v1.StringSet
+	(*BinarySet)(nil),                         // 118: cefas.v1.BinarySet
+	(*List)(nil),                              // 119: cefas.v1.List
+	(*Map)(nil),                               // 120: cefas.v1.Map
+	(*Vector)(nil),                            // 121: cefas.v1.Vector
+	(*Item)(nil),                              // 122: cefas.v1.Item
+	(*KeySchema)(nil),                         // 123: cefas.v1.KeySchema
+	(*GSIDescriptor)(nil),                     // 124: cefas.v1.GSIDescriptor
+	(*NumRange)(nil),                          // 125: cefas.v1.NumRange
+	(*SpatialIndexDescriptor)(nil),            // 126: cefas.v1.SpatialIndexDescriptor
+	(*AttributeDefinition)(nil),               // 127: cefas.v1.AttributeDefinition
+	(*StreamSpecification)(nil),               // 128: cefas.v1.StreamSpecification
+	(*TableDescriptor)(nil),                   // 129: cefas.v1.TableDescriptor
+	(*CreateTableRequest)(nil),                // 130: cefas.v1.CreateTableRequest
+	(*CreateTableResponse)(nil),               // 131: cefas.v1.CreateTableResponse
+	(*DescribeTableRequest)(nil),              // 132: cefas.v1.DescribeTableRequest
+	(*DescribeTableResponse)(nil),             // 133: cefas.v1.DescribeTableResponse
+	(*ListTablesRequest)(nil),                 // 134: cefas.v1.ListTablesRequest
+	(*ListTablesResponse)(nil),                // 135: cefas.v1.ListTablesResponse
+	(*DropTableRequest)(nil),                  // 136: cefas.v1.DropTableRequest
+	(*DropTableResponse)(nil),                 // 137: cefas.v1.DropTableResponse
+	(*ListStreamsRequest)(nil),                // 138: cefas.v1.ListStreamsRequest
+	(*StreamSummary)(nil),                     // 139: cefas.v1.StreamSummary
+	(*ListStreamsResponse)(nil),               // 140: cefas.v1.ListStreamsResponse
+	(*DescribeStreamRequest)(nil),             // 141: cefas.v1.DescribeStreamRequest
+	(*SequenceNumberRange)(nil),               // 142: cefas.v1.SequenceNumberRange
+	(*StreamShard)(nil),                       // 143: cefas.v1.StreamShard
+	(*StreamDescription)(nil),                 // 144: cefas.v1.StreamDescription
+	(*DescribeStreamResponse)(nil),            // 145: cefas.v1.DescribeStreamResponse
+	(*GetShardIteratorRequest)(nil),           // 146: cefas.v1.GetShardIteratorRequest
+	(*GetShardIteratorResponse)(nil),          // 147: cefas.v1.GetShardIteratorResponse
+	(*GetRecordsRequest)(nil),                 // 148: cefas.v1.GetRecordsRequest
+	(*StreamRecordData)(nil),                  // 149: cefas.v1.StreamRecordData
+	(*StreamRecordEntry)(nil),                 // 150: cefas.v1.StreamRecordEntry
+	(*GetRecordsResponse)(nil),                // 151: cefas.v1.GetRecordsResponse
+	(*UpdateStreamSpecificationRequest)(nil),  // 152: cefas.v1.UpdateStreamSpecificationRequest
+	(*UpdateStreamSpecificationResponse)(nil), // 153: cefas.v1.UpdateStreamSpecificationResponse
+	(*TimeToLiveSpecification)(nil),           // 154: cefas.v1.TimeToLiveSpecification
+	(*UpdateTimeToLiveRequest)(nil),           // 155: cefas.v1.UpdateTimeToLiveRequest
+	(*UpdateTimeToLiveResponse)(nil),          // 156: cefas.v1.UpdateTimeToLiveResponse
+	(*DescribeTimeToLiveRequest)(nil),         // 157: cefas.v1.DescribeTimeToLiveRequest
+	(*DescribeTimeToLiveResponse)(nil),        // 158: cefas.v1.DescribeTimeToLiveResponse
+	(*PutItemRequest)(nil),                    // 159: cefas.v1.PutItemRequest
+	(*PutItemResponse)(nil),                   // 160: cefas.v1.PutItemResponse
+	(*GetItemRequest)(nil),                    // 161: cefas.v1.GetItemRequest
+	(*GetItemResponse)(nil),                   // 162: cefas.v1.GetItemResponse
+	(*DeleteItemRequest)(nil),                 // 163: cefas.v1.DeleteItemRequest
+	(*DeleteItemResponse)(nil),                // 164: cefas.v1.DeleteItemResponse
+	(*UpdateItemRequest)(nil),                 // 165: cefas.v1.UpdateItemRequest
+	(*UpdateItemResponse)(nil),                // 166: cefas.v1.UpdateItemResponse
+	(*BatchWriteOp)(nil),                      // 167: cefas.v1.BatchWriteOp
+	(*BatchWriteItemRequest)(nil),             // 168: cefas.v1.BatchWriteItemRequest
+	(*BatchWriteItemResponse)(nil),            // 169: cefas.v1.BatchWriteItemResponse
+	(*BatchGetItemRequest)(nil),               // 170: cefas.v1.BatchGetItemRequest
+	(*KeyMap)(nil),                            // 171: cefas.v1.KeyMap
+	(*BatchGetItemResponse)(nil),              // 172: cefas.v1.BatchGetItemResponse
+	(*TransactWriteOp)(nil),                   // 173: cefas.v1.TransactWriteOp
+	(*TransactWriteItemsRequest)(nil),         // 174: cefas.v1.TransactWriteItemsRequest
+	(*TransactWriteItemsResponse)(nil),        // 175: cefas.v1.TransactWriteItemsResponse
+	(*TransactGet)(nil),                       // 176: cefas.v1.TransactGet
+	(*TransactGetItemsRequest)(nil),           // 177: cefas.v1.TransactGetItemsRequest
+	(*TransactGetItemsResponse)(nil),          // 178: cefas.v1.TransactGetItemsResponse
+	(*QueryRequest)(nil),                      // 179: cefas.v1.QueryRequest
+	(*ScanRequest)(nil),                       // 180: cefas.v1.ScanRequest
+	(*BBox)(nil),                              // 181: cefas.v1.BBox
+	(*Radius)(nil),                            // 182: cefas.v1.Radius
+	(*ZBBox)(nil),                             // 183: cefas.v1.ZBBox
+	(*SpatialQueryRequest)(nil),               // 184: cefas.v1.SpatialQueryRequest
+	(*ClusterStatusRequest)(nil),              // 185: cefas.v1.ClusterStatusRequest
+	(*ClusterStatusResponse)(nil),             // 186: cefas.v1.ClusterStatusResponse
+	(*ScheduledBackupStatus)(nil),             // 187: cefas.v1.ScheduledBackupStatus
+	(*TokenRange)(nil),                        // 188: cefas.v1.TokenRange
+	(*NodeCapacity)(nil),                      // 189: cefas.v1.NodeCapacity
+	(*NodeDescriptor)(nil),                    // 190: cefas.v1.NodeDescriptor
+	(*ShardPlacement)(nil),                    // 191: cefas.v1.ShardPlacement
+	(*RangeHotspotSummary)(nil),               // 192: cefas.v1.RangeHotspotSummary
+	(*AddVoterRequest)(nil),                   // 193: cefas.v1.AddVoterRequest
+	(*AddVoterResponse)(nil),                  // 194: cefas.v1.AddVoterResponse
+	(*RemoveServerRequest)(nil),               // 195: cefas.v1.RemoveServerRequest
+	(*RemoveServerResponse)(nil),              // 196: cefas.v1.RemoveServerResponse
+	(*PlacementCatalog)(nil),                  // 197: cefas.v1.PlacementCatalog
+	(*PlanPlacementRequest)(nil),              // 198: cefas.v1.PlanPlacementRequest
+	(*PlacementPlanStep)(nil),                 // 199: cefas.v1.PlacementPlanStep
+	(*PlacementPlan)(nil),                     // 200: cefas.v1.PlacementPlan
+	(*PlanPlacementResponse)(nil),             // 201: cefas.v1.PlanPlacementResponse
+	(*ApplyPlacementRequest)(nil),             // 202: cefas.v1.ApplyPlacementRequest
+	(*PlacementApplyStep)(nil),                // 203: cefas.v1.PlacementApplyStep
+	(*PlacementApplyResult)(nil),              // 204: cefas.v1.PlacementApplyResult
+	(*ApplyPlacementResponse)(nil),            // 205: cefas.v1.ApplyPlacementResponse
+	(*FinalizeSplitRequest)(nil),              // 206: cefas.v1.FinalizeSplitRequest
+	(*FinalizeSplitResult)(nil),               // 207: cefas.v1.FinalizeSplitResult
+	(*FinalizeSplitResponse)(nil),             // 208: cefas.v1.FinalizeSplitResponse
+	(*FinalizeRangeMoveRequest)(nil),          // 209: cefas.v1.FinalizeRangeMoveRequest
+	(*FinalizeRangeMoveResult)(nil),           // 210: cefas.v1.FinalizeRangeMoveResult
+	(*FinalizeRangeMoveResponse)(nil),         // 211: cefas.v1.FinalizeRangeMoveResponse
+	(*RerankCandidate)(nil),                   // 212: cefas.v1.RerankCandidate
+	(*RerankRequest)(nil),                     // 213: cefas.v1.RerankRequest
+	(*RerankResponse)(nil),                    // 214: cefas.v1.RerankResponse
+	(*PipelineStageTiming)(nil),               // 215: cefas.v1.PipelineStageTiming
+	(*RecommendRequest)(nil),                  // 216: cefas.v1.RecommendRequest
+	(*RecommendRow)(nil),                      // 217: cefas.v1.RecommendRow
+	(*RecommendResponse)(nil),                 // 218: cefas.v1.RecommendResponse
+	(*NBAAction)(nil),                         // 219: cefas.v1.NBAAction
+	(*NextBestActionRequest)(nil),             // 220: cefas.v1.NextBestActionRequest
+	(*NextBestActionResponse)(nil),            // 221: cefas.v1.NextBestActionResponse
+	(*RecordRewardRequest)(nil),               // 222: cefas.v1.RecordRewardRequest
+	(*RecordRewardResponse)(nil),              // 223: cefas.v1.RecordRewardResponse
+	(*DecisionRecord)(nil),                    // 224: cefas.v1.DecisionRecord
+	(*GetDecisionRequest)(nil),                // 225: cefas.v1.GetDecisionRequest
+	(*GetDecisionResponse)(nil),               // 226: cefas.v1.GetDecisionResponse
+	(*BanditArmSpec)(nil),                     // 227: cefas.v1.BanditArmSpec
+	(*BanditCreateRequest)(nil),               // 228: cefas.v1.BanditCreateRequest
+	(*BanditCreateResponse)(nil),              // 229: cefas.v1.BanditCreateResponse
+	(*BanditSampleRequest)(nil),               // 230: cefas.v1.BanditSampleRequest
+	(*BanditSampleResponse)(nil),              // 231: cefas.v1.BanditSampleResponse
+	(*BanditRewardRequest)(nil),               // 232: cefas.v1.BanditRewardRequest
+	(*BanditRewardResponse)(nil),              // 233: cefas.v1.BanditRewardResponse
+	(*BanditDescribeRequest)(nil),             // 234: cefas.v1.BanditDescribeRequest
+	(*BanditArmStats)(nil),                    // 235: cefas.v1.BanditArmStats
+	(*BanditDescribeResponse)(nil),            // 236: cefas.v1.BanditDescribeResponse
+	(*AtomicAction)(nil),                      // 237: cefas.v1.AtomicAction
+	(*AtomicUpdateRequest)(nil),               // 238: cefas.v1.AtomicUpdateRequest
+	(*AtomicUpdateResponse)(nil),              // 239: cefas.v1.AtomicUpdateResponse
+	(*TextIndexDescriptor)(nil),               // 240: cefas.v1.TextIndexDescriptor
+	(*IndexProjection)(nil),                   // 241: cefas.v1.IndexProjection
+	(*LSIDescriptor)(nil),                     // 242: cefas.v1.LSIDescriptor
+	(*ReadPartRequest)(nil),                   // 243: cefas.v1.ReadPartRequest
+	(*ReadPartResponse)(nil),                  // 244: cefas.v1.ReadPartResponse
+	(*PartRow)(nil),                           // 245: cefas.v1.PartRow
+	(*ChangePartRequest)(nil),                 // 246: cefas.v1.ChangePartRequest
+	(*ChangePartResponse)(nil),                // 247: cefas.v1.ChangePartResponse
+	nil,                                       // 248: cefas.v1.QueryIndexRequest.BindsEntry
+	nil,                                       // 249: cefas.v1.AtomicUpdateMVRequest.KeyEntry
+	nil,                                       // 250: cefas.v1.IndexCandidate.KeyEntry
+	nil,                                       // 251: cefas.v1.CohortCreateRequest.BindsEntry
+	nil,                                       // 252: cefas.v1.CohortEstimateRequest.BindsEntry
+	nil,                                       // 253: cefas.v1.AggregateRow.GroupKeyEntry
+	nil,                                       // 254: cefas.v1.AggregateRow.CountsEntry
+	nil,                                       // 255: cefas.v1.Map.ValuesEntry
+	nil,                                       // 256: cefas.v1.Item.AttributesEntry
+	nil,                                       // 257: cefas.v1.StreamRecordData.KeysEntry
+	nil,                                       // 258: cefas.v1.StreamRecordData.NewImageEntry
+	nil,                                       // 259: cefas.v1.StreamRecordData.OldImageEntry
+	nil,                                       // 260: cefas.v1.PutItemRequest.ItemEntry
+	nil,                                       // 261: cefas.v1.PutItemRequest.BindsEntry
+	nil,                                       // 262: cefas.v1.GetItemRequest.KeyEntry
+	nil,                                       // 263: cefas.v1.GetItemResponse.ItemEntry
+	nil,                                       // 264: cefas.v1.DeleteItemRequest.KeyEntry
+	nil,                                       // 265: cefas.v1.DeleteItemRequest.BindsEntry
+	nil,                                       // 266: cefas.v1.UpdateItemRequest.KeyEntry
+	nil,                                       // 267: cefas.v1.UpdateItemRequest.ExpressionAttributeNamesEntry
+	nil,                                       // 268: cefas.v1.UpdateItemRequest.ExpressionAttributeValuesEntry
+	nil,                                       // 269: cefas.v1.UpdateItemResponse.AttributesEntry
+	nil,                                       // 270: cefas.v1.BatchWriteOp.ItemEntry
+	nil,                                       // 271: cefas.v1.BatchWriteOp.KeyEntry
+	nil,                                       // 272: cefas.v1.KeyMap.AttributesEntry
+	(*TransactWriteOp_Put)(nil),               // 273: cefas.v1.TransactWriteOp.Put
+	(*TransactWriteOp_Delete)(nil),            // 274: cefas.v1.TransactWriteOp.Delete
+	(*TransactWriteOp_ConditionCheck)(nil),    // 275: cefas.v1.TransactWriteOp.ConditionCheck
+	nil,                                       // 276: cefas.v1.TransactWriteOp.BindsEntry
+	nil,                                       // 277: cefas.v1.TransactWriteOp.Put.ItemEntry
+	nil,                                       // 278: cefas.v1.TransactWriteOp.Delete.KeyEntry
+	nil,                                       // 279: cefas.v1.TransactWriteOp.ConditionCheck.KeyEntry
+	nil,                                       // 280: cefas.v1.TransactGet.KeyEntry
+	nil,                                       // 281: cefas.v1.ScanRequest.BindsEntry
+	nil,                                       // 282: cefas.v1.NBAAction.ContextEntry
+	nil,                                       // 283: cefas.v1.NextBestActionRequest.ContextEntry
+	nil,                                       // 284: cefas.v1.RecordRewardRequest.ContextEntry
+	nil,                                       // 285: cefas.v1.DecisionRecord.ContextEntry
+	nil,                                       // 286: cefas.v1.BanditSampleRequest.ContextEntry
+	nil,                                       // 287: cefas.v1.BanditRewardRequest.ContextEntry
+	nil,                                       // 288: cefas.v1.AtomicUpdateRequest.KeyEntry
+	nil,                                       // 289: cefas.v1.AtomicUpdateRequest.BindsEntry
+	nil,                                       // 290: cefas.v1.AtomicUpdateResponse.ItemEntry
 }
 var file_cefas_proto_depIdxs = []int32{
-	7,   // 0: cefas.v1.CreateGlobalIndexRequest.descriptor:type_name -> cefas.v1.GlobalIndexDescriptor
-	7,   // 1: cefas.v1.CreateGlobalIndexResponse.descriptor:type_name -> cefas.v1.GlobalIndexDescriptor
-	7,   // 2: cefas.v1.DescribeGlobalIndexResponse.descriptor:type_name -> cefas.v1.GlobalIndexDescriptor
-	7,   // 3: cefas.v1.ListGlobalIndexesResponse.indexes:type_name -> cefas.v1.GlobalIndexDescriptor
-	7,   // 4: cefas.v1.PauseGlobalIndexResponse.descriptor:type_name -> cefas.v1.GlobalIndexDescriptor
-	7,   // 5: cefas.v1.ResumeGlobalIndexResponse.descriptor:type_name -> cefas.v1.GlobalIndexDescriptor
-	22,  // 6: cefas.v1.CreateServiceLevelRequest.descriptor:type_name -> cefas.v1.ServiceLevelDescriptor
-	22,  // 7: cefas.v1.CreateServiceLevelResponse.descriptor:type_name -> cefas.v1.ServiceLevelDescriptor
-	22,  // 8: cefas.v1.AlterServiceLevelRequest.descriptor:type_name -> cefas.v1.ServiceLevelDescriptor
-	22,  // 9: cefas.v1.AlterServiceLevelResponse.descriptor:type_name -> cefas.v1.ServiceLevelDescriptor
-	22,  // 10: cefas.v1.ListServiceLevelsResponse.service_levels:type_name -> cefas.v1.ServiceLevelDescriptor
-	22,  // 11: cefas.v1.PauseServiceLevelResponse.descriptor:type_name -> cefas.v1.ServiceLevelDescriptor
-	22,  // 12: cefas.v1.ResumeServiceLevelResponse.descriptor:type_name -> cefas.v1.ServiceLevelDescriptor
-	242, // 13: cefas.v1.QueryIndexRequest.binds:type_name -> cefas.v1.QueryIndexRequest.BindsEntry
-	166, // 14: cefas.v1.BatchWriteMVRequest.ops:type_name -> cefas.v1.BatchWriteOp
-	243, // 15: cefas.v1.AtomicUpdateMVRequest.key:type_name -> cefas.v1.AtomicUpdateMVRequest.KeyEntry
-	236, // 16: cefas.v1.AtomicUpdateMVRequest.actions:type_name -> cefas.v1.AtomicAction
-	166, // 17: cefas.v1.BatchWriteGIRequest.ops:type_name -> cefas.v1.BatchWriteOp
-	244, // 18: cefas.v1.IndexCandidate.key:type_name -> cefas.v1.IndexCandidate.KeyEntry
-	122, // 19: cefas.v1.MaterializedViewDescriptor.key_schema:type_name -> cefas.v1.KeySchema
-	46,  // 20: cefas.v1.MaterializedViewDescriptor.refresh_policy:type_name -> cefas.v1.RefreshPolicy
-	45,  // 21: cefas.v1.MaterializedViewDescriptor.aggregations:type_name -> cefas.v1.MaterializedViewAggregation
+	8,   // 0: cefas.v1.CreateGlobalIndexRequest.descriptor:type_name -> cefas.v1.GlobalIndexDescriptor
+	8,   // 1: cefas.v1.CreateGlobalIndexResponse.descriptor:type_name -> cefas.v1.GlobalIndexDescriptor
+	8,   // 2: cefas.v1.DescribeGlobalIndexResponse.descriptor:type_name -> cefas.v1.GlobalIndexDescriptor
+	8,   // 3: cefas.v1.ListGlobalIndexesResponse.indexes:type_name -> cefas.v1.GlobalIndexDescriptor
+	8,   // 4: cefas.v1.PauseGlobalIndexResponse.descriptor:type_name -> cefas.v1.GlobalIndexDescriptor
+	8,   // 5: cefas.v1.ResumeGlobalIndexResponse.descriptor:type_name -> cefas.v1.GlobalIndexDescriptor
+	23,  // 6: cefas.v1.CreateServiceLevelRequest.descriptor:type_name -> cefas.v1.ServiceLevelDescriptor
+	23,  // 7: cefas.v1.CreateServiceLevelResponse.descriptor:type_name -> cefas.v1.ServiceLevelDescriptor
+	23,  // 8: cefas.v1.AlterServiceLevelRequest.descriptor:type_name -> cefas.v1.ServiceLevelDescriptor
+	23,  // 9: cefas.v1.AlterServiceLevelResponse.descriptor:type_name -> cefas.v1.ServiceLevelDescriptor
+	23,  // 10: cefas.v1.ListServiceLevelsResponse.service_levels:type_name -> cefas.v1.ServiceLevelDescriptor
+	23,  // 11: cefas.v1.PauseServiceLevelResponse.descriptor:type_name -> cefas.v1.ServiceLevelDescriptor
+	23,  // 12: cefas.v1.ResumeServiceLevelResponse.descriptor:type_name -> cefas.v1.ServiceLevelDescriptor
+	248, // 13: cefas.v1.QueryIndexRequest.binds:type_name -> cefas.v1.QueryIndexRequest.BindsEntry
+	167, // 14: cefas.v1.BatchWriteMVRequest.ops:type_name -> cefas.v1.BatchWriteOp
+	249, // 15: cefas.v1.AtomicUpdateMVRequest.key:type_name -> cefas.v1.AtomicUpdateMVRequest.KeyEntry
+	237, // 16: cefas.v1.AtomicUpdateMVRequest.actions:type_name -> cefas.v1.AtomicAction
+	167, // 17: cefas.v1.BatchWriteGIRequest.ops:type_name -> cefas.v1.BatchWriteOp
+	250, // 18: cefas.v1.IndexCandidate.key:type_name -> cefas.v1.IndexCandidate.KeyEntry
+	123, // 19: cefas.v1.MaterializedViewDescriptor.key_schema:type_name -> cefas.v1.KeySchema
+	47,  // 20: cefas.v1.MaterializedViewDescriptor.refresh_policy:type_name -> cefas.v1.RefreshPolicy
+	46,  // 21: cefas.v1.MaterializedViewDescriptor.aggregations:type_name -> cefas.v1.MaterializedViewAggregation
 	3,   // 22: cefas.v1.MaterializedViewAggregation.function:type_name -> cefas.v1.MaterializedViewAggregation.Function
 	4,   // 23: cefas.v1.RefreshPolicy.mode:type_name -> cefas.v1.RefreshPolicy.Mode
-	44,  // 24: cefas.v1.CreateMaterializedViewRequest.descriptor:type_name -> cefas.v1.MaterializedViewDescriptor
-	44,  // 25: cefas.v1.CreateMaterializedViewResponse.descriptor:type_name -> cefas.v1.MaterializedViewDescriptor
-	44,  // 26: cefas.v1.DescribeMaterializedViewResponse.descriptor:type_name -> cefas.v1.MaterializedViewDescriptor
-	44,  // 27: cefas.v1.ListMaterializedViewsResponse.views:type_name -> cefas.v1.MaterializedViewDescriptor
+	45,  // 24: cefas.v1.CreateMaterializedViewRequest.descriptor:type_name -> cefas.v1.MaterializedViewDescriptor
+	45,  // 25: cefas.v1.CreateMaterializedViewResponse.descriptor:type_name -> cefas.v1.MaterializedViewDescriptor
+	45,  // 26: cefas.v1.DescribeMaterializedViewResponse.descriptor:type_name -> cefas.v1.MaterializedViewDescriptor
+	45,  // 27: cefas.v1.ListMaterializedViewsResponse.views:type_name -> cefas.v1.MaterializedViewDescriptor
 	5,   // 28: cefas.v1.ChangeEvent.op:type_name -> cefas.v1.ChangeEvent.Op
-	65,  // 29: cefas.v1.ListSnapshotsResponse.snapshots:type_name -> cefas.v1.SnapshotMetadata
-	67,  // 30: cefas.v1.CompactResponse.results:type_name -> cefas.v1.CompactResult
-	70,  // 31: cefas.v1.BackupDescriptor.table_stats:type_name -> cefas.v1.BackupTableStats
-	71,  // 32: cefas.v1.BackupDescriptor.shard_coverage:type_name -> cefas.v1.BackupShardCoverage
-	70,  // 33: cefas.v1.BackupShardCoverage.table_stats:type_name -> cefas.v1.BackupTableStats
-	69,  // 34: cefas.v1.CreateBackupResponse.backup:type_name -> cefas.v1.BackupDescriptor
-	69,  // 35: cefas.v1.ListBackupsResponse.backups:type_name -> cefas.v1.BackupDescriptor
-	77,  // 36: cefas.v1.DeleteBackupResponse.result:type_name -> cefas.v1.BackupDeletionResult
-	69,  // 37: cefas.v1.BackupRetentionCandidate.backup:type_name -> cefas.v1.BackupDescriptor
-	80,  // 38: cefas.v1.ApplyBackupRetentionResponse.would_delete:type_name -> cefas.v1.BackupRetentionCandidate
-	77,  // 39: cefas.v1.ApplyBackupRetentionResponse.deleted:type_name -> cefas.v1.BackupDeletionResult
-	70,  // 40: cefas.v1.RestoreTableFromBackupResponse.source_table_stats:type_name -> cefas.v1.BackupTableStats
-	84,  // 41: cefas.v1.ListPluginsResponse.plugins:type_name -> cefas.v1.PluginDescriptor
-	84,  // 42: cefas.v1.DescribePluginResponse.plugin:type_name -> cefas.v1.PluginDescriptor
-	122, // 43: cefas.v1.PluginIndexDescriptor.key_schema:type_name -> cefas.v1.KeySchema
-	89,  // 44: cefas.v1.CreateIndexRequest.descriptor:type_name -> cefas.v1.PluginIndexDescriptor
-	89,  // 45: cefas.v1.CreateIndexResponse.descriptor:type_name -> cefas.v1.PluginIndexDescriptor
-	89,  // 46: cefas.v1.DescribeIndexResponse.descriptor:type_name -> cefas.v1.PluginIndexDescriptor
-	115, // 47: cefas.v1.TopKRequest.target:type_name -> cefas.v1.AttributeValue
-	121, // 48: cefas.v1.TopKRow.item:type_name -> cefas.v1.Item
-	99,  // 49: cefas.v1.TopKResponse.rows:type_name -> cefas.v1.TopKRow
-	245, // 50: cefas.v1.CohortCreateRequest.binds:type_name -> cefas.v1.CohortCreateRequest.BindsEntry
-	246, // 51: cefas.v1.CohortEstimateRequest.binds:type_name -> cefas.v1.CohortEstimateRequest.BindsEntry
-	247, // 52: cefas.v1.AggregateRow.group_key:type_name -> cefas.v1.AggregateRow.GroupKeyEntry
-	248, // 53: cefas.v1.AggregateRow.counts:type_name -> cefas.v1.AggregateRow.CountsEntry
-	111, // 54: cefas.v1.AggregateResponse.rows:type_name -> cefas.v1.AggregateRow
-	121, // 55: cefas.v1.SqlResponse.rows:type_name -> cefas.v1.Item
-	116, // 56: cefas.v1.AttributeValue.ss:type_name -> cefas.v1.StringSet
-	116, // 57: cefas.v1.AttributeValue.ns:type_name -> cefas.v1.StringSet
-	117, // 58: cefas.v1.AttributeValue.bs:type_name -> cefas.v1.BinarySet
-	118, // 59: cefas.v1.AttributeValue.l:type_name -> cefas.v1.List
-	119, // 60: cefas.v1.AttributeValue.m:type_name -> cefas.v1.Map
-	120, // 61: cefas.v1.AttributeValue.v:type_name -> cefas.v1.Vector
-	115, // 62: cefas.v1.List.values:type_name -> cefas.v1.AttributeValue
-	249, // 63: cefas.v1.Map.values:type_name -> cefas.v1.Map.ValuesEntry
-	250, // 64: cefas.v1.Item.attributes:type_name -> cefas.v1.Item.AttributesEntry
-	122, // 65: cefas.v1.GSIDescriptor.key_schema:type_name -> cefas.v1.KeySchema
-	240, // 66: cefas.v1.GSIDescriptor.projection:type_name -> cefas.v1.IndexProjection
-	124, // 67: cefas.v1.SpatialIndexDescriptor.ranges:type_name -> cefas.v1.NumRange
-	122, // 68: cefas.v1.TableDescriptor.key_schema:type_name -> cefas.v1.KeySchema
-	123, // 69: cefas.v1.TableDescriptor.gsis:type_name -> cefas.v1.GSIDescriptor
-	125, // 70: cefas.v1.TableDescriptor.spatial_indexes:type_name -> cefas.v1.SpatialIndexDescriptor
-	126, // 71: cefas.v1.TableDescriptor.attribute_definitions:type_name -> cefas.v1.AttributeDefinition
-	127, // 72: cefas.v1.TableDescriptor.stream_specification:type_name -> cefas.v1.StreamSpecification
-	239, // 73: cefas.v1.TableDescriptor.text_indexes:type_name -> cefas.v1.TextIndexDescriptor
-	241, // 74: cefas.v1.TableDescriptor.lsis:type_name -> cefas.v1.LSIDescriptor
-	128, // 75: cefas.v1.CreateTableRequest.descriptor:type_name -> cefas.v1.TableDescriptor
-	128, // 76: cefas.v1.CreateTableResponse.descriptor:type_name -> cefas.v1.TableDescriptor
-	128, // 77: cefas.v1.DescribeTableResponse.descriptor:type_name -> cefas.v1.TableDescriptor
-	128, // 78: cefas.v1.ListTablesResponse.tables:type_name -> cefas.v1.TableDescriptor
-	138, // 79: cefas.v1.ListStreamsResponse.streams:type_name -> cefas.v1.StreamSummary
-	141, // 80: cefas.v1.StreamShard.sequence_number_range:type_name -> cefas.v1.SequenceNumberRange
-	122, // 81: cefas.v1.StreamDescription.key_schema:type_name -> cefas.v1.KeySchema
-	142, // 82: cefas.v1.StreamDescription.shards:type_name -> cefas.v1.StreamShard
-	143, // 83: cefas.v1.DescribeStreamResponse.stream_description:type_name -> cefas.v1.StreamDescription
-	251, // 84: cefas.v1.StreamRecordData.keys:type_name -> cefas.v1.StreamRecordData.KeysEntry
-	252, // 85: cefas.v1.StreamRecordData.new_image:type_name -> cefas.v1.StreamRecordData.NewImageEntry
-	253, // 86: cefas.v1.StreamRecordData.old_image:type_name -> cefas.v1.StreamRecordData.OldImageEntry
-	148, // 87: cefas.v1.StreamRecordEntry.dynamodb:type_name -> cefas.v1.StreamRecordData
-	149, // 88: cefas.v1.GetRecordsResponse.records:type_name -> cefas.v1.StreamRecordEntry
-	127, // 89: cefas.v1.UpdateStreamSpecificationRequest.stream_specification:type_name -> cefas.v1.StreamSpecification
-	127, // 90: cefas.v1.UpdateStreamSpecificationResponse.stream_specification:type_name -> cefas.v1.StreamSpecification
-	153, // 91: cefas.v1.UpdateTimeToLiveRequest.time_to_live_specification:type_name -> cefas.v1.TimeToLiveSpecification
-	153, // 92: cefas.v1.UpdateTimeToLiveResponse.time_to_live_specification:type_name -> cefas.v1.TimeToLiveSpecification
-	254, // 93: cefas.v1.PutItemRequest.item:type_name -> cefas.v1.PutItemRequest.ItemEntry
-	255, // 94: cefas.v1.PutItemRequest.binds:type_name -> cefas.v1.PutItemRequest.BindsEntry
-	256, // 95: cefas.v1.GetItemRequest.key:type_name -> cefas.v1.GetItemRequest.KeyEntry
+	66,  // 29: cefas.v1.ListSnapshotsResponse.snapshots:type_name -> cefas.v1.SnapshotMetadata
+	68,  // 30: cefas.v1.CompactResponse.results:type_name -> cefas.v1.CompactResult
+	71,  // 31: cefas.v1.BackupDescriptor.table_stats:type_name -> cefas.v1.BackupTableStats
+	72,  // 32: cefas.v1.BackupDescriptor.shard_coverage:type_name -> cefas.v1.BackupShardCoverage
+	71,  // 33: cefas.v1.BackupShardCoverage.table_stats:type_name -> cefas.v1.BackupTableStats
+	70,  // 34: cefas.v1.CreateBackupResponse.backup:type_name -> cefas.v1.BackupDescriptor
+	70,  // 35: cefas.v1.ListBackupsResponse.backups:type_name -> cefas.v1.BackupDescriptor
+	78,  // 36: cefas.v1.DeleteBackupResponse.result:type_name -> cefas.v1.BackupDeletionResult
+	70,  // 37: cefas.v1.BackupRetentionCandidate.backup:type_name -> cefas.v1.BackupDescriptor
+	81,  // 38: cefas.v1.ApplyBackupRetentionResponse.would_delete:type_name -> cefas.v1.BackupRetentionCandidate
+	78,  // 39: cefas.v1.ApplyBackupRetentionResponse.deleted:type_name -> cefas.v1.BackupDeletionResult
+	71,  // 40: cefas.v1.RestoreTableFromBackupResponse.source_table_stats:type_name -> cefas.v1.BackupTableStats
+	85,  // 41: cefas.v1.ListPluginsResponse.plugins:type_name -> cefas.v1.PluginDescriptor
+	85,  // 42: cefas.v1.DescribePluginResponse.plugin:type_name -> cefas.v1.PluginDescriptor
+	123, // 43: cefas.v1.PluginIndexDescriptor.key_schema:type_name -> cefas.v1.KeySchema
+	90,  // 44: cefas.v1.CreateIndexRequest.descriptor:type_name -> cefas.v1.PluginIndexDescriptor
+	90,  // 45: cefas.v1.CreateIndexResponse.descriptor:type_name -> cefas.v1.PluginIndexDescriptor
+	90,  // 46: cefas.v1.DescribeIndexResponse.descriptor:type_name -> cefas.v1.PluginIndexDescriptor
+	116, // 47: cefas.v1.TopKRequest.target:type_name -> cefas.v1.AttributeValue
+	122, // 48: cefas.v1.TopKRow.item:type_name -> cefas.v1.Item
+	100, // 49: cefas.v1.TopKResponse.rows:type_name -> cefas.v1.TopKRow
+	251, // 50: cefas.v1.CohortCreateRequest.binds:type_name -> cefas.v1.CohortCreateRequest.BindsEntry
+	252, // 51: cefas.v1.CohortEstimateRequest.binds:type_name -> cefas.v1.CohortEstimateRequest.BindsEntry
+	253, // 52: cefas.v1.AggregateRow.group_key:type_name -> cefas.v1.AggregateRow.GroupKeyEntry
+	254, // 53: cefas.v1.AggregateRow.counts:type_name -> cefas.v1.AggregateRow.CountsEntry
+	112, // 54: cefas.v1.AggregateResponse.rows:type_name -> cefas.v1.AggregateRow
+	122, // 55: cefas.v1.SqlResponse.rows:type_name -> cefas.v1.Item
+	117, // 56: cefas.v1.AttributeValue.ss:type_name -> cefas.v1.StringSet
+	117, // 57: cefas.v1.AttributeValue.ns:type_name -> cefas.v1.StringSet
+	118, // 58: cefas.v1.AttributeValue.bs:type_name -> cefas.v1.BinarySet
+	119, // 59: cefas.v1.AttributeValue.l:type_name -> cefas.v1.List
+	120, // 60: cefas.v1.AttributeValue.m:type_name -> cefas.v1.Map
+	121, // 61: cefas.v1.AttributeValue.v:type_name -> cefas.v1.Vector
+	116, // 62: cefas.v1.List.values:type_name -> cefas.v1.AttributeValue
+	255, // 63: cefas.v1.Map.values:type_name -> cefas.v1.Map.ValuesEntry
+	256, // 64: cefas.v1.Item.attributes:type_name -> cefas.v1.Item.AttributesEntry
+	123, // 65: cefas.v1.GSIDescriptor.key_schema:type_name -> cefas.v1.KeySchema
+	241, // 66: cefas.v1.GSIDescriptor.projection:type_name -> cefas.v1.IndexProjection
+	125, // 67: cefas.v1.SpatialIndexDescriptor.ranges:type_name -> cefas.v1.NumRange
+	123, // 68: cefas.v1.TableDescriptor.key_schema:type_name -> cefas.v1.KeySchema
+	124, // 69: cefas.v1.TableDescriptor.gsis:type_name -> cefas.v1.GSIDescriptor
+	126, // 70: cefas.v1.TableDescriptor.spatial_indexes:type_name -> cefas.v1.SpatialIndexDescriptor
+	127, // 71: cefas.v1.TableDescriptor.attribute_definitions:type_name -> cefas.v1.AttributeDefinition
+	128, // 72: cefas.v1.TableDescriptor.stream_specification:type_name -> cefas.v1.StreamSpecification
+	240, // 73: cefas.v1.TableDescriptor.text_indexes:type_name -> cefas.v1.TextIndexDescriptor
+	242, // 74: cefas.v1.TableDescriptor.lsis:type_name -> cefas.v1.LSIDescriptor
+	129, // 75: cefas.v1.CreateTableRequest.descriptor:type_name -> cefas.v1.TableDescriptor
+	129, // 76: cefas.v1.CreateTableResponse.descriptor:type_name -> cefas.v1.TableDescriptor
+	129, // 77: cefas.v1.DescribeTableResponse.descriptor:type_name -> cefas.v1.TableDescriptor
+	129, // 78: cefas.v1.ListTablesResponse.tables:type_name -> cefas.v1.TableDescriptor
+	139, // 79: cefas.v1.ListStreamsResponse.streams:type_name -> cefas.v1.StreamSummary
+	142, // 80: cefas.v1.StreamShard.sequence_number_range:type_name -> cefas.v1.SequenceNumberRange
+	123, // 81: cefas.v1.StreamDescription.key_schema:type_name -> cefas.v1.KeySchema
+	143, // 82: cefas.v1.StreamDescription.shards:type_name -> cefas.v1.StreamShard
+	144, // 83: cefas.v1.DescribeStreamResponse.stream_description:type_name -> cefas.v1.StreamDescription
+	257, // 84: cefas.v1.StreamRecordData.keys:type_name -> cefas.v1.StreamRecordData.KeysEntry
+	258, // 85: cefas.v1.StreamRecordData.new_image:type_name -> cefas.v1.StreamRecordData.NewImageEntry
+	259, // 86: cefas.v1.StreamRecordData.old_image:type_name -> cefas.v1.StreamRecordData.OldImageEntry
+	149, // 87: cefas.v1.StreamRecordEntry.dynamodb:type_name -> cefas.v1.StreamRecordData
+	150, // 88: cefas.v1.GetRecordsResponse.records:type_name -> cefas.v1.StreamRecordEntry
+	128, // 89: cefas.v1.UpdateStreamSpecificationRequest.stream_specification:type_name -> cefas.v1.StreamSpecification
+	128, // 90: cefas.v1.UpdateStreamSpecificationResponse.stream_specification:type_name -> cefas.v1.StreamSpecification
+	154, // 91: cefas.v1.UpdateTimeToLiveRequest.time_to_live_specification:type_name -> cefas.v1.TimeToLiveSpecification
+	154, // 92: cefas.v1.UpdateTimeToLiveResponse.time_to_live_specification:type_name -> cefas.v1.TimeToLiveSpecification
+	260, // 93: cefas.v1.PutItemRequest.item:type_name -> cefas.v1.PutItemRequest.ItemEntry
+	261, // 94: cefas.v1.PutItemRequest.binds:type_name -> cefas.v1.PutItemRequest.BindsEntry
+	262, // 95: cefas.v1.GetItemRequest.key:type_name -> cefas.v1.GetItemRequest.KeyEntry
 	0,   // 96: cefas.v1.GetItemRequest.consistency:type_name -> cefas.v1.Consistency
-	257, // 97: cefas.v1.GetItemResponse.item:type_name -> cefas.v1.GetItemResponse.ItemEntry
-	258, // 98: cefas.v1.DeleteItemRequest.key:type_name -> cefas.v1.DeleteItemRequest.KeyEntry
-	259, // 99: cefas.v1.DeleteItemRequest.binds:type_name -> cefas.v1.DeleteItemRequest.BindsEntry
-	260, // 100: cefas.v1.UpdateItemRequest.key:type_name -> cefas.v1.UpdateItemRequest.KeyEntry
-	261, // 101: cefas.v1.UpdateItemRequest.expression_attribute_names:type_name -> cefas.v1.UpdateItemRequest.ExpressionAttributeNamesEntry
-	262, // 102: cefas.v1.UpdateItemRequest.expression_attribute_values:type_name -> cefas.v1.UpdateItemRequest.ExpressionAttributeValuesEntry
+	263, // 97: cefas.v1.GetItemResponse.item:type_name -> cefas.v1.GetItemResponse.ItemEntry
+	264, // 98: cefas.v1.DeleteItemRequest.key:type_name -> cefas.v1.DeleteItemRequest.KeyEntry
+	265, // 99: cefas.v1.DeleteItemRequest.binds:type_name -> cefas.v1.DeleteItemRequest.BindsEntry
+	266, // 100: cefas.v1.UpdateItemRequest.key:type_name -> cefas.v1.UpdateItemRequest.KeyEntry
+	267, // 101: cefas.v1.UpdateItemRequest.expression_attribute_names:type_name -> cefas.v1.UpdateItemRequest.ExpressionAttributeNamesEntry
+	268, // 102: cefas.v1.UpdateItemRequest.expression_attribute_values:type_name -> cefas.v1.UpdateItemRequest.ExpressionAttributeValuesEntry
 	1,   // 103: cefas.v1.UpdateItemRequest.return_values:type_name -> cefas.v1.ReturnValues
-	263, // 104: cefas.v1.UpdateItemResponse.attributes:type_name -> cefas.v1.UpdateItemResponse.AttributesEntry
+	269, // 104: cefas.v1.UpdateItemResponse.attributes:type_name -> cefas.v1.UpdateItemResponse.AttributesEntry
 	6,   // 105: cefas.v1.BatchWriteOp.kind:type_name -> cefas.v1.BatchWriteOp.Kind
-	264, // 106: cefas.v1.BatchWriteOp.item:type_name -> cefas.v1.BatchWriteOp.ItemEntry
-	265, // 107: cefas.v1.BatchWriteOp.key:type_name -> cefas.v1.BatchWriteOp.KeyEntry
-	166, // 108: cefas.v1.BatchWriteItemRequest.ops:type_name -> cefas.v1.BatchWriteOp
-	170, // 109: cefas.v1.BatchGetItemRequest.keys:type_name -> cefas.v1.KeyMap
-	266, // 110: cefas.v1.KeyMap.attributes:type_name -> cefas.v1.KeyMap.AttributesEntry
-	121, // 111: cefas.v1.BatchGetItemResponse.items:type_name -> cefas.v1.Item
-	267, // 112: cefas.v1.TransactWriteOp.put:type_name -> cefas.v1.TransactWriteOp.Put
-	268, // 113: cefas.v1.TransactWriteOp.delete:type_name -> cefas.v1.TransactWriteOp.Delete
-	269, // 114: cefas.v1.TransactWriteOp.condition_check:type_name -> cefas.v1.TransactWriteOp.ConditionCheck
-	270, // 115: cefas.v1.TransactWriteOp.binds:type_name -> cefas.v1.TransactWriteOp.BindsEntry
-	172, // 116: cefas.v1.TransactWriteItemsRequest.ops:type_name -> cefas.v1.TransactWriteOp
-	274, // 117: cefas.v1.TransactGet.key:type_name -> cefas.v1.TransactGet.KeyEntry
-	175, // 118: cefas.v1.TransactGetItemsRequest.items:type_name -> cefas.v1.TransactGet
-	121, // 119: cefas.v1.TransactGetItemsResponse.items:type_name -> cefas.v1.Item
-	115, // 120: cefas.v1.QueryRequest.pk_value:type_name -> cefas.v1.AttributeValue
-	115, // 121: cefas.v1.QueryRequest.sk_low:type_name -> cefas.v1.AttributeValue
-	115, // 122: cefas.v1.QueryRequest.sk_high:type_name -> cefas.v1.AttributeValue
+	270, // 106: cefas.v1.BatchWriteOp.item:type_name -> cefas.v1.BatchWriteOp.ItemEntry
+	271, // 107: cefas.v1.BatchWriteOp.key:type_name -> cefas.v1.BatchWriteOp.KeyEntry
+	167, // 108: cefas.v1.BatchWriteItemRequest.ops:type_name -> cefas.v1.BatchWriteOp
+	171, // 109: cefas.v1.BatchGetItemRequest.keys:type_name -> cefas.v1.KeyMap
+	272, // 110: cefas.v1.KeyMap.attributes:type_name -> cefas.v1.KeyMap.AttributesEntry
+	122, // 111: cefas.v1.BatchGetItemResponse.items:type_name -> cefas.v1.Item
+	273, // 112: cefas.v1.TransactWriteOp.put:type_name -> cefas.v1.TransactWriteOp.Put
+	274, // 113: cefas.v1.TransactWriteOp.delete:type_name -> cefas.v1.TransactWriteOp.Delete
+	275, // 114: cefas.v1.TransactWriteOp.condition_check:type_name -> cefas.v1.TransactWriteOp.ConditionCheck
+	276, // 115: cefas.v1.TransactWriteOp.binds:type_name -> cefas.v1.TransactWriteOp.BindsEntry
+	173, // 116: cefas.v1.TransactWriteItemsRequest.ops:type_name -> cefas.v1.TransactWriteOp
+	280, // 117: cefas.v1.TransactGet.key:type_name -> cefas.v1.TransactGet.KeyEntry
+	176, // 118: cefas.v1.TransactGetItemsRequest.items:type_name -> cefas.v1.TransactGet
+	122, // 119: cefas.v1.TransactGetItemsResponse.items:type_name -> cefas.v1.Item
+	116, // 120: cefas.v1.QueryRequest.pk_value:type_name -> cefas.v1.AttributeValue
+	116, // 121: cefas.v1.QueryRequest.sk_low:type_name -> cefas.v1.AttributeValue
+	116, // 122: cefas.v1.QueryRequest.sk_high:type_name -> cefas.v1.AttributeValue
 	0,   // 123: cefas.v1.QueryRequest.consistency:type_name -> cefas.v1.Consistency
-	275, // 124: cefas.v1.ScanRequest.binds:type_name -> cefas.v1.ScanRequest.BindsEntry
+	281, // 124: cefas.v1.ScanRequest.binds:type_name -> cefas.v1.ScanRequest.BindsEntry
 	0,   // 125: cefas.v1.ScanRequest.consistency:type_name -> cefas.v1.Consistency
-	180, // 126: cefas.v1.SpatialQueryRequest.bbox:type_name -> cefas.v1.BBox
-	181, // 127: cefas.v1.SpatialQueryRequest.radius:type_name -> cefas.v1.Radius
-	182, // 128: cefas.v1.SpatialQueryRequest.z:type_name -> cefas.v1.ZBBox
-	190, // 129: cefas.v1.ClusterStatusResponse.shards:type_name -> cefas.v1.ShardPlacement
-	189, // 130: cefas.v1.ClusterStatusResponse.nodes:type_name -> cefas.v1.NodeDescriptor
-	191, // 131: cefas.v1.ClusterStatusResponse.hot_ranges:type_name -> cefas.v1.RangeHotspotSummary
-	186, // 132: cefas.v1.ClusterStatusResponse.backup_scheduler:type_name -> cefas.v1.ScheduledBackupStatus
-	81,  // 133: cefas.v1.ScheduledBackupStatus.last_retention:type_name -> cefas.v1.ApplyBackupRetentionResponse
-	188, // 134: cefas.v1.NodeDescriptor.capacity:type_name -> cefas.v1.NodeCapacity
-	187, // 135: cefas.v1.ShardPlacement.ranges:type_name -> cefas.v1.TokenRange
-	190, // 136: cefas.v1.PlacementCatalog.shards:type_name -> cefas.v1.ShardPlacement
-	189, // 137: cefas.v1.PlacementCatalog.nodes:type_name -> cefas.v1.NodeDescriptor
-	196, // 138: cefas.v1.PlacementPlan.before:type_name -> cefas.v1.PlacementCatalog
-	196, // 139: cefas.v1.PlacementPlan.after:type_name -> cefas.v1.PlacementCatalog
-	198, // 140: cefas.v1.PlacementPlan.steps:type_name -> cefas.v1.PlacementPlanStep
-	199, // 141: cefas.v1.PlanPlacementResponse.plan:type_name -> cefas.v1.PlacementPlan
-	199, // 142: cefas.v1.ApplyPlacementRequest.plan:type_name -> cefas.v1.PlacementPlan
-	202, // 143: cefas.v1.PlacementApplyResult.steps:type_name -> cefas.v1.PlacementApplyStep
-	196, // 144: cefas.v1.PlacementApplyResult.placement:type_name -> cefas.v1.PlacementCatalog
-	203, // 145: cefas.v1.ApplyPlacementResponse.result:type_name -> cefas.v1.PlacementApplyResult
-	187, // 146: cefas.v1.FinalizeSplitResult.parent_range_before:type_name -> cefas.v1.TokenRange
-	187, // 147: cefas.v1.FinalizeSplitResult.parent_range_after:type_name -> cefas.v1.TokenRange
-	187, // 148: cefas.v1.FinalizeSplitResult.child_range:type_name -> cefas.v1.TokenRange
-	196, // 149: cefas.v1.FinalizeSplitResult.placement:type_name -> cefas.v1.PlacementCatalog
-	206, // 150: cefas.v1.FinalizeSplitResponse.result:type_name -> cefas.v1.FinalizeSplitResult
-	187, // 151: cefas.v1.FinalizeRangeMoveResult.source_ranges_before:type_name -> cefas.v1.TokenRange
-	187, // 152: cefas.v1.FinalizeRangeMoveResult.source_ranges_after:type_name -> cefas.v1.TokenRange
-	187, // 153: cefas.v1.FinalizeRangeMoveResult.moved_range:type_name -> cefas.v1.TokenRange
-	196, // 154: cefas.v1.FinalizeRangeMoveResult.placement:type_name -> cefas.v1.PlacementCatalog
-	209, // 155: cefas.v1.FinalizeRangeMoveResponse.result:type_name -> cefas.v1.FinalizeRangeMoveResult
-	121, // 156: cefas.v1.RerankCandidate.item:type_name -> cefas.v1.Item
-	211, // 157: cefas.v1.RerankRequest.candidates:type_name -> cefas.v1.RerankCandidate
-	211, // 158: cefas.v1.RerankResponse.slate:type_name -> cefas.v1.RerankCandidate
-	115, // 159: cefas.v1.RecommendRequest.target:type_name -> cefas.v1.AttributeValue
-	121, // 160: cefas.v1.RecommendRow.item:type_name -> cefas.v1.Item
-	216, // 161: cefas.v1.RecommendResponse.rows:type_name -> cefas.v1.RecommendRow
-	214, // 162: cefas.v1.RecommendResponse.stages:type_name -> cefas.v1.PipelineStageTiming
-	276, // 163: cefas.v1.NBAAction.context:type_name -> cefas.v1.NBAAction.ContextEntry
-	218, // 164: cefas.v1.NextBestActionRequest.actions:type_name -> cefas.v1.NBAAction
-	277, // 165: cefas.v1.NextBestActionRequest.context:type_name -> cefas.v1.NextBestActionRequest.ContextEntry
-	214, // 166: cefas.v1.NextBestActionResponse.stages:type_name -> cefas.v1.PipelineStageTiming
-	278, // 167: cefas.v1.RecordRewardRequest.context:type_name -> cefas.v1.RecordRewardRequest.ContextEntry
-	279, // 168: cefas.v1.DecisionRecord.context:type_name -> cefas.v1.DecisionRecord.ContextEntry
-	223, // 169: cefas.v1.GetDecisionResponse.decision:type_name -> cefas.v1.DecisionRecord
-	226, // 170: cefas.v1.BanditCreateRequest.arms:type_name -> cefas.v1.BanditArmSpec
-	280, // 171: cefas.v1.BanditSampleRequest.context:type_name -> cefas.v1.BanditSampleRequest.ContextEntry
-	281, // 172: cefas.v1.BanditRewardRequest.context:type_name -> cefas.v1.BanditRewardRequest.ContextEntry
-	234, // 173: cefas.v1.BanditDescribeResponse.arms:type_name -> cefas.v1.BanditArmStats
+	181, // 126: cefas.v1.SpatialQueryRequest.bbox:type_name -> cefas.v1.BBox
+	182, // 127: cefas.v1.SpatialQueryRequest.radius:type_name -> cefas.v1.Radius
+	183, // 128: cefas.v1.SpatialQueryRequest.z:type_name -> cefas.v1.ZBBox
+	191, // 129: cefas.v1.ClusterStatusResponse.shards:type_name -> cefas.v1.ShardPlacement
+	190, // 130: cefas.v1.ClusterStatusResponse.nodes:type_name -> cefas.v1.NodeDescriptor
+	192, // 131: cefas.v1.ClusterStatusResponse.hot_ranges:type_name -> cefas.v1.RangeHotspotSummary
+	187, // 132: cefas.v1.ClusterStatusResponse.backup_scheduler:type_name -> cefas.v1.ScheduledBackupStatus
+	82,  // 133: cefas.v1.ScheduledBackupStatus.last_retention:type_name -> cefas.v1.ApplyBackupRetentionResponse
+	189, // 134: cefas.v1.NodeDescriptor.capacity:type_name -> cefas.v1.NodeCapacity
+	188, // 135: cefas.v1.ShardPlacement.ranges:type_name -> cefas.v1.TokenRange
+	191, // 136: cefas.v1.PlacementCatalog.shards:type_name -> cefas.v1.ShardPlacement
+	190, // 137: cefas.v1.PlacementCatalog.nodes:type_name -> cefas.v1.NodeDescriptor
+	197, // 138: cefas.v1.PlacementPlan.before:type_name -> cefas.v1.PlacementCatalog
+	197, // 139: cefas.v1.PlacementPlan.after:type_name -> cefas.v1.PlacementCatalog
+	199, // 140: cefas.v1.PlacementPlan.steps:type_name -> cefas.v1.PlacementPlanStep
+	200, // 141: cefas.v1.PlanPlacementResponse.plan:type_name -> cefas.v1.PlacementPlan
+	200, // 142: cefas.v1.ApplyPlacementRequest.plan:type_name -> cefas.v1.PlacementPlan
+	203, // 143: cefas.v1.PlacementApplyResult.steps:type_name -> cefas.v1.PlacementApplyStep
+	197, // 144: cefas.v1.PlacementApplyResult.placement:type_name -> cefas.v1.PlacementCatalog
+	204, // 145: cefas.v1.ApplyPlacementResponse.result:type_name -> cefas.v1.PlacementApplyResult
+	188, // 146: cefas.v1.FinalizeSplitResult.parent_range_before:type_name -> cefas.v1.TokenRange
+	188, // 147: cefas.v1.FinalizeSplitResult.parent_range_after:type_name -> cefas.v1.TokenRange
+	188, // 148: cefas.v1.FinalizeSplitResult.child_range:type_name -> cefas.v1.TokenRange
+	197, // 149: cefas.v1.FinalizeSplitResult.placement:type_name -> cefas.v1.PlacementCatalog
+	207, // 150: cefas.v1.FinalizeSplitResponse.result:type_name -> cefas.v1.FinalizeSplitResult
+	188, // 151: cefas.v1.FinalizeRangeMoveResult.source_ranges_before:type_name -> cefas.v1.TokenRange
+	188, // 152: cefas.v1.FinalizeRangeMoveResult.source_ranges_after:type_name -> cefas.v1.TokenRange
+	188, // 153: cefas.v1.FinalizeRangeMoveResult.moved_range:type_name -> cefas.v1.TokenRange
+	197, // 154: cefas.v1.FinalizeRangeMoveResult.placement:type_name -> cefas.v1.PlacementCatalog
+	210, // 155: cefas.v1.FinalizeRangeMoveResponse.result:type_name -> cefas.v1.FinalizeRangeMoveResult
+	122, // 156: cefas.v1.RerankCandidate.item:type_name -> cefas.v1.Item
+	212, // 157: cefas.v1.RerankRequest.candidates:type_name -> cefas.v1.RerankCandidate
+	212, // 158: cefas.v1.RerankResponse.slate:type_name -> cefas.v1.RerankCandidate
+	116, // 159: cefas.v1.RecommendRequest.target:type_name -> cefas.v1.AttributeValue
+	122, // 160: cefas.v1.RecommendRow.item:type_name -> cefas.v1.Item
+	217, // 161: cefas.v1.RecommendResponse.rows:type_name -> cefas.v1.RecommendRow
+	215, // 162: cefas.v1.RecommendResponse.stages:type_name -> cefas.v1.PipelineStageTiming
+	282, // 163: cefas.v1.NBAAction.context:type_name -> cefas.v1.NBAAction.ContextEntry
+	219, // 164: cefas.v1.NextBestActionRequest.actions:type_name -> cefas.v1.NBAAction
+	283, // 165: cefas.v1.NextBestActionRequest.context:type_name -> cefas.v1.NextBestActionRequest.ContextEntry
+	215, // 166: cefas.v1.NextBestActionResponse.stages:type_name -> cefas.v1.PipelineStageTiming
+	284, // 167: cefas.v1.RecordRewardRequest.context:type_name -> cefas.v1.RecordRewardRequest.ContextEntry
+	285, // 168: cefas.v1.DecisionRecord.context:type_name -> cefas.v1.DecisionRecord.ContextEntry
+	224, // 169: cefas.v1.GetDecisionResponse.decision:type_name -> cefas.v1.DecisionRecord
+	227, // 170: cefas.v1.BanditCreateRequest.arms:type_name -> cefas.v1.BanditArmSpec
+	286, // 171: cefas.v1.BanditSampleRequest.context:type_name -> cefas.v1.BanditSampleRequest.ContextEntry
+	287, // 172: cefas.v1.BanditRewardRequest.context:type_name -> cefas.v1.BanditRewardRequest.ContextEntry
+	235, // 173: cefas.v1.BanditDescribeResponse.arms:type_name -> cefas.v1.BanditArmStats
 	2,   // 174: cefas.v1.AtomicAction.kind:type_name -> cefas.v1.AtomicActionKind
-	115, // 175: cefas.v1.AtomicAction.value:type_name -> cefas.v1.AttributeValue
-	282, // 176: cefas.v1.AtomicUpdateRequest.key:type_name -> cefas.v1.AtomicUpdateRequest.KeyEntry
-	283, // 177: cefas.v1.AtomicUpdateRequest.binds:type_name -> cefas.v1.AtomicUpdateRequest.BindsEntry
-	236, // 178: cefas.v1.AtomicUpdateRequest.actions:type_name -> cefas.v1.AtomicAction
-	284, // 179: cefas.v1.AtomicUpdateResponse.item:type_name -> cefas.v1.AtomicUpdateResponse.ItemEntry
-	115, // 180: cefas.v1.AtomicUpdateResponse.returned_values:type_name -> cefas.v1.AttributeValue
-	240, // 181: cefas.v1.LSIDescriptor.projection:type_name -> cefas.v1.IndexProjection
-	115, // 182: cefas.v1.QueryIndexRequest.BindsEntry.value:type_name -> cefas.v1.AttributeValue
-	115, // 183: cefas.v1.AtomicUpdateMVRequest.KeyEntry.value:type_name -> cefas.v1.AttributeValue
-	115, // 184: cefas.v1.IndexCandidate.KeyEntry.value:type_name -> cefas.v1.AttributeValue
-	115, // 185: cefas.v1.CohortCreateRequest.BindsEntry.value:type_name -> cefas.v1.AttributeValue
-	115, // 186: cefas.v1.CohortEstimateRequest.BindsEntry.value:type_name -> cefas.v1.AttributeValue
-	115, // 187: cefas.v1.Map.ValuesEntry.value:type_name -> cefas.v1.AttributeValue
-	115, // 188: cefas.v1.Item.AttributesEntry.value:type_name -> cefas.v1.AttributeValue
-	115, // 189: cefas.v1.StreamRecordData.KeysEntry.value:type_name -> cefas.v1.AttributeValue
-	115, // 190: cefas.v1.StreamRecordData.NewImageEntry.value:type_name -> cefas.v1.AttributeValue
-	115, // 191: cefas.v1.StreamRecordData.OldImageEntry.value:type_name -> cefas.v1.AttributeValue
-	115, // 192: cefas.v1.PutItemRequest.ItemEntry.value:type_name -> cefas.v1.AttributeValue
-	115, // 193: cefas.v1.PutItemRequest.BindsEntry.value:type_name -> cefas.v1.AttributeValue
-	115, // 194: cefas.v1.GetItemRequest.KeyEntry.value:type_name -> cefas.v1.AttributeValue
-	115, // 195: cefas.v1.GetItemResponse.ItemEntry.value:type_name -> cefas.v1.AttributeValue
-	115, // 196: cefas.v1.DeleteItemRequest.KeyEntry.value:type_name -> cefas.v1.AttributeValue
-	115, // 197: cefas.v1.DeleteItemRequest.BindsEntry.value:type_name -> cefas.v1.AttributeValue
-	115, // 198: cefas.v1.UpdateItemRequest.KeyEntry.value:type_name -> cefas.v1.AttributeValue
-	115, // 199: cefas.v1.UpdateItemRequest.ExpressionAttributeValuesEntry.value:type_name -> cefas.v1.AttributeValue
-	115, // 200: cefas.v1.UpdateItemResponse.AttributesEntry.value:type_name -> cefas.v1.AttributeValue
-	115, // 201: cefas.v1.BatchWriteOp.ItemEntry.value:type_name -> cefas.v1.AttributeValue
-	115, // 202: cefas.v1.BatchWriteOp.KeyEntry.value:type_name -> cefas.v1.AttributeValue
-	115, // 203: cefas.v1.KeyMap.AttributesEntry.value:type_name -> cefas.v1.AttributeValue
-	271, // 204: cefas.v1.TransactWriteOp.Put.item:type_name -> cefas.v1.TransactWriteOp.Put.ItemEntry
-	272, // 205: cefas.v1.TransactWriteOp.Delete.key:type_name -> cefas.v1.TransactWriteOp.Delete.KeyEntry
-	273, // 206: cefas.v1.TransactWriteOp.ConditionCheck.key:type_name -> cefas.v1.TransactWriteOp.ConditionCheck.KeyEntry
-	115, // 207: cefas.v1.TransactWriteOp.BindsEntry.value:type_name -> cefas.v1.AttributeValue
-	115, // 208: cefas.v1.TransactWriteOp.Put.ItemEntry.value:type_name -> cefas.v1.AttributeValue
-	115, // 209: cefas.v1.TransactWriteOp.Delete.KeyEntry.value:type_name -> cefas.v1.AttributeValue
-	115, // 210: cefas.v1.TransactWriteOp.ConditionCheck.KeyEntry.value:type_name -> cefas.v1.AttributeValue
-	115, // 211: cefas.v1.TransactGet.KeyEntry.value:type_name -> cefas.v1.AttributeValue
-	115, // 212: cefas.v1.ScanRequest.BindsEntry.value:type_name -> cefas.v1.AttributeValue
-	115, // 213: cefas.v1.AtomicUpdateRequest.KeyEntry.value:type_name -> cefas.v1.AttributeValue
-	115, // 214: cefas.v1.AtomicUpdateRequest.BindsEntry.value:type_name -> cefas.v1.AttributeValue
-	115, // 215: cefas.v1.AtomicUpdateResponse.ItemEntry.value:type_name -> cefas.v1.AttributeValue
-	129, // 216: cefas.v1.Cefas.CreateTable:input_type -> cefas.v1.CreateTableRequest
-	131, // 217: cefas.v1.Cefas.DescribeTable:input_type -> cefas.v1.DescribeTableRequest
-	133, // 218: cefas.v1.Cefas.ListTables:input_type -> cefas.v1.ListTablesRequest
-	135, // 219: cefas.v1.Cefas.DropTable:input_type -> cefas.v1.DropTableRequest
-	137, // 220: cefas.v1.Cefas.ListStreams:input_type -> cefas.v1.ListStreamsRequest
-	140, // 221: cefas.v1.Cefas.DescribeStream:input_type -> cefas.v1.DescribeStreamRequest
-	145, // 222: cefas.v1.Cefas.GetShardIterator:input_type -> cefas.v1.GetShardIteratorRequest
-	147, // 223: cefas.v1.Cefas.GetRecords:input_type -> cefas.v1.GetRecordsRequest
-	154, // 224: cefas.v1.Cefas.UpdateTimeToLive:input_type -> cefas.v1.UpdateTimeToLiveRequest
-	156, // 225: cefas.v1.Cefas.DescribeTimeToLive:input_type -> cefas.v1.DescribeTimeToLiveRequest
-	158, // 226: cefas.v1.Cefas.PutItem:input_type -> cefas.v1.PutItemRequest
-	160, // 227: cefas.v1.Cefas.GetItem:input_type -> cefas.v1.GetItemRequest
-	164, // 228: cefas.v1.Cefas.UpdateItem:input_type -> cefas.v1.UpdateItemRequest
-	162, // 229: cefas.v1.Cefas.DeleteItem:input_type -> cefas.v1.DeleteItemRequest
-	167, // 230: cefas.v1.Cefas.BatchWriteItem:input_type -> cefas.v1.BatchWriteItemRequest
-	169, // 231: cefas.v1.Cefas.BatchGetItem:input_type -> cefas.v1.BatchGetItemRequest
-	173, // 232: cefas.v1.Cefas.TransactWriteItems:input_type -> cefas.v1.TransactWriteItemsRequest
-	176, // 233: cefas.v1.Cefas.TransactGetItems:input_type -> cefas.v1.TransactGetItemsRequest
-	178, // 234: cefas.v1.Cefas.Query:input_type -> cefas.v1.QueryRequest
-	179, // 235: cefas.v1.Cefas.Scan:input_type -> cefas.v1.ScanRequest
-	183, // 236: cefas.v1.Cefas.SpatialQuery:input_type -> cefas.v1.SpatialQueryRequest
-	113, // 237: cefas.v1.Cefas.Sql:input_type -> cefas.v1.SqlRequest
-	184, // 238: cefas.v1.Cefas.ClusterStatus:input_type -> cefas.v1.ClusterStatusRequest
-	192, // 239: cefas.v1.Cefas.AddVoter:input_type -> cefas.v1.AddVoterRequest
-	194, // 240: cefas.v1.Cefas.RemoveServer:input_type -> cefas.v1.RemoveServerRequest
-	197, // 241: cefas.v1.Cefas.PlanPlacement:input_type -> cefas.v1.PlanPlacementRequest
-	201, // 242: cefas.v1.Cefas.ApplyPlacement:input_type -> cefas.v1.ApplyPlacementRequest
-	205, // 243: cefas.v1.Cefas.FinalizeSplit:input_type -> cefas.v1.FinalizeSplitRequest
-	208, // 244: cefas.v1.Cefas.FinalizeRangeMove:input_type -> cefas.v1.FinalizeRangeMoveRequest
-	61,  // 245: cefas.v1.Cefas.StreamChanges:input_type -> cefas.v1.StreamChangesRequest
-	63,  // 246: cefas.v1.Cefas.ListSnapshots:input_type -> cefas.v1.ListSnapshotsRequest
-	66,  // 247: cefas.v1.Cefas.Compact:input_type -> cefas.v1.CompactRequest
-	72,  // 248: cefas.v1.Cefas.CreateBackup:input_type -> cefas.v1.CreateBackupRequest
-	74,  // 249: cefas.v1.Cefas.ListBackups:input_type -> cefas.v1.ListBackupsRequest
-	76,  // 250: cefas.v1.Cefas.DeleteBackup:input_type -> cefas.v1.DeleteBackupRequest
-	79,  // 251: cefas.v1.Cefas.ApplyBackupRetention:input_type -> cefas.v1.ApplyBackupRetentionRequest
-	82,  // 252: cefas.v1.Cefas.RestoreTableFromBackup:input_type -> cefas.v1.RestoreTableFromBackupRequest
-	85,  // 253: cefas.v1.Cefas.ListPlugins:input_type -> cefas.v1.ListPluginsRequest
-	87,  // 254: cefas.v1.Cefas.DescribePlugin:input_type -> cefas.v1.DescribePluginRequest
-	47,  // 255: cefas.v1.Cefas.CreateMaterializedView:input_type -> cefas.v1.CreateMaterializedViewRequest
-	49,  // 256: cefas.v1.Cefas.DescribeMaterializedView:input_type -> cefas.v1.DescribeMaterializedViewRequest
-	51,  // 257: cefas.v1.Cefas.DropMaterializedView:input_type -> cefas.v1.DropMaterializedViewRequest
-	53,  // 258: cefas.v1.Cefas.ListMaterializedViews:input_type -> cefas.v1.ListMaterializedViewsRequest
-	55,  // 259: cefas.v1.Cefas.RefreshMaterializedView:input_type -> cefas.v1.RefreshMaterializedViewRequest
-	57,  // 260: cefas.v1.Cefas.PauseMaterializedView:input_type -> cefas.v1.PauseMaterializedViewRequest
-	59,  // 261: cefas.v1.Cefas.ResumeMaterializedView:input_type -> cefas.v1.ResumeMaterializedViewRequest
-	90,  // 262: cefas.v1.Cefas.CreateIndex:input_type -> cefas.v1.CreateIndexRequest
-	92,  // 263: cefas.v1.Cefas.DescribeIndex:input_type -> cefas.v1.DescribeIndexRequest
-	94,  // 264: cefas.v1.Cefas.RebuildIndex:input_type -> cefas.v1.RebuildIndexRequest
-	96,  // 265: cefas.v1.Cefas.Explain:input_type -> cefas.v1.ExplainRequest
-	98,  // 266: cefas.v1.Cefas.TopK:input_type -> cefas.v1.TopKRequest
-	101, // 267: cefas.v1.Cefas.CohortCreate:input_type -> cefas.v1.CohortCreateRequest
-	103, // 268: cefas.v1.Cefas.CohortEstimate:input_type -> cefas.v1.CohortEstimateRequest
-	105, // 269: cefas.v1.Cefas.GeoAudience:input_type -> cefas.v1.GeoAudienceRequest
-	106, // 270: cefas.v1.Cefas.Dedup:input_type -> cefas.v1.DedupRequest
-	108, // 271: cefas.v1.Cefas.FreqCap:input_type -> cefas.v1.FreqCapRequest
-	110, // 272: cefas.v1.Cefas.Aggregate:input_type -> cefas.v1.AggregateRequest
-	212, // 273: cefas.v1.Cefas.Rerank:input_type -> cefas.v1.RerankRequest
-	215, // 274: cefas.v1.Cefas.Recommend:input_type -> cefas.v1.RecommendRequest
-	219, // 275: cefas.v1.Cefas.NextBestAction:input_type -> cefas.v1.NextBestActionRequest
-	221, // 276: cefas.v1.Cefas.RecordReward:input_type -> cefas.v1.RecordRewardRequest
-	224, // 277: cefas.v1.Cefas.GetDecision:input_type -> cefas.v1.GetDecisionRequest
-	227, // 278: cefas.v1.Cefas.BanditCreate:input_type -> cefas.v1.BanditCreateRequest
-	229, // 279: cefas.v1.Cefas.BanditSample:input_type -> cefas.v1.BanditSampleRequest
-	231, // 280: cefas.v1.Cefas.BanditReward:input_type -> cefas.v1.BanditRewardRequest
-	233, // 281: cefas.v1.Cefas.BanditDescribe:input_type -> cefas.v1.BanditDescribeRequest
-	151, // 282: cefas.v1.Cefas.UpdateStreamSpecification:input_type -> cefas.v1.UpdateStreamSpecificationRequest
-	23,  // 283: cefas.v1.Cefas.CreateServiceLevel:input_type -> cefas.v1.CreateServiceLevelRequest
-	25,  // 284: cefas.v1.Cefas.AlterServiceLevel:input_type -> cefas.v1.AlterServiceLevelRequest
-	27,  // 285: cefas.v1.Cefas.DropServiceLevel:input_type -> cefas.v1.DropServiceLevelRequest
-	29,  // 286: cefas.v1.Cefas.ListServiceLevels:input_type -> cefas.v1.ListServiceLevelsRequest
-	31,  // 287: cefas.v1.Cefas.PauseServiceLevel:input_type -> cefas.v1.PauseServiceLevelRequest
-	33,  // 288: cefas.v1.Cefas.ResumeServiceLevel:input_type -> cefas.v1.ResumeServiceLevelRequest
-	8,   // 289: cefas.v1.Cefas.CreateGlobalIndex:input_type -> cefas.v1.CreateGlobalIndexRequest
-	10,  // 290: cefas.v1.Cefas.DescribeGlobalIndex:input_type -> cefas.v1.DescribeGlobalIndexRequest
-	12,  // 291: cefas.v1.Cefas.DropGlobalIndex:input_type -> cefas.v1.DropGlobalIndexRequest
-	14,  // 292: cefas.v1.Cefas.ListGlobalIndexes:input_type -> cefas.v1.ListGlobalIndexesRequest
-	16,  // 293: cefas.v1.Cefas.RebuildGlobalIndex:input_type -> cefas.v1.RebuildGlobalIndexRequest
-	18,  // 294: cefas.v1.Cefas.PauseGlobalIndex:input_type -> cefas.v1.PauseGlobalIndexRequest
-	20,  // 295: cefas.v1.Cefas.ResumeGlobalIndex:input_type -> cefas.v1.ResumeGlobalIndexRequest
-	35,  // 296: cefas.v1.Replica.ScanShard:input_type -> cefas.v1.ScanShardRequest
-	36,  // 297: cefas.v1.Replica.QueryIndex:input_type -> cefas.v1.QueryIndexRequest
-	37,  // 298: cefas.v1.Replica.BatchWriteMV:input_type -> cefas.v1.BatchWriteMVRequest
-	39,  // 299: cefas.v1.Replica.AtomicUpdateMV:input_type -> cefas.v1.AtomicUpdateMVRequest
-	41,  // 300: cefas.v1.Replica.BatchWriteGI:input_type -> cefas.v1.BatchWriteGIRequest
-	237, // 301: cefas.v1.CefasAtomic.AtomicUpdate:input_type -> cefas.v1.AtomicUpdateRequest
-	130, // 302: cefas.v1.Cefas.CreateTable:output_type -> cefas.v1.CreateTableResponse
-	132, // 303: cefas.v1.Cefas.DescribeTable:output_type -> cefas.v1.DescribeTableResponse
-	134, // 304: cefas.v1.Cefas.ListTables:output_type -> cefas.v1.ListTablesResponse
-	136, // 305: cefas.v1.Cefas.DropTable:output_type -> cefas.v1.DropTableResponse
-	139, // 306: cefas.v1.Cefas.ListStreams:output_type -> cefas.v1.ListStreamsResponse
-	144, // 307: cefas.v1.Cefas.DescribeStream:output_type -> cefas.v1.DescribeStreamResponse
-	146, // 308: cefas.v1.Cefas.GetShardIterator:output_type -> cefas.v1.GetShardIteratorResponse
-	150, // 309: cefas.v1.Cefas.GetRecords:output_type -> cefas.v1.GetRecordsResponse
-	155, // 310: cefas.v1.Cefas.UpdateTimeToLive:output_type -> cefas.v1.UpdateTimeToLiveResponse
-	157, // 311: cefas.v1.Cefas.DescribeTimeToLive:output_type -> cefas.v1.DescribeTimeToLiveResponse
-	159, // 312: cefas.v1.Cefas.PutItem:output_type -> cefas.v1.PutItemResponse
-	161, // 313: cefas.v1.Cefas.GetItem:output_type -> cefas.v1.GetItemResponse
-	165, // 314: cefas.v1.Cefas.UpdateItem:output_type -> cefas.v1.UpdateItemResponse
-	163, // 315: cefas.v1.Cefas.DeleteItem:output_type -> cefas.v1.DeleteItemResponse
-	168, // 316: cefas.v1.Cefas.BatchWriteItem:output_type -> cefas.v1.BatchWriteItemResponse
-	171, // 317: cefas.v1.Cefas.BatchGetItem:output_type -> cefas.v1.BatchGetItemResponse
-	174, // 318: cefas.v1.Cefas.TransactWriteItems:output_type -> cefas.v1.TransactWriteItemsResponse
-	177, // 319: cefas.v1.Cefas.TransactGetItems:output_type -> cefas.v1.TransactGetItemsResponse
-	121, // 320: cefas.v1.Cefas.Query:output_type -> cefas.v1.Item
-	121, // 321: cefas.v1.Cefas.Scan:output_type -> cefas.v1.Item
-	121, // 322: cefas.v1.Cefas.SpatialQuery:output_type -> cefas.v1.Item
-	114, // 323: cefas.v1.Cefas.Sql:output_type -> cefas.v1.SqlResponse
-	185, // 324: cefas.v1.Cefas.ClusterStatus:output_type -> cefas.v1.ClusterStatusResponse
-	193, // 325: cefas.v1.Cefas.AddVoter:output_type -> cefas.v1.AddVoterResponse
-	195, // 326: cefas.v1.Cefas.RemoveServer:output_type -> cefas.v1.RemoveServerResponse
-	200, // 327: cefas.v1.Cefas.PlanPlacement:output_type -> cefas.v1.PlanPlacementResponse
-	204, // 328: cefas.v1.Cefas.ApplyPlacement:output_type -> cefas.v1.ApplyPlacementResponse
-	207, // 329: cefas.v1.Cefas.FinalizeSplit:output_type -> cefas.v1.FinalizeSplitResponse
-	210, // 330: cefas.v1.Cefas.FinalizeRangeMove:output_type -> cefas.v1.FinalizeRangeMoveResponse
-	62,  // 331: cefas.v1.Cefas.StreamChanges:output_type -> cefas.v1.ChangeEvent
-	64,  // 332: cefas.v1.Cefas.ListSnapshots:output_type -> cefas.v1.ListSnapshotsResponse
-	68,  // 333: cefas.v1.Cefas.Compact:output_type -> cefas.v1.CompactResponse
-	73,  // 334: cefas.v1.Cefas.CreateBackup:output_type -> cefas.v1.CreateBackupResponse
-	75,  // 335: cefas.v1.Cefas.ListBackups:output_type -> cefas.v1.ListBackupsResponse
-	78,  // 336: cefas.v1.Cefas.DeleteBackup:output_type -> cefas.v1.DeleteBackupResponse
-	81,  // 337: cefas.v1.Cefas.ApplyBackupRetention:output_type -> cefas.v1.ApplyBackupRetentionResponse
-	83,  // 338: cefas.v1.Cefas.RestoreTableFromBackup:output_type -> cefas.v1.RestoreTableFromBackupResponse
-	86,  // 339: cefas.v1.Cefas.ListPlugins:output_type -> cefas.v1.ListPluginsResponse
-	88,  // 340: cefas.v1.Cefas.DescribePlugin:output_type -> cefas.v1.DescribePluginResponse
-	48,  // 341: cefas.v1.Cefas.CreateMaterializedView:output_type -> cefas.v1.CreateMaterializedViewResponse
-	50,  // 342: cefas.v1.Cefas.DescribeMaterializedView:output_type -> cefas.v1.DescribeMaterializedViewResponse
-	52,  // 343: cefas.v1.Cefas.DropMaterializedView:output_type -> cefas.v1.DropMaterializedViewResponse
-	54,  // 344: cefas.v1.Cefas.ListMaterializedViews:output_type -> cefas.v1.ListMaterializedViewsResponse
-	56,  // 345: cefas.v1.Cefas.RefreshMaterializedView:output_type -> cefas.v1.RefreshMaterializedViewResponse
-	58,  // 346: cefas.v1.Cefas.PauseMaterializedView:output_type -> cefas.v1.PauseMaterializedViewResponse
-	60,  // 347: cefas.v1.Cefas.ResumeMaterializedView:output_type -> cefas.v1.ResumeMaterializedViewResponse
-	91,  // 348: cefas.v1.Cefas.CreateIndex:output_type -> cefas.v1.CreateIndexResponse
-	93,  // 349: cefas.v1.Cefas.DescribeIndex:output_type -> cefas.v1.DescribeIndexResponse
-	95,  // 350: cefas.v1.Cefas.RebuildIndex:output_type -> cefas.v1.RebuildIndexResponse
-	97,  // 351: cefas.v1.Cefas.Explain:output_type -> cefas.v1.ExplainResponse
-	100, // 352: cefas.v1.Cefas.TopK:output_type -> cefas.v1.TopKResponse
-	102, // 353: cefas.v1.Cefas.CohortCreate:output_type -> cefas.v1.CohortCreateResponse
-	104, // 354: cefas.v1.Cefas.CohortEstimate:output_type -> cefas.v1.CohortEstimateResponse
-	121, // 355: cefas.v1.Cefas.GeoAudience:output_type -> cefas.v1.Item
-	107, // 356: cefas.v1.Cefas.Dedup:output_type -> cefas.v1.DedupResponse
-	109, // 357: cefas.v1.Cefas.FreqCap:output_type -> cefas.v1.FreqCapResponse
-	112, // 358: cefas.v1.Cefas.Aggregate:output_type -> cefas.v1.AggregateResponse
-	213, // 359: cefas.v1.Cefas.Rerank:output_type -> cefas.v1.RerankResponse
-	217, // 360: cefas.v1.Cefas.Recommend:output_type -> cefas.v1.RecommendResponse
-	220, // 361: cefas.v1.Cefas.NextBestAction:output_type -> cefas.v1.NextBestActionResponse
-	222, // 362: cefas.v1.Cefas.RecordReward:output_type -> cefas.v1.RecordRewardResponse
-	225, // 363: cefas.v1.Cefas.GetDecision:output_type -> cefas.v1.GetDecisionResponse
-	228, // 364: cefas.v1.Cefas.BanditCreate:output_type -> cefas.v1.BanditCreateResponse
-	230, // 365: cefas.v1.Cefas.BanditSample:output_type -> cefas.v1.BanditSampleResponse
-	232, // 366: cefas.v1.Cefas.BanditReward:output_type -> cefas.v1.BanditRewardResponse
-	235, // 367: cefas.v1.Cefas.BanditDescribe:output_type -> cefas.v1.BanditDescribeResponse
-	152, // 368: cefas.v1.Cefas.UpdateStreamSpecification:output_type -> cefas.v1.UpdateStreamSpecificationResponse
-	24,  // 369: cefas.v1.Cefas.CreateServiceLevel:output_type -> cefas.v1.CreateServiceLevelResponse
-	26,  // 370: cefas.v1.Cefas.AlterServiceLevel:output_type -> cefas.v1.AlterServiceLevelResponse
-	28,  // 371: cefas.v1.Cefas.DropServiceLevel:output_type -> cefas.v1.DropServiceLevelResponse
-	30,  // 372: cefas.v1.Cefas.ListServiceLevels:output_type -> cefas.v1.ListServiceLevelsResponse
-	32,  // 373: cefas.v1.Cefas.PauseServiceLevel:output_type -> cefas.v1.PauseServiceLevelResponse
-	34,  // 374: cefas.v1.Cefas.ResumeServiceLevel:output_type -> cefas.v1.ResumeServiceLevelResponse
-	9,   // 375: cefas.v1.Cefas.CreateGlobalIndex:output_type -> cefas.v1.CreateGlobalIndexResponse
-	11,  // 376: cefas.v1.Cefas.DescribeGlobalIndex:output_type -> cefas.v1.DescribeGlobalIndexResponse
-	13,  // 377: cefas.v1.Cefas.DropGlobalIndex:output_type -> cefas.v1.DropGlobalIndexResponse
-	15,  // 378: cefas.v1.Cefas.ListGlobalIndexes:output_type -> cefas.v1.ListGlobalIndexesResponse
-	17,  // 379: cefas.v1.Cefas.RebuildGlobalIndex:output_type -> cefas.v1.RebuildGlobalIndexResponse
-	19,  // 380: cefas.v1.Cefas.PauseGlobalIndex:output_type -> cefas.v1.PauseGlobalIndexResponse
-	21,  // 381: cefas.v1.Cefas.ResumeGlobalIndex:output_type -> cefas.v1.ResumeGlobalIndexResponse
-	121, // 382: cefas.v1.Replica.ScanShard:output_type -> cefas.v1.Item
-	43,  // 383: cefas.v1.Replica.QueryIndex:output_type -> cefas.v1.IndexCandidate
-	38,  // 384: cefas.v1.Replica.BatchWriteMV:output_type -> cefas.v1.BatchWriteMVResponse
-	40,  // 385: cefas.v1.Replica.AtomicUpdateMV:output_type -> cefas.v1.AtomicUpdateMVResponse
-	42,  // 386: cefas.v1.Replica.BatchWriteGI:output_type -> cefas.v1.BatchWriteGIResponse
-	238, // 387: cefas.v1.CefasAtomic.AtomicUpdate:output_type -> cefas.v1.AtomicUpdateResponse
-	302, // [302:388] is the sub-list for method output_type
-	216, // [216:302] is the sub-list for method input_type
-	216, // [216:216] is the sub-list for extension type_name
-	216, // [216:216] is the sub-list for extension extendee
-	0,   // [0:216] is the sub-list for field type_name
+	116, // 175: cefas.v1.AtomicAction.value:type_name -> cefas.v1.AttributeValue
+	288, // 176: cefas.v1.AtomicUpdateRequest.key:type_name -> cefas.v1.AtomicUpdateRequest.KeyEntry
+	289, // 177: cefas.v1.AtomicUpdateRequest.binds:type_name -> cefas.v1.AtomicUpdateRequest.BindsEntry
+	237, // 178: cefas.v1.AtomicUpdateRequest.actions:type_name -> cefas.v1.AtomicAction
+	290, // 179: cefas.v1.AtomicUpdateResponse.item:type_name -> cefas.v1.AtomicUpdateResponse.ItemEntry
+	116, // 180: cefas.v1.AtomicUpdateResponse.returned_values:type_name -> cefas.v1.AttributeValue
+	241, // 181: cefas.v1.LSIDescriptor.projection:type_name -> cefas.v1.IndexProjection
+	116, // 182: cefas.v1.ReadPartRequest.gsi_pk:type_name -> cefas.v1.AttributeValue
+	116, // 183: cefas.v1.ReadPartRequest.gsi_low:type_name -> cefas.v1.AttributeValue
+	116, // 184: cefas.v1.ReadPartRequest.gsi_high:type_name -> cefas.v1.AttributeValue
+	245, // 185: cefas.v1.ReadPartResponse.rows:type_name -> cefas.v1.PartRow
+	7,   // 186: cefas.v1.ChangePartRequest.change:type_name -> cefas.v1.ChangePartRequest.Change
+	116, // 187: cefas.v1.QueryIndexRequest.BindsEntry.value:type_name -> cefas.v1.AttributeValue
+	116, // 188: cefas.v1.AtomicUpdateMVRequest.KeyEntry.value:type_name -> cefas.v1.AttributeValue
+	116, // 189: cefas.v1.IndexCandidate.KeyEntry.value:type_name -> cefas.v1.AttributeValue
+	116, // 190: cefas.v1.CohortCreateRequest.BindsEntry.value:type_name -> cefas.v1.AttributeValue
+	116, // 191: cefas.v1.CohortEstimateRequest.BindsEntry.value:type_name -> cefas.v1.AttributeValue
+	116, // 192: cefas.v1.Map.ValuesEntry.value:type_name -> cefas.v1.AttributeValue
+	116, // 193: cefas.v1.Item.AttributesEntry.value:type_name -> cefas.v1.AttributeValue
+	116, // 194: cefas.v1.StreamRecordData.KeysEntry.value:type_name -> cefas.v1.AttributeValue
+	116, // 195: cefas.v1.StreamRecordData.NewImageEntry.value:type_name -> cefas.v1.AttributeValue
+	116, // 196: cefas.v1.StreamRecordData.OldImageEntry.value:type_name -> cefas.v1.AttributeValue
+	116, // 197: cefas.v1.PutItemRequest.ItemEntry.value:type_name -> cefas.v1.AttributeValue
+	116, // 198: cefas.v1.PutItemRequest.BindsEntry.value:type_name -> cefas.v1.AttributeValue
+	116, // 199: cefas.v1.GetItemRequest.KeyEntry.value:type_name -> cefas.v1.AttributeValue
+	116, // 200: cefas.v1.GetItemResponse.ItemEntry.value:type_name -> cefas.v1.AttributeValue
+	116, // 201: cefas.v1.DeleteItemRequest.KeyEntry.value:type_name -> cefas.v1.AttributeValue
+	116, // 202: cefas.v1.DeleteItemRequest.BindsEntry.value:type_name -> cefas.v1.AttributeValue
+	116, // 203: cefas.v1.UpdateItemRequest.KeyEntry.value:type_name -> cefas.v1.AttributeValue
+	116, // 204: cefas.v1.UpdateItemRequest.ExpressionAttributeValuesEntry.value:type_name -> cefas.v1.AttributeValue
+	116, // 205: cefas.v1.UpdateItemResponse.AttributesEntry.value:type_name -> cefas.v1.AttributeValue
+	116, // 206: cefas.v1.BatchWriteOp.ItemEntry.value:type_name -> cefas.v1.AttributeValue
+	116, // 207: cefas.v1.BatchWriteOp.KeyEntry.value:type_name -> cefas.v1.AttributeValue
+	116, // 208: cefas.v1.KeyMap.AttributesEntry.value:type_name -> cefas.v1.AttributeValue
+	277, // 209: cefas.v1.TransactWriteOp.Put.item:type_name -> cefas.v1.TransactWriteOp.Put.ItemEntry
+	278, // 210: cefas.v1.TransactWriteOp.Delete.key:type_name -> cefas.v1.TransactWriteOp.Delete.KeyEntry
+	279, // 211: cefas.v1.TransactWriteOp.ConditionCheck.key:type_name -> cefas.v1.TransactWriteOp.ConditionCheck.KeyEntry
+	116, // 212: cefas.v1.TransactWriteOp.BindsEntry.value:type_name -> cefas.v1.AttributeValue
+	116, // 213: cefas.v1.TransactWriteOp.Put.ItemEntry.value:type_name -> cefas.v1.AttributeValue
+	116, // 214: cefas.v1.TransactWriteOp.Delete.KeyEntry.value:type_name -> cefas.v1.AttributeValue
+	116, // 215: cefas.v1.TransactWriteOp.ConditionCheck.KeyEntry.value:type_name -> cefas.v1.AttributeValue
+	116, // 216: cefas.v1.TransactGet.KeyEntry.value:type_name -> cefas.v1.AttributeValue
+	116, // 217: cefas.v1.ScanRequest.BindsEntry.value:type_name -> cefas.v1.AttributeValue
+	116, // 218: cefas.v1.AtomicUpdateRequest.KeyEntry.value:type_name -> cefas.v1.AttributeValue
+	116, // 219: cefas.v1.AtomicUpdateRequest.BindsEntry.value:type_name -> cefas.v1.AttributeValue
+	116, // 220: cefas.v1.AtomicUpdateResponse.ItemEntry.value:type_name -> cefas.v1.AttributeValue
+	130, // 221: cefas.v1.Cefas.CreateTable:input_type -> cefas.v1.CreateTableRequest
+	132, // 222: cefas.v1.Cefas.DescribeTable:input_type -> cefas.v1.DescribeTableRequest
+	134, // 223: cefas.v1.Cefas.ListTables:input_type -> cefas.v1.ListTablesRequest
+	136, // 224: cefas.v1.Cefas.DropTable:input_type -> cefas.v1.DropTableRequest
+	138, // 225: cefas.v1.Cefas.ListStreams:input_type -> cefas.v1.ListStreamsRequest
+	141, // 226: cefas.v1.Cefas.DescribeStream:input_type -> cefas.v1.DescribeStreamRequest
+	146, // 227: cefas.v1.Cefas.GetShardIterator:input_type -> cefas.v1.GetShardIteratorRequest
+	148, // 228: cefas.v1.Cefas.GetRecords:input_type -> cefas.v1.GetRecordsRequest
+	155, // 229: cefas.v1.Cefas.UpdateTimeToLive:input_type -> cefas.v1.UpdateTimeToLiveRequest
+	157, // 230: cefas.v1.Cefas.DescribeTimeToLive:input_type -> cefas.v1.DescribeTimeToLiveRequest
+	159, // 231: cefas.v1.Cefas.PutItem:input_type -> cefas.v1.PutItemRequest
+	161, // 232: cefas.v1.Cefas.GetItem:input_type -> cefas.v1.GetItemRequest
+	165, // 233: cefas.v1.Cefas.UpdateItem:input_type -> cefas.v1.UpdateItemRequest
+	163, // 234: cefas.v1.Cefas.DeleteItem:input_type -> cefas.v1.DeleteItemRequest
+	168, // 235: cefas.v1.Cefas.BatchWriteItem:input_type -> cefas.v1.BatchWriteItemRequest
+	170, // 236: cefas.v1.Cefas.BatchGetItem:input_type -> cefas.v1.BatchGetItemRequest
+	174, // 237: cefas.v1.Cefas.TransactWriteItems:input_type -> cefas.v1.TransactWriteItemsRequest
+	177, // 238: cefas.v1.Cefas.TransactGetItems:input_type -> cefas.v1.TransactGetItemsRequest
+	179, // 239: cefas.v1.Cefas.Query:input_type -> cefas.v1.QueryRequest
+	180, // 240: cefas.v1.Cefas.Scan:input_type -> cefas.v1.ScanRequest
+	184, // 241: cefas.v1.Cefas.SpatialQuery:input_type -> cefas.v1.SpatialQueryRequest
+	114, // 242: cefas.v1.Cefas.Sql:input_type -> cefas.v1.SqlRequest
+	185, // 243: cefas.v1.Cefas.ClusterStatus:input_type -> cefas.v1.ClusterStatusRequest
+	193, // 244: cefas.v1.Cefas.AddVoter:input_type -> cefas.v1.AddVoterRequest
+	195, // 245: cefas.v1.Cefas.RemoveServer:input_type -> cefas.v1.RemoveServerRequest
+	198, // 246: cefas.v1.Cefas.PlanPlacement:input_type -> cefas.v1.PlanPlacementRequest
+	202, // 247: cefas.v1.Cefas.ApplyPlacement:input_type -> cefas.v1.ApplyPlacementRequest
+	206, // 248: cefas.v1.Cefas.FinalizeSplit:input_type -> cefas.v1.FinalizeSplitRequest
+	209, // 249: cefas.v1.Cefas.FinalizeRangeMove:input_type -> cefas.v1.FinalizeRangeMoveRequest
+	62,  // 250: cefas.v1.Cefas.StreamChanges:input_type -> cefas.v1.StreamChangesRequest
+	64,  // 251: cefas.v1.Cefas.ListSnapshots:input_type -> cefas.v1.ListSnapshotsRequest
+	67,  // 252: cefas.v1.Cefas.Compact:input_type -> cefas.v1.CompactRequest
+	73,  // 253: cefas.v1.Cefas.CreateBackup:input_type -> cefas.v1.CreateBackupRequest
+	75,  // 254: cefas.v1.Cefas.ListBackups:input_type -> cefas.v1.ListBackupsRequest
+	77,  // 255: cefas.v1.Cefas.DeleteBackup:input_type -> cefas.v1.DeleteBackupRequest
+	80,  // 256: cefas.v1.Cefas.ApplyBackupRetention:input_type -> cefas.v1.ApplyBackupRetentionRequest
+	83,  // 257: cefas.v1.Cefas.RestoreTableFromBackup:input_type -> cefas.v1.RestoreTableFromBackupRequest
+	86,  // 258: cefas.v1.Cefas.ListPlugins:input_type -> cefas.v1.ListPluginsRequest
+	88,  // 259: cefas.v1.Cefas.DescribePlugin:input_type -> cefas.v1.DescribePluginRequest
+	48,  // 260: cefas.v1.Cefas.CreateMaterializedView:input_type -> cefas.v1.CreateMaterializedViewRequest
+	50,  // 261: cefas.v1.Cefas.DescribeMaterializedView:input_type -> cefas.v1.DescribeMaterializedViewRequest
+	52,  // 262: cefas.v1.Cefas.DropMaterializedView:input_type -> cefas.v1.DropMaterializedViewRequest
+	54,  // 263: cefas.v1.Cefas.ListMaterializedViews:input_type -> cefas.v1.ListMaterializedViewsRequest
+	56,  // 264: cefas.v1.Cefas.RefreshMaterializedView:input_type -> cefas.v1.RefreshMaterializedViewRequest
+	58,  // 265: cefas.v1.Cefas.PauseMaterializedView:input_type -> cefas.v1.PauseMaterializedViewRequest
+	60,  // 266: cefas.v1.Cefas.ResumeMaterializedView:input_type -> cefas.v1.ResumeMaterializedViewRequest
+	91,  // 267: cefas.v1.Cefas.CreateIndex:input_type -> cefas.v1.CreateIndexRequest
+	93,  // 268: cefas.v1.Cefas.DescribeIndex:input_type -> cefas.v1.DescribeIndexRequest
+	95,  // 269: cefas.v1.Cefas.RebuildIndex:input_type -> cefas.v1.RebuildIndexRequest
+	97,  // 270: cefas.v1.Cefas.Explain:input_type -> cefas.v1.ExplainRequest
+	99,  // 271: cefas.v1.Cefas.TopK:input_type -> cefas.v1.TopKRequest
+	102, // 272: cefas.v1.Cefas.CohortCreate:input_type -> cefas.v1.CohortCreateRequest
+	104, // 273: cefas.v1.Cefas.CohortEstimate:input_type -> cefas.v1.CohortEstimateRequest
+	106, // 274: cefas.v1.Cefas.GeoAudience:input_type -> cefas.v1.GeoAudienceRequest
+	107, // 275: cefas.v1.Cefas.Dedup:input_type -> cefas.v1.DedupRequest
+	109, // 276: cefas.v1.Cefas.FreqCap:input_type -> cefas.v1.FreqCapRequest
+	111, // 277: cefas.v1.Cefas.Aggregate:input_type -> cefas.v1.AggregateRequest
+	213, // 278: cefas.v1.Cefas.Rerank:input_type -> cefas.v1.RerankRequest
+	216, // 279: cefas.v1.Cefas.Recommend:input_type -> cefas.v1.RecommendRequest
+	220, // 280: cefas.v1.Cefas.NextBestAction:input_type -> cefas.v1.NextBestActionRequest
+	222, // 281: cefas.v1.Cefas.RecordReward:input_type -> cefas.v1.RecordRewardRequest
+	225, // 282: cefas.v1.Cefas.GetDecision:input_type -> cefas.v1.GetDecisionRequest
+	228, // 283: cefas.v1.Cefas.BanditCreate:input_type -> cefas.v1.BanditCreateRequest
+	230, // 284: cefas.v1.Cefas.BanditSample:input_type -> cefas.v1.BanditSampleRequest
+	232, // 285: cefas.v1.Cefas.BanditReward:input_type -> cefas.v1.BanditRewardRequest
+	234, // 286: cefas.v1.Cefas.BanditDescribe:input_type -> cefas.v1.BanditDescribeRequest
+	152, // 287: cefas.v1.Cefas.UpdateStreamSpecification:input_type -> cefas.v1.UpdateStreamSpecificationRequest
+	24,  // 288: cefas.v1.Cefas.CreateServiceLevel:input_type -> cefas.v1.CreateServiceLevelRequest
+	26,  // 289: cefas.v1.Cefas.AlterServiceLevel:input_type -> cefas.v1.AlterServiceLevelRequest
+	28,  // 290: cefas.v1.Cefas.DropServiceLevel:input_type -> cefas.v1.DropServiceLevelRequest
+	30,  // 291: cefas.v1.Cefas.ListServiceLevels:input_type -> cefas.v1.ListServiceLevelsRequest
+	32,  // 292: cefas.v1.Cefas.PauseServiceLevel:input_type -> cefas.v1.PauseServiceLevelRequest
+	34,  // 293: cefas.v1.Cefas.ResumeServiceLevel:input_type -> cefas.v1.ResumeServiceLevelRequest
+	9,   // 294: cefas.v1.Cefas.CreateGlobalIndex:input_type -> cefas.v1.CreateGlobalIndexRequest
+	11,  // 295: cefas.v1.Cefas.DescribeGlobalIndex:input_type -> cefas.v1.DescribeGlobalIndexRequest
+	13,  // 296: cefas.v1.Cefas.DropGlobalIndex:input_type -> cefas.v1.DropGlobalIndexRequest
+	15,  // 297: cefas.v1.Cefas.ListGlobalIndexes:input_type -> cefas.v1.ListGlobalIndexesRequest
+	17,  // 298: cefas.v1.Cefas.RebuildGlobalIndex:input_type -> cefas.v1.RebuildGlobalIndexRequest
+	19,  // 299: cefas.v1.Cefas.PauseGlobalIndex:input_type -> cefas.v1.PauseGlobalIndexRequest
+	21,  // 300: cefas.v1.Cefas.ResumeGlobalIndex:input_type -> cefas.v1.ResumeGlobalIndexRequest
+	36,  // 301: cefas.v1.Replica.ScanShard:input_type -> cefas.v1.ScanShardRequest
+	37,  // 302: cefas.v1.Replica.QueryIndex:input_type -> cefas.v1.QueryIndexRequest
+	38,  // 303: cefas.v1.Replica.BatchWriteMV:input_type -> cefas.v1.BatchWriteMVRequest
+	40,  // 304: cefas.v1.Replica.AtomicUpdateMV:input_type -> cefas.v1.AtomicUpdateMVRequest
+	42,  // 305: cefas.v1.Replica.BatchWriteGI:input_type -> cefas.v1.BatchWriteGIRequest
+	243, // 306: cefas.v1.Replica.ReadPart:input_type -> cefas.v1.ReadPartRequest
+	246, // 307: cefas.v1.Replica.ChangePart:input_type -> cefas.v1.ChangePartRequest
+	238, // 308: cefas.v1.CefasAtomic.AtomicUpdate:input_type -> cefas.v1.AtomicUpdateRequest
+	131, // 309: cefas.v1.Cefas.CreateTable:output_type -> cefas.v1.CreateTableResponse
+	133, // 310: cefas.v1.Cefas.DescribeTable:output_type -> cefas.v1.DescribeTableResponse
+	135, // 311: cefas.v1.Cefas.ListTables:output_type -> cefas.v1.ListTablesResponse
+	137, // 312: cefas.v1.Cefas.DropTable:output_type -> cefas.v1.DropTableResponse
+	140, // 313: cefas.v1.Cefas.ListStreams:output_type -> cefas.v1.ListStreamsResponse
+	145, // 314: cefas.v1.Cefas.DescribeStream:output_type -> cefas.v1.DescribeStreamResponse
+	147, // 315: cefas.v1.Cefas.GetShardIterator:output_type -> cefas.v1.GetShardIteratorResponse
+	151, // 316: cefas.v1.Cefas.GetRecords:output_type -> cefas.v1.GetRecordsResponse
+	156, // 317: cefas.v1.Cefas.UpdateTimeToLive:output_type -> cefas.v1.UpdateTimeToLiveResponse
+	158, // 318: cefas.v1.Cefas.DescribeTimeToLive:output_type -> cefas.v1.DescribeTimeToLiveResponse
+	160, // 319: cefas.v1.Cefas.PutItem:output_type -> cefas.v1.PutItemResponse
+	162, // 320: cefas.v1.Cefas.GetItem:output_type -> cefas.v1.GetItemResponse
+	166, // 321: cefas.v1.Cefas.UpdateItem:output_type -> cefas.v1.UpdateItemResponse
+	164, // 322: cefas.v1.Cefas.DeleteItem:output_type -> cefas.v1.DeleteItemResponse
+	169, // 323: cefas.v1.Cefas.BatchWriteItem:output_type -> cefas.v1.BatchWriteItemResponse
+	172, // 324: cefas.v1.Cefas.BatchGetItem:output_type -> cefas.v1.BatchGetItemResponse
+	175, // 325: cefas.v1.Cefas.TransactWriteItems:output_type -> cefas.v1.TransactWriteItemsResponse
+	178, // 326: cefas.v1.Cefas.TransactGetItems:output_type -> cefas.v1.TransactGetItemsResponse
+	122, // 327: cefas.v1.Cefas.Query:output_type -> cefas.v1.Item
+	122, // 328: cefas.v1.Cefas.Scan:output_type -> cefas.v1.Item
+	122, // 329: cefas.v1.Cefas.SpatialQuery:output_type -> cefas.v1.Item
+	115, // 330: cefas.v1.Cefas.Sql:output_type -> cefas.v1.SqlResponse
+	186, // 331: cefas.v1.Cefas.ClusterStatus:output_type -> cefas.v1.ClusterStatusResponse
+	194, // 332: cefas.v1.Cefas.AddVoter:output_type -> cefas.v1.AddVoterResponse
+	196, // 333: cefas.v1.Cefas.RemoveServer:output_type -> cefas.v1.RemoveServerResponse
+	201, // 334: cefas.v1.Cefas.PlanPlacement:output_type -> cefas.v1.PlanPlacementResponse
+	205, // 335: cefas.v1.Cefas.ApplyPlacement:output_type -> cefas.v1.ApplyPlacementResponse
+	208, // 336: cefas.v1.Cefas.FinalizeSplit:output_type -> cefas.v1.FinalizeSplitResponse
+	211, // 337: cefas.v1.Cefas.FinalizeRangeMove:output_type -> cefas.v1.FinalizeRangeMoveResponse
+	63,  // 338: cefas.v1.Cefas.StreamChanges:output_type -> cefas.v1.ChangeEvent
+	65,  // 339: cefas.v1.Cefas.ListSnapshots:output_type -> cefas.v1.ListSnapshotsResponse
+	69,  // 340: cefas.v1.Cefas.Compact:output_type -> cefas.v1.CompactResponse
+	74,  // 341: cefas.v1.Cefas.CreateBackup:output_type -> cefas.v1.CreateBackupResponse
+	76,  // 342: cefas.v1.Cefas.ListBackups:output_type -> cefas.v1.ListBackupsResponse
+	79,  // 343: cefas.v1.Cefas.DeleteBackup:output_type -> cefas.v1.DeleteBackupResponse
+	82,  // 344: cefas.v1.Cefas.ApplyBackupRetention:output_type -> cefas.v1.ApplyBackupRetentionResponse
+	84,  // 345: cefas.v1.Cefas.RestoreTableFromBackup:output_type -> cefas.v1.RestoreTableFromBackupResponse
+	87,  // 346: cefas.v1.Cefas.ListPlugins:output_type -> cefas.v1.ListPluginsResponse
+	89,  // 347: cefas.v1.Cefas.DescribePlugin:output_type -> cefas.v1.DescribePluginResponse
+	49,  // 348: cefas.v1.Cefas.CreateMaterializedView:output_type -> cefas.v1.CreateMaterializedViewResponse
+	51,  // 349: cefas.v1.Cefas.DescribeMaterializedView:output_type -> cefas.v1.DescribeMaterializedViewResponse
+	53,  // 350: cefas.v1.Cefas.DropMaterializedView:output_type -> cefas.v1.DropMaterializedViewResponse
+	55,  // 351: cefas.v1.Cefas.ListMaterializedViews:output_type -> cefas.v1.ListMaterializedViewsResponse
+	57,  // 352: cefas.v1.Cefas.RefreshMaterializedView:output_type -> cefas.v1.RefreshMaterializedViewResponse
+	59,  // 353: cefas.v1.Cefas.PauseMaterializedView:output_type -> cefas.v1.PauseMaterializedViewResponse
+	61,  // 354: cefas.v1.Cefas.ResumeMaterializedView:output_type -> cefas.v1.ResumeMaterializedViewResponse
+	92,  // 355: cefas.v1.Cefas.CreateIndex:output_type -> cefas.v1.CreateIndexResponse
+	94,  // 356: cefas.v1.Cefas.DescribeIndex:output_type -> cefas.v1.DescribeIndexResponse
+	96,  // 357: cefas.v1.Cefas.RebuildIndex:output_type -> cefas.v1.RebuildIndexResponse
+	98,  // 358: cefas.v1.Cefas.Explain:output_type -> cefas.v1.ExplainResponse
+	101, // 359: cefas.v1.Cefas.TopK:output_type -> cefas.v1.TopKResponse
+	103, // 360: cefas.v1.Cefas.CohortCreate:output_type -> cefas.v1.CohortCreateResponse
+	105, // 361: cefas.v1.Cefas.CohortEstimate:output_type -> cefas.v1.CohortEstimateResponse
+	122, // 362: cefas.v1.Cefas.GeoAudience:output_type -> cefas.v1.Item
+	108, // 363: cefas.v1.Cefas.Dedup:output_type -> cefas.v1.DedupResponse
+	110, // 364: cefas.v1.Cefas.FreqCap:output_type -> cefas.v1.FreqCapResponse
+	113, // 365: cefas.v1.Cefas.Aggregate:output_type -> cefas.v1.AggregateResponse
+	214, // 366: cefas.v1.Cefas.Rerank:output_type -> cefas.v1.RerankResponse
+	218, // 367: cefas.v1.Cefas.Recommend:output_type -> cefas.v1.RecommendResponse
+	221, // 368: cefas.v1.Cefas.NextBestAction:output_type -> cefas.v1.NextBestActionResponse
+	223, // 369: cefas.v1.Cefas.RecordReward:output_type -> cefas.v1.RecordRewardResponse
+	226, // 370: cefas.v1.Cefas.GetDecision:output_type -> cefas.v1.GetDecisionResponse
+	229, // 371: cefas.v1.Cefas.BanditCreate:output_type -> cefas.v1.BanditCreateResponse
+	231, // 372: cefas.v1.Cefas.BanditSample:output_type -> cefas.v1.BanditSampleResponse
+	233, // 373: cefas.v1.Cefas.BanditReward:output_type -> cefas.v1.BanditRewardResponse
+	236, // 374: cefas.v1.Cefas.BanditDescribe:output_type -> cefas.v1.BanditDescribeResponse
+	153, // 375: cefas.v1.Cefas.UpdateStreamSpecification:output_type -> cefas.v1.UpdateStreamSpecificationResponse
+	25,  // 376: cefas.v1.Cefas.CreateServiceLevel:output_type -> cefas.v1.CreateServiceLevelResponse
+	27,  // 377: cefas.v1.Cefas.AlterServiceLevel:output_type -> cefas.v1.AlterServiceLevelResponse
+	29,  // 378: cefas.v1.Cefas.DropServiceLevel:output_type -> cefas.v1.DropServiceLevelResponse
+	31,  // 379: cefas.v1.Cefas.ListServiceLevels:output_type -> cefas.v1.ListServiceLevelsResponse
+	33,  // 380: cefas.v1.Cefas.PauseServiceLevel:output_type -> cefas.v1.PauseServiceLevelResponse
+	35,  // 381: cefas.v1.Cefas.ResumeServiceLevel:output_type -> cefas.v1.ResumeServiceLevelResponse
+	10,  // 382: cefas.v1.Cefas.CreateGlobalIndex:output_type -> cefas.v1.CreateGlobalIndexResponse
+	12,  // 383: cefas.v1.Cefas.DescribeGlobalIndex:output_type -> cefas.v1.DescribeGlobalIndexResponse
+	14,  // 384: cefas.v1.Cefas.DropGlobalIndex:output_type -> cefas.v1.DropGlobalIndexResponse
+	16,  // 385: cefas.v1.Cefas.ListGlobalIndexes:output_type -> cefas.v1.ListGlobalIndexesResponse
+	18,  // 386: cefas.v1.Cefas.RebuildGlobalIndex:output_type -> cefas.v1.RebuildGlobalIndexResponse
+	20,  // 387: cefas.v1.Cefas.PauseGlobalIndex:output_type -> cefas.v1.PauseGlobalIndexResponse
+	22,  // 388: cefas.v1.Cefas.ResumeGlobalIndex:output_type -> cefas.v1.ResumeGlobalIndexResponse
+	122, // 389: cefas.v1.Replica.ScanShard:output_type -> cefas.v1.Item
+	44,  // 390: cefas.v1.Replica.QueryIndex:output_type -> cefas.v1.IndexCandidate
+	39,  // 391: cefas.v1.Replica.BatchWriteMV:output_type -> cefas.v1.BatchWriteMVResponse
+	41,  // 392: cefas.v1.Replica.AtomicUpdateMV:output_type -> cefas.v1.AtomicUpdateMVResponse
+	43,  // 393: cefas.v1.Replica.BatchWriteGI:output_type -> cefas.v1.BatchWriteGIResponse
+	244, // 394: cefas.v1.Replica.ReadPart:output_type -> cefas.v1.ReadPartResponse
+	247, // 395: cefas.v1.Replica.ChangePart:output_type -> cefas.v1.ChangePartResponse
+	239, // 396: cefas.v1.CefasAtomic.AtomicUpdate:output_type -> cefas.v1.AtomicUpdateResponse
+	309, // [309:397] is the sub-list for method output_type
+	221, // [221:309] is the sub-list for method input_type
+	221, // [221:221] is the sub-list for extension type_name
+	221, // [221:221] is the sub-list for extension extendee
+	0,   // [0:221] is the sub-list for field type_name
 }
 
 func init() { file_cefas_proto_init() }
@@ -17122,6 +17669,7 @@ func file_cefas_proto_init() {
 	if File_cefas_proto != nil {
 		return
 	}
+	file_cefas_proto_msgTypes[29].OneofWrappers = []any{}
 	file_cefas_proto_msgTypes[108].OneofWrappers = []any{
 		(*AttributeValue_S)(nil),
 		(*AttributeValue_N)(nil),
@@ -17155,8 +17703,8 @@ func file_cefas_proto_init() {
 		File: protoimpl.DescBuilder{
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_cefas_proto_rawDesc), len(file_cefas_proto_rawDesc)),
-			NumEnums:      7,
-			NumMessages:   278,
+			NumEnums:      8,
+			NumMessages:   283,
 			NumExtensions: 0,
 			NumServices:   3,
 		},

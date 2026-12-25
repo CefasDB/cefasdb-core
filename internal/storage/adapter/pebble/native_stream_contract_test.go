@@ -36,7 +36,7 @@ func (r *blockedNativeCommit) Replicate(raw []byte) error {
 		close(r.first)
 		<-r.release
 	}
-	return r.db.ApplyCommittedBatch(raw)
+	return r.db.ApplyCommittedBatch(raw, nil)
 }
 
 func TestNativeStreamCommitCannotOmitDelayedFirstWrite(t *testing.T) {

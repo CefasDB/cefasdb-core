@@ -89,6 +89,9 @@ func (d *DB) shouldAppendChangeRecord(td types.TableDescriptor) bool {
 	}
 }
 
+// LogsStreams reports whether the change log has the changes of the tables with a stream.
+func (d *DB) LogsStreams() bool { return d.changeLogMode != ChangeLogModeOff }
+
 func (d *DB) appendChangeRecord(b *pebbledb.Batch, rec ChangeRecord) (ChangeRecord, error) {
 	if rec.Table == "" {
 		return rec, fmt.Errorf("change record table required")
@@ -565,7 +568,7 @@ func (d *DB) loadPersistedChangeIndex() (uint64, error) {
 // recover from a stale ChangeCounterKey after an unclean shutdown.
 func (d *DB) scanMaxChangeIndex() (uint64, error) {
 	lower, upper := storage.PrefixChangeLog()
-	it, err := d.Iter(lower, upper)
+	it, err := d.iterNoLane(lower, upper)
 	if err != nil {
 		return 0, err
 	}
@@ -625,6 +628,14 @@ func (d *DB) ReseedChangeIndex() error {
 
 func (d *DB) CurrentChangeIndex() (uint64, error) {
 	return d.changeIndex.Load(), nil
+}
+
+// SettledChangeIndex returns an index after which every new record comes, and whose write
+// and those of all records before it are over.
+func (d *DB) SettledChangeIndex() uint64 {
+	index := d.changeIndex.Load()
+	d.waitForWrites() // a write has its row locked from before it gets an index
+	return index
 }
 
 // ApplyStreamRetention runs one bounded physical CDC retention pass, then

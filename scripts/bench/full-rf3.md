@@ -13,7 +13,7 @@ settings on all voters for a comparison.
 
 | Flag | Default | Effect |
 | --- | --- | --- |
-| `-raft-quorum-sync` | false | Persist the Raft WAL and stable term/vote updates synchronously on each voter. A successful write still waits for majority commit and local application. This flag is independent of `-fsync` on the state database. |
+| `-raft-quorum-sync` | false | Persist the Raft WAL synchronously on each voter (votes always are). A successful write still waits for majority commit and local application. This flag is independent of `-fsync` on the state database. |
 | `-raft-apply-window` | 1 | Maximum merged proposals outstanding per group. Widths 2 through 4 require `-raft-quorum-sync`. A single producer preserves order and a FIFO resolver completes each proposal. |
 | `-storage-key-locks` | false | Per-DB active primary-key locks held through the write. The default uses 64 process-wide stripes. |
 | `-write-path-metrics` | false | Add `cefas_write_stage_seconds` to `/metrics`. Requires metrics. Installs the process-wide HashiCorp metrics sink at startup. |

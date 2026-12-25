@@ -13,6 +13,7 @@ import (
 	"github.com/CefasDb/cefasdb/internal/core/model"
 	"github.com/CefasDb/cefasdb/internal/placement"
 	"github.com/CefasDb/cefasdb/internal/server/http/httpx"
+	"github.com/CefasDb/cefasdb/internal/storage"
 	"github.com/CefasDb/cefasdb/internal/tracing"
 )
 
@@ -65,6 +66,7 @@ type clusterStatusResponse struct {
 	IsLeader          bool                       `json:"isLeader"`
 	SelfID            string                     `json:"selfId,omitempty"`
 	BindAddr          string                     `json:"bindAddr,omitempty"`
+	Format            int                        `json:"format"` // see storage.Format
 	LeaderHTTP        string                     `json:"leaderHttp,omitempty"`
 	RoutingEpoch      uint64                     `json:"routingEpoch,omitempty"`
 	PlacementVersion  uint64                     `json:"placementVersion,omitempty"`
@@ -81,7 +83,7 @@ type clusterStatusResponse struct {
 func (h *Handlers) HandleStatus(w http.ResponseWriter, r *http.Request) {
 	_, span := tracing.Tracer().Start(r.Context(), "ClusterStatus")
 	defer span.End()
-	resp := clusterStatusResponse{Mode: "single-node"}
+	resp := clusterStatusResponse{Mode: "single-node", Format: storage.Format}
 	if h.cluster != nil {
 		resp.Mode = "raft"
 		resp.SelfID = h.cluster.SelfID()

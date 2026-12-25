@@ -192,6 +192,105 @@ func TestUpdateTablePersistsAcrossReload(t *testing.T) {
 	}
 }
 
+// TestCreateLikeAnotherTable creates a table from the descriptor of another one, as the
+// restore of a backup does. What derives from that table does not derive from the new one.
+func TestCreateLikeAnotherTable(t *testing.T) {
+	c := openCat(t)
+	if err := c.Create(types.TableDescriptor{Name: "source", KeySchema: types.KeySchema{PK: "pk"}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.CreateGlobalIndex(types.GlobalIndexDescriptor{Name: "index", BaseTable: "source", IndexedColumn: "v"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.CreateView(types.MaterializedViewDescriptor{Name: "view", BaseTable: "source", KeySchema: types.KeySchema{PK: "v"}}); err != nil {
+		t.Fatal(err)
+	}
+	source, err := c.Describe("source")
+	if err != nil || len(source.GlobalIndexes) != 1 || len(source.MaterializedViews) != 1 {
+		t.Fatalf("the source is %+v, %v", source, err)
+	}
+	like := source
+	like.Name = "copy"
+	if err := c.Create(like); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := c.Describe("copy"); err != nil || len(got.GlobalIndexes)+len(got.MaterializedViews) > 0 {
+		t.Errorf("the new table is %+v, %v", got, err)
+	}
+	if err := c.Drop("copy"); err != nil {
+		t.Fatal(err)
+	}
+	if td, from, _, err := c.DerivedFrom("source", source.KeySchema); err != nil || len(from) != 2 || td == nil || td.Name != "source" {
+		t.Errorf("after the drop of the new table, %v derive from %v, %v", from, td, err)
+	}
+}
+
+// TestTableAsItIs: a write can have read the description of a table that was dropped or
+// changed since.
+func TestTableAsItIs(t *testing.T) {
+	c := openCat(t)
+	was := types.TableDescriptor{Name: "events", KeySchema: types.KeySchema{PK: "id"}}
+	if err := c.Create(was); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.ChangeTable("events", func(td *types.TableDescriptor) error {
+		td.TTLAttribute = "exp"
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	for _, ordered := range []bool{false, true} { // which says nothing without a sort key
+		if td, _, _, err := c.DerivedFrom("events", types.KeySchema{PK: "id", Ordered: ordered}); err != nil || td.TTLAttribute != "exp" {
+			t.Errorf("a write follows %+v, %v; want the TTL", td, err)
+		}
+	}
+	if err := c.Drop("events"); err != nil {
+		t.Fatal(err)
+	}
+	if td, _, _, err := c.DerivedFrom("events", was.KeySchema); !errors.Is(err, types.ErrTableNotFound) {
+		t.Errorf("a write follows the dropped table %+v, %v", td, err)
+	}
+	other := was
+	other.KeySchema.SK = "at"
+	if err := c.Create(other); err != nil {
+		t.Fatal(err)
+	}
+	if td, _, _, err := c.DerivedFrom("events", was.KeySchema); !errors.Is(err, pebble.ErrCatalogBehind) {
+		t.Errorf("a write with other keys follows %+v, %v; want an error", td, err)
+	}
+	if td, _, _, err := c.DerivedFrom("events", other.KeySchema); err != nil || td.KeySchema != other.KeySchema {
+		t.Errorf("a write follows %+v, %v; want the new table", td, err)
+	}
+	other.KeySchema.Ordered = true
+	if td, _, _, err := c.DerivedFrom("events", other.KeySchema); !errors.Is(err, pebble.ErrCatalogBehind) {
+		t.Errorf("a write with ordered sort keys follows %+v, %v; want an error", td, err)
+	}
+}
+
+// TestUpdateTableKeepsTheKeys: the rows are stored with these keys. A client that does not
+// know the flag leaves it out.
+func TestUpdateTableKeepsTheKeys(t *testing.T) {
+	c := openCat(t)
+	for name, ordered := range map[string]bool{"new": true, "old": false} {
+		td := types.TableDescriptor{Name: name, KeySchema: types.KeySchema{PK: "pk", SK: "sk", Ordered: ordered}}
+		if err := c.Create(td); err != nil {
+			t.Fatal(err)
+		}
+		td.TTLAttribute, td.KeySchema.Ordered = "exp", !ordered
+		if err := c.UpdateTable(td); err != nil {
+			t.Fatal(err)
+		}
+		for range 2 {
+			if got, err := c.Describe(name); err != nil || got.TTLAttribute != "exp" || got.KeySchema.Ordered != ordered {
+				t.Errorf("the table %s is %+v, %v", name, got, err)
+			}
+			if err := c.Reload(); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+}
+
 func TestCreateTableNormalizesStreamSpecification(t *testing.T) {
 	c := openCat(t)
 	td := types.TableDescriptor{

@@ -2,7 +2,9 @@ package query_test
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -10,6 +12,7 @@ import (
 
 	"github.com/CefasDb/cefasdb/internal/catalog"
 	queryhttp "github.com/CefasDb/cefasdb/internal/server/http/query"
+	cefassql "github.com/CefasDb/cefasdb/internal/sql"
 	pebble "github.com/CefasDb/cefasdb/internal/storage/adapter/pebble"
 	"github.com/CefasDb/cefasdb/pkg/types"
 )
@@ -28,13 +31,24 @@ func newHandlers(t *testing.T) (*queryhttp.Handlers, *pebble.DB, *catalog.Catalo
 		_ = db.Close()
 		t.Fatalf("catalog: %v", err)
 	}
-	storageFor := func(pkBytes []byte) (*pebble.DB, error) { return db, nil }
-	allShards := func() ([]*pebble.DB, error) { return []*pebble.DB{db}, nil }
-	spatialAllShards := func(td types.TableDescriptor, idxName string, q pebble.SpatialQuery) ([]types.Item, error) {
-		return db.SpatialQueryItems(td, idxName, q)
+	reads := queryhttp.Reads{
+		Partition: func(_ context.Context, _ []byte, _ bool, do func(*pebble.DB) error) error { return do(db) },
+		Query: func(ctx context.Context, td types.TableDescriptor, pkVal, low, high types.AttributeValue, limit int, _ bool) ([]types.Item, error) {
+			if low.T == types.AttrNull && high.T == types.AttrNull {
+				return db.QueryByPKCtx(ctx, td.Name, td.KeySchema, pkVal, limit)
+			}
+			return db.QueryByPKRangeCtx(ctx, td.Name, td.KeySchema, pkVal, low, high, limit)
+		},
+		Spatial: func(_ context.Context, td types.TableDescriptor, idxName string, q pebble.SpatialQuery) ([]types.Item, error) {
+			return db.SpatialQueryItems(td, idxName, q)
+		},
+		SQL: (&cefassql.Executor{Storage: db, Catalog: cat}).ExecuteContext,
+		WriteErr: func(w http.ResponseWriter, _ *http.Request, err error) {
+			http.Error(w, err.Error(), http.StatusTeapot)
+		},
 	}
 	ensureStrong := func(http.ResponseWriter, *http.Request) bool { return true }
-	h := queryhttp.New(cat, db, storageFor, allShards, spatialAllShards, ensureStrong, nil)
+	h := queryhttp.New(cat, reads, ensureStrong, nil)
 	return h, db, cat, func() { _ = db.Close() }
 }
 
@@ -303,4 +317,49 @@ func doSQL(t *testing.T, h *queryhttp.Handlers, query string, wantStatus int) *h
 		t.Fatalf("status = %d, want %d; query=%q body=%s", rec.Code, wantStatus, query, rec.Body.String())
 	}
 	return rec
+}
+
+// TestReadErrors checks that a read that fails does not look like one that found
+// nothing.
+func TestReadErrors(t *testing.T) {
+	_, db, cat, cleanup := newHandlers(t)
+	defer cleanup()
+	mustCreateTable(t, cat, types.TableDescriptor{Name: "t", KeySchema: types.KeySchema{PK: "id", SK: "sk"}})
+	failure := errors.New("disk failure")
+	h := queryhttp.New(cat, queryhttp.Reads{
+		Partition: func(context.Context, []byte, bool, func(*pebble.DB) error) error { return failure },
+		Query: func(context.Context, types.TableDescriptor, types.AttributeValue, types.AttributeValue, types.AttributeValue, int, bool) ([]types.Item, error) {
+			return nil, failure
+		},
+		Index: func(context.Context, types.TableDescriptor, string, types.AttributeValue, pebble.QueryOptions, bool) ([]types.Item, error) {
+			return nil, failure
+		},
+		Spatial: func(context.Context, types.TableDescriptor, string, pebble.SpatialQuery) ([]types.Item, error) {
+			return nil, failure
+		},
+		SQL: func(context.Context, cefassql.Plan) (*cefassql.Result, error) { return nil, failure },
+		WriteErr: func(w http.ResponseWriter, _ *http.Request, err error) {
+			if !errors.Is(err, failure) {
+				t.Errorf("answered with %v", err)
+			}
+			w.WriteHeader(http.StatusTeapot)
+		},
+	}, func(http.ResponseWriter, *http.Request) bool { return true }, nil)
+	for name, c := range map[string]struct {
+		handle http.HandlerFunc
+		body   string
+	}{
+		"partition": {h.HandleQuery, `{"table":"t","pkValue":{"S":"a"}}`},
+		"range":     {h.HandleQuery, `{"table":"t","pkValue":{"S":"a"},"skLow":{"S":"b"}}`},
+		"index":     {h.HandleQuery, `{"table":"t","indexName":"i","pkValue":{"S":"a"}}`},
+		"spatial":   {h.HandleSpatialQuery, `{"table":"t","indexName":"i","bbox":{}}`},
+		"sql":       {h.HandleSql, `{"query":"SELECT * FROM t WHERE id = 'a'"}`},
+	} {
+		rec := httptest.NewRecorder()
+		c.handle(rec, httptest.NewRequest(http.MethodPost, "/", bytes.NewBufferString(c.body)))
+		if rec.Code != http.StatusTeapot {
+			t.Errorf("%s: status = %d, want the one of WriteErr; body=%s", name, rec.Code, rec.Body)
+		}
+	}
+	_ = db
 }

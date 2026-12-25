@@ -22,7 +22,7 @@ import (
 	"github.com/CefasDb/cefasdb/internal/plugin/builtin/geohash"
 	"github.com/CefasDb/cefasdb/internal/plugin/builtin/haversine"
 	"github.com/CefasDb/cefasdb/internal/plugin/builtin/hll"
-	"github.com/CefasDb/cefasdb/internal/plugin/internal/pkid"
+	"github.com/CefasDb/cefasdb/internal/plugin/pkid"
 	"github.com/CefasDb/cefasdb/pkg/plugin"
 )
 

@@ -176,3 +176,21 @@ Rejected: defeats the purpose of distribution.
   original Phase 1 (#476) was closed without any change required.
 - ScyllaDB local secondary index reference:
   https://docs.scylladb.com/manual/stable/using-scylla/secondary-indexes/local-secondary-indexes.html
+
+## 2026-12-23 amendment: one index per store, fed by its commits
+
+Phases 2 and 3 are done, and the way the state is kept has changed. `pluginIndexMutationHook`,
+`ensurePluginIndexLocalState` and `pluginIndexLocal.entries` no longer exist, and the gauge
+`cefas_plugin_index_local_items` was not added.
+
+- **Unit.** There is one index per store (a replica of a shard) rather than one per node. A
+  store that is opened, split, restored from a snapshot or drained takes its index along.
+- **Feed.** An index follows what its store commits, on leaders and followers alike, in the
+  order of the commits. So no API can forget it. Writers do not wait for it unless it is
+  more than 4096 rows behind. A query first waits for what was committed before it.
+- **A row that a plugin cannot take** (a vector of another dimension) no longer fails the
+  write, which is already in the log then. The index leaves it out. Declare the attribute as
+  `V<dim>` to have it checked before the write.
+- **Query.** The coordinator asks one replica of each shard and merges by score. It fails
+  with `Unavailable` if a shard cannot be reached. Before, `TopK` returned the rows of the
+  shards on its own node only: 12 of 40 with three nodes and RF 1.

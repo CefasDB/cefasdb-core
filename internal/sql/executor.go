@@ -1,10 +1,13 @@
 package sql
 
 import (
+	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
+	"sync"
 
 	cquery "github.com/CefasDb/cefasdb/internal/core/query"
 	"github.com/CefasDb/cefasdb/internal/core/query/mmr"
@@ -20,35 +23,29 @@ type Result struct {
 	AffectedRows int
 }
 
-// ItemMutation describes one row-level DML change after the storage
-// mutation has succeeded. NewItem is nil for deletes; DeleteKey carries
-// the caller-supplied key even when the row did not previously exist.
-type ItemMutation struct {
-	Table     string
-	OldItem   types.Item
-	NewItem   types.Item
-	DeleteKey types.Item
-}
-
-// MutationHook lets API layers attach secondary maintenance to SQL DML
-// without teaching the SQL package about plugin registries.
-type MutationHook func(ItemMutation) error
-
 // Reader is the read surface the SQL executor needs from the storage
 // engine. Six methods over the limit suggested by the project's ISP
 // audit; kept together because each one is a distinct, irreducible
-// query type the executor must dispatch (point, PK range, GSI, spatial,
+// query type the executor must dispatch (point, partition, GSI, spatial,
 // scan). Splitting further would scatter the planner-to-storage
 // vocabulary across many tiny interfaces with no consumer benefit.
+//
+// The Visit forms stream encoded rows, so a SELECT stops reading at its
+// LIMIT and decodes only the columns it uses (see rowSink).
 //
 // Justification: read-side aggregate. Every method operates on items
 // fetched from the same storage namespace; SQL's planner decides which
 // to call based on the parsed statement shape, not on caller identity.
 type Reader interface {
 	GetItem(table string, ks types.KeySchema, key types.Item) (types.Item, error)
-	QueryByPK(table string, ks types.KeySchema, pkAttr types.AttributeValue, limit int) ([]types.Item, error)
-	QueryByPKRange(table string, ks types.KeySchema, pkAttr, skLow, skHigh types.AttributeValue, limit int) ([]types.Item, error)
-	QueryByGSI(td types.TableDescriptor, idxName string, gsiPKVal types.AttributeValue, opts pebble.QueryOptions) ([]types.Item, error)
+	VisitPartition(table string, ks types.KeySchema, pkVal types.AttributeValue, r pebble.KeyRange, visit pebble.RowVisitor) error
+	// VisitGSI visits the entries of all shards in order.
+	pebble.GSIReader
+	// EachGSIPart runs read, maybe at the same time, for readers that together
+	// have every entry of the GSIs once. It can run read again after an error,
+	// for the same entries.
+	EachGSIPart(ctx context.Context, read func(context.Context, pebble.GSIReader) error) error
+	VisitTable(table string, visit pebble.RowVisitor) error
 	SpatialQueryItems(td types.TableDescriptor, idxName string, q pebble.SpatialQuery) ([]types.Item, error)
 	ScanTable(table string, limit int) ([]types.Item, error)
 }
@@ -95,14 +92,18 @@ type CatalogMutator interface {
 type Executor struct {
 	Storage              Storage
 	Catalog              CatalogMutator
-	TableDropHook        func(table string) error
 	DistanceResolver     func(table, field string, target types.AttributeValue) (cquery.DistanceOp, error)
-	ANNCandidateResolver func(table, field string, target types.AttributeValue, limit int) ([]cquery.TopKResult, bool, error)
-	MutationHook         MutationHook
+	ANNCandidateResolver func(ctx context.Context, table, field string, target types.AttributeValue, limit int) ([]cquery.TopKResult, bool, error)
 }
 
-// Execute dispatches to the plan-specific path.
+// Execute is ExecuteContext without a way to cancel.
 func (e *Executor) Execute(plan Plan) (*Result, error) {
+	return e.ExecuteContext(context.Background(), plan)
+}
+
+// ExecuteContext dispatches to the plan-specific path. Once ctx is done a
+// SELECT stops reading, so a client that gave up leaves no scan behind.
+func (e *Executor) ExecuteContext(ctx context.Context, plan Plan) (*Result, error) {
 	switch p := plan.(type) {
 	case *PlanCreateTable:
 		return e.execCreate(p)
@@ -115,15 +116,15 @@ func (e *Executor) Execute(plan Plan) (*Result, error) {
 	case *PlanDelete:
 		return e.execDelete(p)
 	case *PlanGetItem:
-		return e.execGet(p)
+		return e.execGet(ctx, p)
 	case *PlanQuery:
-		return e.execQuery(p)
+		return e.execQuery(ctx, p)
 	case *PlanScan:
-		return e.execScan(p)
+		return e.execScan(ctx, p)
 	case *PlanSpatial:
-		return e.execSpatial(p)
+		return e.execSpatial(ctx, p)
 	case *PlanANN:
-		return e.execANN(p)
+		return e.execANN(ctx, p)
 	case *PlanCreateMaterializedView:
 		return e.execCreateMaterializedView(p)
 	case *PlanDropMaterializedView:
@@ -224,25 +225,15 @@ func (e *Executor) execDrop(p *PlanDropTable) (*Result, error) {
 	if err := e.Catalog.Drop(p.Name); err != nil {
 		return nil, err
 	}
-	if e.TableDropHook != nil {
-		if err := e.TableDropHook(p.Name); err != nil {
-			return nil, err
-		}
-	}
 	return &Result{AffectedRows: 1}, nil
 }
 
 func (e *Executor) execInsert(p *PlanPutItem) (*Result, error) {
-	var prior types.Item
-	if p.If != nil || e.MutationHook != nil {
+	if p.If != nil {
 		// The condition is evaluated under the item's key lock, on the item
 		// the put replaces: a separate read let several concurrent
 		// INSERT ... IF NOT EXISTS succeed.
-		var err error
-		prior, err = e.Storage.PutItemFunc(p.Descriptor, p.Item, pebble.PutOptions{}, func(cur types.Item) error {
-			if p.If == nil {
-				return nil
-			}
+		_, err := e.Storage.PutItemFunc(p.Descriptor, p.Item, pebble.PutOptions{}, func(cur types.Item) error {
 			ok, evalErr := EvalBool(p.If, cur, nil)
 			if evalErr != nil {
 				return evalErr
@@ -257,11 +248,6 @@ func (e *Executor) execInsert(p *PlanPutItem) (*Result, error) {
 		}
 	} else if err := e.Storage.PutItemWith(p.Descriptor, p.Item, pebble.PutOptions{}); err != nil {
 		return nil, err
-	}
-	if e.MutationHook != nil {
-		if err := e.MutationHook(ItemMutation{Table: p.Table, OldItem: cloneItem(prior), NewItem: cloneItem(p.Item)}); err != nil {
-			return nil, err
-		}
 	}
 	res := &Result{AffectedRows: 1}
 	switch p.Returning {
@@ -306,11 +292,6 @@ func (e *Executor) execUpdate(p *PlanUpdate) (*Result, error) {
 	if next == nil {
 		return &Result{AffectedRows: 0}, nil
 	}
-	if e.MutationHook != nil {
-		if err := e.MutationHook(ItemMutation{Table: p.Table, OldItem: cloneItem(oldImage), NewItem: cloneItem(next)}); err != nil {
-			return nil, err
-		}
-	}
 	res := &Result{AffectedRows: 1}
 	switch p.Returning {
 	case ReturningNew, ReturningAll:
@@ -323,7 +304,7 @@ func (e *Executor) execUpdate(p *PlanUpdate) (*Result, error) {
 
 func (e *Executor) execDelete(p *PlanDelete) (*Result, error) {
 	var oldImage types.Item
-	if p.If != nil || p.Returning != ReturningNone || e.MutationHook != nil {
+	if p.If != nil || p.Returning != ReturningNone {
 		// The condition and the old image come from the same locked read
 		// as the delete, so a concurrent write cannot slip in between.
 		prior, err := e.Storage.DeleteItemFunc(p.Descriptor, p.Key, func(prior types.Item) error {
@@ -345,11 +326,6 @@ func (e *Executor) execDelete(p *PlanDelete) (*Result, error) {
 		oldImage = prior
 	} else if err := e.Storage.DeleteItemWith(p.Descriptor, p.Key, pebble.DeleteOptions{}); err != nil {
 		return nil, err
-	}
-	if e.MutationHook != nil {
-		if err := e.MutationHook(ItemMutation{Table: p.Table, OldItem: cloneItem(oldImage), DeleteKey: cloneItem(p.Key)}); err != nil {
-			return nil, err
-		}
 	}
 	res := &Result{AffectedRows: 1}
 	if (p.Returning == ReturningOld || p.Returning == ReturningAll) && oldImage != nil {
@@ -488,16 +464,12 @@ func listAppend(item types.Item, args []Expr, prepend bool) (types.AttributeValu
 	if base.T != types.AttrL && base.T != types.AttrNull {
 		return types.AttributeValue{}, fmt.Errorf("list_append target must be a list (or absent)")
 	}
-	var listOut []types.AttributeValue
-	if base.T == types.AttrL {
-		listOut = base.L
-	}
+	// A new list: another attribute, or the old row, can have the one of base.
+	one := []types.AttributeValue{add}
 	if prepend {
-		listOut = append([]types.AttributeValue{add}, listOut...)
-	} else {
-		listOut = append(listOut, add)
+		return types.AttributeValue{T: types.AttrL, L: slices.Concat(one, base.L)}, nil
 	}
-	return types.AttributeValue{T: types.AttrL, L: listOut}, nil
+	return types.AttributeValue{T: types.AttrL, L: slices.Concat(base.L, one)}, nil
 }
 
 func numericIncrement(item types.Item, col string, delta types.AttributeValue) error {
@@ -531,25 +503,18 @@ func setMemberRemove(item types.Item, col string, val types.AttributeValue) erro
 	}
 	switch cur.T {
 	case types.AttrSS:
-		filtered := cur.SS[:0]
-		for _, s := range cur.SS {
-			if s != val.S {
-				filtered = append(filtered, s)
-			}
-		}
-		item[col] = types.AttributeValue{T: types.AttrSS, SS: filtered}
+		item[col] = types.AttributeValue{T: types.AttrSS, SS: without(cur.SS, val.S)}
 		return nil
 	case types.AttrNS:
-		filtered := cur.NS[:0]
-		for _, s := range cur.NS {
-			if s != val.N {
-				filtered = append(filtered, s)
-			}
-		}
-		item[col] = types.AttributeValue{T: types.AttrNS, NS: filtered}
+		item[col] = types.AttributeValue{T: types.AttrNS, NS: without(cur.NS, val.N)}
 		return nil
 	}
 	return fmt.Errorf("DELETE target must be a set")
+}
+
+// without returns a new set: the old row still has the one that it gets.
+func without(set []string, member string) []string {
+	return slices.DeleteFunc(slices.Clone(set), func(s string) bool { return s == member })
 }
 
 func parseNumber(s string) (float64, error) {
@@ -567,115 +532,82 @@ func formatNumber(f float64) string {
 	return strconv.FormatFloat(f, 'g', -1, 64)
 }
 
-func (e *Executor) execGet(p *PlanGetItem) (*Result, error) {
+func (e *Executor) execGet(ctx context.Context, p *PlanGetItem) (*Result, error) {
 	td, err := e.Catalog.Describe(p.Table)
 	if err != nil {
 		return nil, err
 	}
+	sink := &rowSink{ctx: ctx, count: p.Count, project: p.Project}
 	item, err := e.Storage.GetItem(p.Table, td.KeySchema, p.Key)
+	if errors.Is(err, types.ErrItemNotFound) {
+		return sink.result(nil)
+	}
 	if err != nil {
-		if errors.Is(err, types.ErrItemNotFound) {
-			return &Result{}, nil
-		}
 		return nil, err
 	}
-	return &Result{Rows: []types.Item{item}}, nil
+	_, err = sink.add(item)
+	return sink.result(err)
 }
 
-func (e *Executor) execQuery(p *PlanQuery) (*Result, error) {
-	var (
-		items []types.Item
-		err   error
-	)
-	openLow := p.SKLow.T == types.AttrNull
-	openHigh := p.SKHigh.T == types.AttrNull
-
+func (e *Executor) execQuery(ctx context.Context, p *PlanQuery) (*Result, error) {
+	r := p.Keys
+	r.Desc = p.OrderDesc
+	if p.PostFilter == nil {
+		r.Limit = p.Limit
+	}
+	sink := rowSink{ctx: ctx, where: p.PostFilter, count: p.Count, project: p.Project, limit: p.Limit}
 	switch {
-	case p.IndexName != "":
-		items, err = e.Storage.QueryByGSI(p.Descriptor, p.IndexName, p.PKValue, pebble.QueryOptions{
-			SKLow:  p.SKLow,
-			SKHigh: p.SKHigh,
-			Limit:  p.Limit,
-		})
-	case openLow && openHigh:
-		items, err = e.Storage.QueryByPK(p.Table, p.Descriptor.KeySchema, p.PKValue, p.Limit)
-	default:
-		items, err = e.Storage.QueryByPKRange(p.Table, p.Descriptor.KeySchema, p.PKValue, p.SKLow, p.SKHigh, p.Limit)
+	case p.IndexName == "":
+		return sink.result(e.Storage.VisitPartition(p.Table, p.Descriptor.KeySchema, p.PKValue, r, sink.visit))
+	case r.Limit > 0:
+		return sink.result(e.Storage.VisitGSI(p.Descriptor, p.IndexName, p.PKValue, r, sink.visit))
 	}
-	if err != nil {
-		return nil, err
-	}
-	if p.PostFilter != nil {
-		filtered := items[:0]
-		for _, it := range items {
-			keep, err := EvalBool(p.PostFilter, it, nil)
-			if err != nil {
-				return nil, err
-			}
-			if keep {
-				filtered = append(filtered, it)
-			}
+	// The filter runs on each part. Any of them can have the first rows, so each one is
+	// read up to LIMIT.
+	sink.keepKeys = true
+	var mu sync.Mutex
+	var sinks []*rowSink
+	err := e.Storage.EachGSIPart(ctx, func(ctx context.Context, part pebble.GSIReader) error {
+		s := sink
+		s.ctx = ctx
+		if err := part.VisitGSI(p.Descriptor, p.IndexName, p.PKValue, r, s.visit); err != nil {
+			return err
 		}
-		items = filtered
-	}
-	if p.Count {
-		return &Result{AffectedRows: len(items)}, nil
-	}
-	if p.OrderDesc {
-		reverse(items)
-	}
-	if len(p.Project) > 0 {
-		project(items, p.Project)
-	}
-	return &Result{Rows: items}, nil
-}
-
-func (e *Executor) execScan(p *PlanScan) (*Result, error) {
-	sourceLimit := p.Limit
-	if p.Predicate != nil || p.Count {
-		sourceLimit = 0
-	}
-	items, err := e.Storage.ScanTable(p.Table, sourceLimit)
+		mu.Lock()
+		defer mu.Unlock()
+		sinks = append(sinks, &s)
+		return nil
+	})
 	if err != nil {
 		return nil, err
 	}
-	if p.Predicate != nil {
-		filtered := items[:0]
-		for _, it := range items {
-			keep, err := EvalBool(p.Predicate, it, nil)
-			if err != nil {
-				return nil, err
-			}
-			if keep {
-				filtered = append(filtered, it)
-			}
+	return mergeSinks(sinks, p.OrderDesc).result(nil)
+}
+
+func (e *Executor) execScan(ctx context.Context, p *PlanScan) (*Result, error) {
+	sink := &rowSink{ctx: ctx, where: p.Predicate, count: p.Count, project: p.Project, limit: p.Limit}
+	return sink.result(e.Storage.VisitTable(p.Table, sink.visit))
+}
+
+func (e *Executor) execSpatial(ctx context.Context, p *PlanSpatial) (*Result, error) {
+	q := p.Query
+	if p.PostFilter == nil {
+		q.Limit = p.Limit
+	}
+	items, err := e.Storage.SpatialQueryItems(p.Descriptor, p.IndexName, q)
+	if err != nil {
+		return nil, err
+	}
+	sink := &rowSink{ctx: ctx, where: p.PostFilter, count: p.Count, project: p.Project, limit: p.Limit}
+	for _, item := range items {
+		if more, err := sink.add(item); err != nil || !more {
+			return sink.result(err)
 		}
-		items = filtered
 	}
-	if p.Limit > 0 && len(items) > p.Limit {
-		items = items[:p.Limit]
-	}
-	if p.Count {
-		return &Result{AffectedRows: len(items)}, nil
-	}
-	if len(p.Project) > 0 {
-		project(items, p.Project)
-	}
-	return &Result{Rows: items}, nil
+	return sink.result(nil)
 }
 
-func (e *Executor) execSpatial(p *PlanSpatial) (*Result, error) {
-	items, err := e.Storage.SpatialQueryItems(p.Descriptor, p.IndexName, p.Query)
-	if err != nil {
-		return nil, err
-	}
-	if len(p.Project) > 0 {
-		project(items, p.Project)
-	}
-	return &Result{Rows: items}, nil
-}
-
-func (e *Executor) execANN(p *PlanANN) (*Result, error) {
+func (e *Executor) execANN(ctx context.Context, p *PlanANN) (*Result, error) {
 	if e.DistanceResolver == nil {
 		return nil, fmt.Errorf("ANN distance resolver not configured")
 	}
@@ -692,7 +624,7 @@ func (e *Executor) execANN(p *PlanANN) (*Result, error) {
 			}
 			fanout = p.Limit * overscan
 		}
-		rows, ok, err := e.ANNCandidateResolver(p.Table, p.Field, p.Target, fanout)
+		rows, ok, err := e.ANNCandidateResolver(ctx, p.Table, p.Field, p.Target, fanout)
 		if err != nil {
 			return nil, err
 		}
@@ -838,24 +770,8 @@ func (e *Executor) finishANN(p *PlanANN, rows []cquery.TopKResult, op cquery.Dis
 	return &Result{Rows: out}, nil
 }
 
-func reverse(items []types.Item) {
-	for i, j := 0, len(items)-1; i < j; i, j = i+1, j-1 {
-		items[i], items[j] = items[j], items[i]
-	}
-}
-
 func project(items []types.Item, cols []string) {
-	keep := make(map[string]struct{}, len(cols))
-	for _, c := range cols {
-		keep[c] = struct{}{}
-	}
 	for i, it := range items {
-		out := make(types.Item, len(cols))
-		for k, v := range it {
-			if _, ok := keep[k]; ok {
-				out[k] = v
-			}
-		}
-		items[i] = out
+		items[i] = pickColumns(it, cols)
 	}
 }

@@ -3263,6 +3263,8 @@ const (
 	Replica_BatchWriteMV_FullMethodName   = "/cefas.v1.Replica/BatchWriteMV"
 	Replica_AtomicUpdateMV_FullMethodName = "/cefas.v1.Replica/AtomicUpdateMV"
 	Replica_BatchWriteGI_FullMethodName   = "/cefas.v1.Replica/BatchWriteGI"
+	Replica_ReadPart_FullMethodName       = "/cefas.v1.Replica/ReadPart"
+	Replica_ChangePart_FullMethodName     = "/cefas.v1.Replica/ChangePart"
 )
 
 // ReplicaClient is the client API for Replica service.
@@ -3279,28 +3281,26 @@ type ReplicaClient interface {
 	// that shard. Returns UNAVAILABLE when the receiving node does not
 	// host the shard, so the caller can try a different peer.
 	ScanShard(ctx context.Context, in *ScanShardRequest, opts ...grpc.CallOption) (grpc.ServerStreamingClient[Item], error)
-	// QueryIndex runs a plugin-backed secondary index query against
-	// the local slice on the receiving node and streams candidates
-	// back. Coordinators fan QueryIndex out across every node hosting
-	// a replica of the table to build the full result set.
+	// QueryIndex streams what a plugin index finds in the rows of one shard,
+	// the best first, for a node that does not have a replica of it. Returns
+	// UNAVAILABLE when the receiving node has none either, or does not know the
+	// index yet.
 	QueryIndex(ctx context.Context, in *QueryIndexRequest, opts ...grpc.CallOption) (grpc.ServerStreamingClient[IndexCandidate], error)
-	// BatchWriteMV applies a materialized-view cascade directly to the
-	// receiving node's local pebble store, bypassing raft entirely.
-	// Materialized views are explicitly RF=1: only the owning node
-	// holds the rows; if the owner is lost the view is rebuilt via
-	// RefreshMaterializedView. Skipping consensus eliminates the
-	// cascade's per-shard raft latency on every base BatchWriteItem.
+	// BatchWriteMV, AtomicUpdateMV and BatchWriteGI have no effect: a node of an
+	// older version calls them to keep the rows of materialized views and global
+	// indexes on the receiving node. Now each shard has what its own rows give.
 	BatchWriteMV(ctx context.Context, in *BatchWriteMVRequest, opts ...grpc.CallOption) (*BatchWriteMVResponse, error)
-	// AtomicUpdateMV applies counter deltas to an aggregate materialized
-	// view row on the receiving node. Same RF=1 ownership model as
-	// BatchWriteMV: the coordinator routes by the MV key and the owner
-	// mutates its local view row directly.
 	AtomicUpdateMV(ctx context.Context, in *AtomicUpdateMVRequest, opts ...grpc.CallOption) (*AtomicUpdateMVResponse, error)
-	// BatchWriteGI applies a global-secondary-index cascade directly
-	// to the receiving node's local pebble store, bypassing raft.
-	// Same RF=1 rationale as BatchWriteMV: pointer rows are
-	// reconstructible from the base via RebuildGlobalIndex.
 	BatchWriteGI(ctx context.Context, in *BatchWriteGIRequest, opts ...grpc.CallOption) (*BatchWriteGIResponse, error)
+	// ReadPart returns the rows of a materialized view, a global index or a GSI
+	// partition that one shard has, in the order of their keys, for a node that
+	// merges those of all shards. It takes the part of the shard from the same
+	// header as ScanShard, and fails for the same reasons.
+	ReadPart(ctx context.Context, in *ReadPartRequest, opts ...grpc.CallOption) (*ReadPartResponse, error)
+	// ChangePart does for one shard what follows from a change of the catalog, which
+	// is on another shard. Only the leader of the shard can. It returns UNAVAILABLE
+	// on the others, or if its catalog does not have the change yet.
+	ChangePart(ctx context.Context, in *ChangePartRequest, opts ...grpc.CallOption) (*ChangePartResponse, error)
 }
 
 type replicaClient struct {
@@ -3379,6 +3379,26 @@ func (c *replicaClient) BatchWriteGI(ctx context.Context, in *BatchWriteGIReques
 	return out, nil
 }
 
+func (c *replicaClient) ReadPart(ctx context.Context, in *ReadPartRequest, opts ...grpc.CallOption) (*ReadPartResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(ReadPartResponse)
+	err := c.cc.Invoke(ctx, Replica_ReadPart_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *replicaClient) ChangePart(ctx context.Context, in *ChangePartRequest, opts ...grpc.CallOption) (*ChangePartResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(ChangePartResponse)
+	err := c.cc.Invoke(ctx, Replica_ChangePart_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 // ReplicaServer is the server API for Replica service.
 // All implementations must embed UnimplementedReplicaServer
 // for forward compatibility.
@@ -3393,28 +3413,26 @@ type ReplicaServer interface {
 	// that shard. Returns UNAVAILABLE when the receiving node does not
 	// host the shard, so the caller can try a different peer.
 	ScanShard(*ScanShardRequest, grpc.ServerStreamingServer[Item]) error
-	// QueryIndex runs a plugin-backed secondary index query against
-	// the local slice on the receiving node and streams candidates
-	// back. Coordinators fan QueryIndex out across every node hosting
-	// a replica of the table to build the full result set.
+	// QueryIndex streams what a plugin index finds in the rows of one shard,
+	// the best first, for a node that does not have a replica of it. Returns
+	// UNAVAILABLE when the receiving node has none either, or does not know the
+	// index yet.
 	QueryIndex(*QueryIndexRequest, grpc.ServerStreamingServer[IndexCandidate]) error
-	// BatchWriteMV applies a materialized-view cascade directly to the
-	// receiving node's local pebble store, bypassing raft entirely.
-	// Materialized views are explicitly RF=1: only the owning node
-	// holds the rows; if the owner is lost the view is rebuilt via
-	// RefreshMaterializedView. Skipping consensus eliminates the
-	// cascade's per-shard raft latency on every base BatchWriteItem.
+	// BatchWriteMV, AtomicUpdateMV and BatchWriteGI have no effect: a node of an
+	// older version calls them to keep the rows of materialized views and global
+	// indexes on the receiving node. Now each shard has what its own rows give.
 	BatchWriteMV(context.Context, *BatchWriteMVRequest) (*BatchWriteMVResponse, error)
-	// AtomicUpdateMV applies counter deltas to an aggregate materialized
-	// view row on the receiving node. Same RF=1 ownership model as
-	// BatchWriteMV: the coordinator routes by the MV key and the owner
-	// mutates its local view row directly.
 	AtomicUpdateMV(context.Context, *AtomicUpdateMVRequest) (*AtomicUpdateMVResponse, error)
-	// BatchWriteGI applies a global-secondary-index cascade directly
-	// to the receiving node's local pebble store, bypassing raft.
-	// Same RF=1 rationale as BatchWriteMV: pointer rows are
-	// reconstructible from the base via RebuildGlobalIndex.
 	BatchWriteGI(context.Context, *BatchWriteGIRequest) (*BatchWriteGIResponse, error)
+	// ReadPart returns the rows of a materialized view, a global index or a GSI
+	// partition that one shard has, in the order of their keys, for a node that
+	// merges those of all shards. It takes the part of the shard from the same
+	// header as ScanShard, and fails for the same reasons.
+	ReadPart(context.Context, *ReadPartRequest) (*ReadPartResponse, error)
+	// ChangePart does for one shard what follows from a change of the catalog, which
+	// is on another shard. Only the leader of the shard can. It returns UNAVAILABLE
+	// on the others, or if its catalog does not have the change yet.
+	ChangePart(context.Context, *ChangePartRequest) (*ChangePartResponse, error)
 	mustEmbedUnimplementedReplicaServer()
 }
 
@@ -3439,6 +3457,12 @@ func (UnimplementedReplicaServer) AtomicUpdateMV(context.Context, *AtomicUpdateM
 }
 func (UnimplementedReplicaServer) BatchWriteGI(context.Context, *BatchWriteGIRequest) (*BatchWriteGIResponse, error) {
 	return nil, status.Errorf(codes.Unimplemented, "method BatchWriteGI not implemented")
+}
+func (UnimplementedReplicaServer) ReadPart(context.Context, *ReadPartRequest) (*ReadPartResponse, error) {
+	return nil, status.Errorf(codes.Unimplemented, "method ReadPart not implemented")
+}
+func (UnimplementedReplicaServer) ChangePart(context.Context, *ChangePartRequest) (*ChangePartResponse, error) {
+	return nil, status.Errorf(codes.Unimplemented, "method ChangePart not implemented")
 }
 func (UnimplementedReplicaServer) mustEmbedUnimplementedReplicaServer() {}
 func (UnimplementedReplicaServer) testEmbeddedByValue()                 {}
@@ -3537,6 +3561,42 @@ func _Replica_BatchWriteGI_Handler(srv interface{}, ctx context.Context, dec fun
 	return interceptor(ctx, in, info, handler)
 }
 
+func _Replica_ReadPart_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(ReadPartRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(ReplicaServer).ReadPart(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: Replica_ReadPart_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(ReplicaServer).ReadPart(ctx, req.(*ReadPartRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _Replica_ChangePart_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(ChangePartRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(ReplicaServer).ChangePart(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: Replica_ChangePart_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(ReplicaServer).ChangePart(ctx, req.(*ChangePartRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 // Replica_ServiceDesc is the grpc.ServiceDesc for Replica service.
 // It's only intended for direct use with grpc.RegisterService,
 // and not to be introspected or modified (even as a copy)
@@ -3555,6 +3615,14 @@ var Replica_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "BatchWriteGI",
 			Handler:    _Replica_BatchWriteGI_Handler,
+		},
+		{
+			MethodName: "ReadPart",
+			Handler:    _Replica_ReadPart_Handler,
+		},
+		{
+			MethodName: "ChangePart",
+			Handler:    _Replica_ChangePart_Handler,
 		},
 	},
 	Streams: []grpc.StreamDesc{

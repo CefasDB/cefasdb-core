@@ -101,6 +101,13 @@ spec:
               valueFrom:
                 fieldRef:
                   fieldPath: metadata.namespace
+            {{- if .Values.identity.peerTokenSecretName }}
+            - name: CEFAS_IDENTITY_PEER_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.identity.peerTokenSecretName }}
+                  key: {{ .Values.identity.peerTokenSecretKey }}
+            {{- end }}
           ports:
             - name: http
               containerPort: {{ .Values.service.http }}

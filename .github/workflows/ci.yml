@@ -37,6 +37,8 @@ jobs:
           cache: true
       - name: go test -race -shuffle=on
         continue-on-error: true
+        env:
+          CEFAS_TEST_SEED: ${{ github.run_number }} # each run tries other random cases, see internal/testutil/random
         run: go test -race -count=1 -shuffle=on -covermode=atomic -coverpkg=./... -coverprofile=cover.out ./...
       - name: upload coverage profile
         if: always()

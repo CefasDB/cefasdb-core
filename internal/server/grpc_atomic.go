@@ -79,17 +79,15 @@ func (s *AtomicServer) AtomicUpdate(ctx context.Context, req *cefaspb.AtomicUpda
 	if err != nil {
 		return nil, status.Error(codes.InvalidArgument, err.Error())
 	}
-	targets, err := s.core.writeTargetsForPK(pkBytes)
-	if err != nil {
-		return nil, mapStorageErr(err)
-	}
-	defer targets.Release()
-
-	res, err := targets.primary.AtomicUpdate(td, key, pebble.AtomicOptions{
-		Condition: req.GetCondition(),
-		Binds:     binds,
-		RequestID: req.GetRequestId(),
-		Actions:   actions,
+	var res pebble.AtomicResult
+	err = s.core.on(ctx, pkBytes, func(db *pebble.DB) (err error) {
+		res, err = db.AtomicUpdate(td, key, pebble.AtomicOptions{
+			Condition: req.GetCondition(),
+			Binds:     binds,
+			RequestID: req.GetRequestId(),
+			Actions:   actions,
+		})
+		return err
 	})
 	if err != nil {
 		if errors.Is(err, storage.ErrConditionFailed) {
@@ -100,25 +98,6 @@ func (s *AtomicServer) AtomicUpdate(ctx context.Context, req *cefaspb.AtomicUpda
 		}
 		return nil, mapStorageErr(err)
 	}
-	// Mirror the resulting item to dual-write targets so split-shard
-	// readers see the post-image consistently with non-atomic writes.
-	if err := targets.MirrorPutItem(td, res.Item); err != nil {
-		return nil, mapStorageErr(err)
-	}
-	pluginPlan := pluginIndexWritePlan{
-		deltas: []pluginIndexDelta{{
-			oldItem: clonePluginIndexItem(res.OldItem),
-			newItem: clonePluginIndexItem(res.Item),
-		}},
-	}
-	pluginPlan.descriptors, err = s.core.pluginIndexBuildDescriptors(td)
-	if err != nil {
-		return nil, mapWriteMutationErr(err)
-	}
-	if err := s.core.applyPluginIndexPlan(pluginPlan); err != nil {
-		return nil, mapWriteMutationErr(err)
-	}
-
 	returned := make([]*cefaspb.AttributeValue, len(res.Returned))
 	for i := range res.Returned {
 		returned[i] = attrToPB(res.Returned[i])

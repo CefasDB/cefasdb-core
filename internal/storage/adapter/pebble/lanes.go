@@ -3,7 +3,8 @@ package pebble
 import (
 	"fmt"
 	"runtime"
-	"sort"
+	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -50,17 +51,12 @@ type laneJob struct {
 	done     chan error
 }
 
-// slQueue is the per-service-level FIFO that feeds the DRR
-// scheduler. shares decides the deficit increment per round; the
-// dispatcher accumulates deficit and drains up to deficit jobs per
-// round before yielding. shares is atomic so ensureQueue can
-// refresh it concurrently with the dispatcher loop. deficit stays
-// dispatcher-local — only the dispatcher goroutine reads or writes.
+// slQueue has the jobs of a service level, in order. shares is how many of them
+// the dispatcher takes in each round; ensureQueue may change it at any time.
 type slQueue struct {
-	name    string
-	shares  atomic.Int32
-	deficit int
-	jobs    chan laneJob
+	name   string
+	shares atomic.Int32
+	jobs   chan laneJob
 
 	queued atomic.Int64
 	served atomic.Uint64
@@ -69,14 +65,13 @@ type slQueue struct {
 type laneExecutor struct {
 	name        string
 	workers     int
-	fastDefault chan laneJob // single-queue fast path when only "default" SL is in use
+	fastDefault *slQueue // the default service level, with one share
 
-	mu       sync.RWMutex
-	queues   map[string]*slQueue
-	drrOrder []string
+	mu     sync.Mutex                 // to add a level
+	levels atomic.Pointer[[]*slQueue] // the other ones, by name
 
-	dispatch  chan laneJob // dispatcher → workers
-	refreshCh chan struct{}
+	dispatch  chan laneJob  // dispatcher → workers
+	refreshCh chan struct{} // there is a job in one of levels
 	closeCh   chan struct{}
 
 	closed atomic.Bool
@@ -145,12 +140,12 @@ func newLaneExecutor(name string, workers, fastQueue int) *laneExecutor {
 	l := &laneExecutor{
 		name:        name,
 		workers:     workers,
-		fastDefault: make(chan laneJob, fastQueue),
-		queues:      make(map[string]*slQueue),
+		fastDefault: newSLQueue(types.DefaultServiceLevelName, 1, fastQueue),
 		dispatch:    make(chan laneJob, workers*2),
 		refreshCh:   make(chan struct{}, 1),
 		closeCh:     make(chan struct{}),
 	}
+	l.levels.Store(new([]*slQueue))
 	l.wg.Add(workers + 1)
 	go l.dispatcher()
 	for i := 0; i < workers; i++ {
@@ -159,100 +154,54 @@ func newLaneExecutor(name string, workers, fastQueue int) *laneExecutor {
 	return l
 }
 
-// dispatcher implements the deficit-round-robin scheduler when more
-// than one service level is registered. In the single-SL fast path
-// it just forwards from fastDefault to the worker channel — the
-// degenerate case is FIFO, identical in throughput to the old
-// single-queue executor.
+func newSLQueue(name string, shares, size int) *slQueue {
+	q := &slQueue{name: name, jobs: make(chan laneJob, size)}
+	q.shares.Store(int32(shares))
+	return q
+}
+
+// dispatcher passes the jobs on to the workers, round after round. In each round it
+// takes as many jobs of a service level as that has shares, so no level waits for
+// longer than a round, however many jobs the others have. All jobs cost the same
+// here: that is deficit round-robin without a deficit to keep.
 func (l *laneExecutor) dispatcher() {
 	defer l.wg.Done()
-	for {
-		// Always drain the fast-default channel first: it is the
-		// path for un-tagged callers and for the implicit "default"
-		// SL, and every closed-channel signal lands here.
+	defer close(l.dispatch) // the workers end once they have done the jobs in it
+	for !l.closed.Load() {
+		served := l.serve(l.fastDefault)
+		for _, q := range *l.levels.Load() {
+			served = l.serve(q) || served
+		}
+		if served {
+			continue
+		}
 		select {
-		case job, ok := <-l.fastDefault:
-			if !ok {
-				// fastDefault closed → close dispatch channel and
-				// stop. Worker loops will drain remaining work then
-				// exit.
-				close(l.dispatch)
-				return
-			}
-			l.dispatch <- job
-			continue
+		case job := <-l.fastDefault.jobs:
+			l.pass(l.fastDefault, job)
+		case <-l.refreshCh:
 		case <-l.closeCh:
-			close(l.dispatch)
-			return
-		default:
-		}
-
-		l.mu.RLock()
-		snap := make([]*slQueue, 0, len(l.queues))
-		for _, name := range l.drrOrder {
-			snap = append(snap, l.queues[name])
-		}
-		l.mu.RUnlock()
-
-		if len(snap) == 0 {
-			// Block until a job hits fastDefault or a new SL queue
-			// is registered.
-			select {
-			case job, ok := <-l.fastDefault:
-				if !ok {
-					close(l.dispatch)
-					return
-				}
-				l.dispatch <- job
-			case <-l.refreshCh:
-			case <-l.closeCh:
-				close(l.dispatch)
-				return
-			}
-			continue
-		}
-
-		served := false
-		for _, q := range snap {
-			q.deficit += int(q.shares.Load())
-			for q.deficit > 0 {
-				select {
-				case job := <-q.jobs:
-					q.queued.Add(-1)
-					select {
-					case l.dispatch <- job:
-						q.deficit--
-						q.served.Add(1)
-						served = true
-					case <-l.closeCh:
-						close(l.dispatch)
-						return
-					}
-				default:
-					// Empty SL queue — drop the unused deficit
-					// rather than carry it forward so a long-idle
-					// queue cannot accumulate a burst quota.
-					q.deficit = 0
-					goto nextSL
-				}
-			}
-		nextSL:
-		}
-		if !served {
-			select {
-			case job, ok := <-l.fastDefault:
-				if !ok {
-					close(l.dispatch)
-					return
-				}
-				l.dispatch <- job
-			case <-l.refreshCh:
-			case <-l.closeCh:
-				close(l.dispatch)
-				return
-			}
 		}
 	}
+	l.failQueued()
+}
+
+// serve gives q its turns in a round, and reports whether it had a job.
+func (l *laneExecutor) serve(q *slQueue) bool {
+	for n := range q.shares.Load() {
+		select {
+		case job := <-q.jobs:
+			l.pass(q, job)
+		default:
+			return n > 0
+		}
+	}
+	return true
+}
+
+func (l *laneExecutor) pass(q *slQueue, job laneJob) {
+	q.queued.Add(-1)
+	q.served.Add(1)
+	l.dispatch <- job
 }
 
 func (l *laneExecutor) worker() {
@@ -274,16 +223,20 @@ func (l *laneExecutor) submit(fn func() error) error {
 	return l.submitSL(types.DefaultServiceLevelName, 1, fn)
 }
 
-// submitSL enqueues fn under the named service level. shares is the
-// DRR weight; non-default SLs allocate (and reuse) a per-SL queue
-// on first call. Submitting under "default" with shares=1 stays on
-// the fast path.
+// submitSL runs fn under the named service level and returns its error, or
+// ErrClosed if the executor closes before it gets to fn. shares is the weight of
+// the level, except for the default one. The first call for another level allocates
+// its queue.
 func (l *laneExecutor) submitSL(slName string, shares int, fn func() error) error {
 	if l == nil {
 		return fn()
 	}
 	if l.closed.Load() {
-		return fmt.Errorf("db lane %s closed", l.name)
+		return l.closedErr()
+	}
+	q := l.fastDefault
+	if slName != "" && slName != types.DefaultServiceLevelName {
+		q = l.ensureQueue(slName, shares)
 	}
 	job := laneJob{
 		enqueued: time.Now(),
@@ -291,60 +244,75 @@ func (l *laneExecutor) submitSL(slName string, shares int, fn func() error) erro
 		done:     make(chan error, 1),
 	}
 	l.queued.Add(1)
-	if slName == "" || slName == types.DefaultServiceLevelName {
-		select {
-		case l.fastDefault <- job:
-		case <-l.closeCh:
-			l.queued.Add(-1)
-			return fmt.Errorf("db lane %s closed", l.name)
-		}
-		return <-job.done
-	}
-	q := l.ensureQueue(slName, shares)
 	q.queued.Add(1)
 	select {
 	case q.jobs <- job:
 	case <-l.closeCh:
 		l.queued.Add(-1)
 		q.queued.Add(-1)
-		return fmt.Errorf("db lane %s closed", l.name)
+		return l.closedErr()
 	}
-	// Nudge the dispatcher if it is parked waiting for work.
-	select {
-	case l.refreshCh <- struct{}{}:
-	default:
+	if q != l.fastDefault {
+		// Wake up the dispatcher if it is waiting for work.
+		select {
+		case l.refreshCh <- struct{}{}:
+		default:
+		}
+	}
+	if l.closed.Load() {
+		// The dispatcher may have ended before the job was in the queue.
+		l.failQueued()
 	}
 	return <-job.done
+}
+
+func (l *laneExecutor) closedErr() error { return fmt.Errorf("db lane %s: %w", l.name, ErrClosed) }
+
+// failQueued answers the jobs that nobody is going to run.
+func (l *laneExecutor) failQueued() {
+	for _, q := range append([]*slQueue{l.fastDefault}, *l.levels.Load()...) {
+		for empty := false; !empty; {
+			select {
+			case job := <-q.jobs:
+				l.queued.Add(-1)
+				q.queued.Add(-1)
+				job.done <- l.closedErr()
+			default:
+				empty = true
+			}
+		}
+	}
 }
 
 func (l *laneExecutor) ensureQueue(slName string, shares int) *slQueue {
 	if shares <= 0 {
 		shares = 1
 	}
-	l.mu.RLock()
-	q, ok := l.queues[slName]
-	l.mu.RUnlock()
-	if ok {
-		q.shares.Store(int32(shares))
+	find := func() *slQueue {
+		for _, q := range *l.levels.Load() {
+			if q.name == slName {
+				q.shares.Store(int32(shares))
+				return q
+			}
+		}
+		return nil
+	}
+	if q := find(); q != nil {
 		return q
 	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	if q, ok := l.queues[slName]; ok {
-		q.shares.Store(int32(shares))
+	if q := find(); q != nil {
 		return q
 	}
-	q = &slQueue{
-		name: slName,
-		jobs: make(chan laneJob, perSLQueueSize),
-	}
-	q.shares.Store(int32(shares))
-	l.queues[slName] = q
-	l.drrOrder = append(l.drrOrder, slName)
-	sort.Strings(l.drrOrder)
+	q := newSLQueue(slName, shares, perSLQueueSize)
+	levels := append(slices.Clone(*l.levels.Load()), q)
+	slices.SortFunc(levels, func(a, b *slQueue) int { return strings.Compare(a.name, b.name) })
+	l.levels.Store(&levels)
 	return q
 }
 
+// Close waits for the jobs that a worker has, and makes the others fail.
 func (l *laneExecutor) Close() {
 	if l == nil {
 		return
@@ -353,7 +321,6 @@ func (l *laneExecutor) Close() {
 		return
 	}
 	close(l.closeCh)
-	close(l.fastDefault)
 	l.wg.Wait()
 }
 
@@ -369,14 +336,7 @@ func (l *laneExecutor) snapshot() LaneSnapshot {
 		Ops:         l.ops.Load(),
 		QueueWaitNs: l.queueWaitNs.Load(),
 	}
-	l.mu.RLock()
-	defer l.mu.RUnlock()
-	if len(l.queues) == 0 {
-		return out
-	}
-	out.ServiceLevels = make([]SLLaneSnapshot, 0, len(l.queues))
-	for _, name := range l.drrOrder {
-		q := l.queues[name]
+	for _, q := range *l.levels.Load() {
 		out.ServiceLevels = append(out.ServiceLevels, SLLaneSnapshot{
 			Name:       q.name,
 			Shares:     int(q.shares.Load()),

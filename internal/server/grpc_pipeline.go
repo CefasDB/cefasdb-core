@@ -82,7 +82,7 @@ func (s *GRPCServer) Recommend(ctx context.Context, req *cefaspb.RecommendReques
 	reasons := reasonSet{}
 
 	start := time.Now()
-	topk, scanned, err := s.recommendCandidates(req.GetTable(), req.GetField(), req.GetDistanceOperator(), target, candidateLimit, dist)
+	topk, scanned, err := s.recommendCandidates(ctx, req.GetTable(), req.GetField(), req.GetDistanceOperator(), target, candidateLimit, dist)
 	if err != nil {
 		return nil, err
 	}
@@ -156,8 +156,8 @@ func (s *GRPCServer) Recommend(ctx context.Context, req *cefaspb.RecommendReques
 	return resp, nil
 }
 
-func (s *GRPCServer) recommendCandidates(table, field, explicit string, target types.AttributeValue, candidateLimit int, dist cquery.DistanceOp) ([]cquery.TopKResult, int, error) {
-	if ann, ok, err := s.indexedANNTopK(table, field, target, candidateLimit, explicit); err != nil {
+func (s *GRPCServer) recommendCandidates(ctx context.Context, table, field, explicit string, target types.AttributeValue, candidateLimit int, dist cquery.DistanceOp) ([]cquery.TopKResult, int, error) {
+	if ann, ok, err := s.indexedANNTopK(ctx, table, field, target, candidateLimit, explicit); err != nil {
 		return nil, 0, err
 	} else if ok {
 		return ann.rows, ann.candidateCount, nil
@@ -165,7 +165,7 @@ func (s *GRPCServer) recommendCandidates(table, field, explicit string, target t
 	if strings.TrimSpace(explicit) == "" {
 		return nil, 0, status.Errorf(codes.FailedPrecondition, "no ann index for %s.%s", table, field)
 	}
-	rows, scanned, err := s.exactScanTopK(table, field, target, candidateLimit, dist, explicit)
+	rows, scanned, err := s.exactScanTopK(ctx, table, field, target, candidateLimit, dist, explicit)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -404,7 +404,7 @@ func (s *GRPCServer) RecordReward(ctx context.Context, req *cefaspb.RecordReward
 	if req.GetDecisionId() != "" {
 		rec, found, err := s.loadDecision(req.GetDecisionId())
 		if err != nil {
-			return nil, status.Errorf(codes.Internal, "decision log: %v", err)
+			return nil, mapStorageErr(fmt.Errorf("decision log: %w", err))
 		}
 		if !found {
 			return nil, status.Error(codes.NotFound, "decision not found")
@@ -434,7 +434,7 @@ func (s *GRPCServer) GetDecision(ctx context.Context, req *cefaspb.GetDecisionRe
 	}
 	rec, found, err := s.loadDecision(req.GetDecisionId())
 	if err != nil {
-		return nil, status.Errorf(codes.Internal, "decision log: %v", err)
+		return nil, mapStorageErr(fmt.Errorf("decision log: %w", err))
 	}
 	return &cefaspb.GetDecisionResponse{Found: found, Decision: rec}, nil
 }
