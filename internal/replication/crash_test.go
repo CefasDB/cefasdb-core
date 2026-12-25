@@ -685,6 +685,19 @@ func TestTermIsUsedOnce(t *testing.T) {
 // for new entries until the log is as long as before.
 func TestLongEndIsLost(t *testing.T) {
 	t.Parallel()
+	// The two voters lose the long end only if no leader changes while it is written: with a new vote their logs
+	// wait for the disk, and a crash takes nothing. On a slow computer a leader does change now and then, and
+	// there is nothing to test.
+	for range 5 {
+		if longEndIsLost(t) {
+			return
+		}
+	}
+	t.Fatal("no two voters ever lost the long end of their logs")
+}
+
+// longEndIsLost returns false if the voters lost nothing, so that the test has to begin again.
+func longEndIsLost(t *testing.T) bool {
 	const lost = 8000
 	addrs := freeAddrs(t, 3)
 	all := make([]*testServer, len(addrs))
@@ -774,7 +787,8 @@ func TestLongEndIsLost(t *testing.T) {
 	// because Raft goes on after the last entry that it has applied.
 	middle, entry := third.raft.raft.AppliedIndex()-lost/2, hraft.Log{}
 	if err := newLogStore(third.log.Raw(), nil).GetLog(middle, &entry); !errors.Is(err, hraft.ErrLogNotFound) && (err != nil || entry.Type != hraft.LogNoop) {
-		t.Fatalf("%s still has entry %d of the long end, of type %v and term %d, error %v", third.id, middle, entry.Type, entry.Term, err)
+		t.Logf("%s still has entry %d of the long end, of type %v and term %d, error %v: the others have not lost it", third.id, middle, entry.Type, entry.Term, err)
+		return false
 	}
 	write(all)
 	if took := time.Since(moved); took > 5*time.Second {
@@ -787,6 +801,7 @@ func TestLongEndIsLost(t *testing.T) {
 			t.Errorf("%s and %s are not the same", s.id, all[0].id)
 		}
 	}
+	return true
 }
 
 // TestKilledVoters kills some of three voters, or all. A write must survive if a majority
