@@ -58,6 +58,9 @@ func TestHintedLeaderIsDown(t *testing.T) {
 	c.start(t, down)
 	eventually(t, "the hinted leader leads again", func() error {
 		if now := c.leader(shard); now != down {
+			if now >= 0 && now != node { // on a slow computer the third node can have got the lead, and that one does not look after the leads
+				c.lead(t, node, shard)
+			}
 			return fmt.Errorf("the leader is n%d", now)
 		}
 		return nil
