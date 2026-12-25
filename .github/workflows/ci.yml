@@ -29,10 +29,6 @@ jobs:
   test:
     name: race tests (warn-only — phase 0a)
     runs-on: ubuntu-latest
-    strategy: # TEMPORARY: six samples of this job, to find the tests that fail by chance. Not for master.
-      fail-fast: false
-      matrix:
-        sample: [1, 2, 3, 4, 5, 6]
     steps:
       - uses: actions/checkout@v6
       - uses: actions/setup-go@v6
@@ -42,10 +38,10 @@ jobs:
       - name: go test -race -shuffle=on
         continue-on-error: true
         env:
-          CEFAS_TEST_SEED: ${{ github.run_number }}${{ matrix.sample }} # each run tries other random cases, see internal/testutil/random
+          CEFAS_TEST_SEED: ${{ github.run_number }} # each run tries other random cases, see internal/testutil/random
         run: go test -race -count=1 -shuffle=on -covermode=atomic -coverpkg=./... -coverprofile=cover.out ./...
       - name: upload coverage profile
-        if: always() && matrix.sample == 1
+        if: always()
         uses: actions/upload-artifact@v7
         with:
           name: coverage
