@@ -49,6 +49,7 @@ type testServer struct {
 	disk     *vfs.MemFS // for the log, if not in dir
 
 	applyTimeout time.Duration // if not the default
+	window       int           // how many entries can be on their way, if more than 1
 
 	store *pebble.DB
 	log   interface {
@@ -197,6 +198,7 @@ func (s *testServer) start(between func()) {
 	raft, err := Open(context.Background(), Config{
 		Path: filepath.Join(s.dir, "raft"), SelfID: s.id, BindAddr: s.addrs[s.id], StreamLayer: s.line, PeerAddrs: s.addrs, Bootstrap: !s.joins,
 		CommittedApplier: steps{s.store, midway, s.gets}, HeartbeatMS: 200, ElectionMS: 200, LeaderLeaseMS: 150, CommitMS: 5, ApplyTimeout: s.applyTimeout, LogOutput: said{s},
+		ApplyWindow: s.window, QuorumSync: s.window > 1,
 	}, s.store.Raw(), s.log.Raw())
 	if err != nil {
 		s.t.Fatal(err)

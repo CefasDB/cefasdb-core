@@ -170,7 +170,7 @@ type DB struct {
 	leaderCh chan bool
 	opened   chan struct{} // closed once raft is there
 	stopCh   chan struct{}
-	stopped  chan struct{} // closed once Raft has stopped
+	stopped  chan struct{} // closed once Raft has stopped, with merging
 	reads    sync.RWMutex  // see whileOpen
 
 	loops   sync.WaitGroup // settleLoop and baseLoop
@@ -181,8 +181,8 @@ type DB struct {
 	// requests, merges concurrent ones into a single pebble.Batch,
 	// and submits a single raft.Apply with the merged Repr. Collapses
 	// N small log entries and N FSM commits into one.
-	applyCh      chan *applyReq
-	applyStopped chan struct{}
+	applyCh chan *applyReq
+	merging sync.Mutex // held while the loop uses what the requests have, which is only before Raft stops
 }
 
 type applyReq struct {
@@ -249,7 +249,6 @@ func Open(ctx context.Context, cfg Config, pdb *pebbledb.DB, raftStores ...*pebb
 		stopped:        make(chan struct{}),
 		settled:        make(chan struct{}, 1),
 		applyCh:        make(chan *applyReq, raftApplyChanBuf),
-		applyStopped:   make(chan struct{}),
 	}
 
 	logs, stable := newRaftStores(raftPDB, cfg.QuorumSync)
@@ -462,16 +461,17 @@ func (d *DB) Close() error {
 			return fmt.Errorf("raft shutdown: %w", err)
 		}
 	}
+	d.merging.Lock()
 	select {
 	case <-d.stopped:
 	default:
 		close(d.stopped)
 	}
+	d.merging.Unlock()
 	d.loops.Wait()
 	if closer := d.trans; closer != nil {
 		_ = closer.Close()
 	}
-	<-d.applyStopped
 	d.reads.Lock()
 	defer d.reads.Unlock()
 	return nil
@@ -939,17 +939,15 @@ func (d *DB) Replicate(repr []byte) error {
 	case <-d.stopCh:
 		return errClosing
 	}
-	// A send can win the select concurrently with the final stop drain.
-	// Only a fully stopped resolver guarantees no remaining access to repr.
 	select {
 	case err := <-req.done:
 		return err
-	case <-d.applyStopped:
+	case <-d.stopped: // nobody uses repr any more
 		select {
 		case err := <-req.done:
 			return err
 		default:
-			return errors.New("raft: db closed before submission")
+			return errClosing // the group can have it all the same: see ask
 		}
 	}
 }
@@ -985,8 +983,8 @@ func (d *DB) ReplicateInTerm(repr []byte, term uint64) error {
 	return err
 }
 
-// Reject queued requests before closing applyStopped. A racing sender that
-// misses this drain still observes applyStopped in Replicate.
+// rejectQueuedApplies ends the requests that are not in an entry yet. A racing sender that
+// misses this drain still observes stopped in Replicate.
 func (d *DB) rejectQueuedApplies() {
 	for {
 		select {
@@ -1006,9 +1004,11 @@ func (d *DB) rejectQueuedApplies() {
 //
 // Exactly one goroutine submits the merged entries, including when
 // local completion of earlier entries overlaps the next submission.
+//
+// When Raft stops, it can leave an entry without an answer: see ask. Then the loop waits for ever. It does
+// not use ask, which is one goroutine for each entry and makes writes slower. So nobody may wait for the loop.
 func (d *DB) applyLoop() {
-	defer close(d.applyStopped)
-	window, stats := newApplyWindow(d.cfg.ApplyWindow), d.cfg.WriteStats
+	window := newApplyWindow(d.cfg.ApplyWindow)
 	defer window.close()
 	for {
 		var first *applyReq
@@ -1018,42 +1018,56 @@ func (d *DB) applyLoop() {
 			return
 		case first = <-d.applyCh:
 		}
-
-		ready := drainApplyRequests(first, d.applyCh)
-		if stats != nil {
-			for _, req := range ready {
-				stats.Since(writestats.Queue, req.queued)
-			}
+		if p, ok := d.submit(first); ok {
+			window.track(p)
 		}
-		start := stats.Start()
-		repr, reqs := mergeApplyRequests(ready)
-		if len(reqs) == 0 {
-			continue
-		}
-
-		// Leadership may have shifted between the IsLeader check and
-		// here; bail out cleanly. Submitters retry against the new
-		// leader through the existing not-leader path.
-		if !d.IsLeader() {
-			rejectApplyRequests(reqs, ErrNotLeader)
-			continue
-		}
-
-		repr, done, err := d.forEarlier(repr)
-		var cp []byte
-		if err == nil {
-			cp, err = d.payloadEncoder.encodeOwned(repr)
-		}
-		if err != nil {
-			rejectApplyRequests(reqs, fmt.Errorf("raft apply: encode payload: %w", err))
-			continue
-		}
-		stats.Since(writestats.Merge, start)
-		start = stats.Start()
-		future := d.apply(cp, d.cfg.applyTimeout())
-		stats.Since(writestats.Submit, start)
-		window.track(pendingApply{future, reqs, done})
 	}
+}
+
+// submit makes an entry of a request and those that wait behind it. It returns false if there is none.
+func (d *DB) submit(first *applyReq) (pendingApply, bool) {
+	d.merging.Lock()
+	defer d.merging.Unlock()
+	select {
+	case <-d.stopped: // and Replicate has returned
+		return pendingApply{}, false
+	default:
+	}
+	stats := d.cfg.WriteStats
+	ready := drainApplyRequests(first, d.applyCh)
+	if stats != nil {
+		for _, req := range ready {
+			stats.Since(writestats.Queue, req.queued)
+		}
+	}
+	start := stats.Start()
+	repr, reqs := mergeApplyRequests(ready)
+	if len(reqs) == 0 {
+		return pendingApply{}, false
+	}
+
+	// Leadership may have shifted between the IsLeader check and
+	// here; bail out cleanly. Submitters retry against the new
+	// leader through the existing not-leader path.
+	if !d.IsLeader() {
+		rejectApplyRequests(reqs, ErrNotLeader)
+		return pendingApply{}, false
+	}
+
+	repr, done, err := d.forEarlier(repr)
+	var cp []byte
+	if err == nil {
+		cp, err = d.payloadEncoder.encodeOwned(repr)
+	}
+	if err != nil {
+		rejectApplyRequests(reqs, fmt.Errorf("raft apply: encode payload: %w", err))
+		return pendingApply{}, false
+	}
+	stats.Since(writestats.Merge, start)
+	start = stats.Start()
+	future := d.raft.Apply(cp, d.cfg.applyTimeout())
+	stats.Since(writestats.Submit, start)
+	return pendingApply{future, reqs, done}, true
 }
 
 // forEarlier lets the first commands of this node also do what takesMark says. The function that it returns, if

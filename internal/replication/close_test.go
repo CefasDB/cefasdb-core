@@ -8,6 +8,7 @@ import (
 	"math"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -41,16 +42,19 @@ func (s *testServer) oneWrite(key string, n uint64) []byte {
 }
 
 // TestCloseAnswersAll: a node closes while entries wait for the state machine. When Raft stops, it leaves
-// some of them without an answer. Whoever waits for one would do so for ever, and Close too.
+// some of them without an answer. Whoever waits for one would do so for ever, and Close too. After the
+// answer nobody may use the batch of the caller any more, who can write the next one into the same memory.
 func TestCloseAnswersAll(t *testing.T) {
 	for _, test := range []struct {
-		who string
-		ask func(d *DB, repr []byte) error
+		who    string
+		window int
+		ask    func(d *DB, repr []byte) error
 	}{
-		{"writes", (*DB).Replicate},
-		{"writes in a term", func(d *DB, repr []byte) error { return d.ReplicateInTerm(repr, d.Term()) }},
-		{"strong reads", func(d *DB, _ []byte) error { return d.Barrier(10 * time.Second) }},
-		{"the loop that wants a snapshot", func(d *DB, _ []byte) error {
+		{"writes", 1, (*DB).Replicate},
+		{"writes, with several entries on their way", MaxApplyWindow, (*DB).Replicate},
+		{"writes in a term", 1, func(d *DB, repr []byte) error { return d.ReplicateInTerm(repr, d.Term()) }},
+		{"strong reads", 1, func(d *DB, _ []byte) error { return d.Barrier(10 * time.Second) }},
+		{"the loop that wants a snapshot", 1, func(d *DB, _ []byte) error {
 			d.fsm.history.least.Store(math.MaxUint64)
 			select {
 			case d.settled <- struct{}{}:
@@ -62,7 +66,7 @@ func TestCloseAnswersAll(t *testing.T) {
 		t.Run(test.who, func(t *testing.T) {
 			t.Parallel()
 			for range 4 {
-				s := &testServer{t: t, id: "n0", dir: t.TempDir(), addrs: freeAddrs(t, 1)}
+				s := &testServer{t: t, id: "n0", dir: t.TempDir(), addrs: freeAddrs(t, 1), window: test.window}
 				s.start(nil)
 				g := &group{t: t, all: []*testServer{s}}
 				g.write(1, s)
@@ -75,7 +79,10 @@ func TestCloseAnswersAll(t *testing.T) {
 				var asked sync.WaitGroup
 				for n := range uint64(8) {
 					repr := s.oneWrite("one", n)
-					asked.Go(func() { _ = test.ask(d, repr) })
+					asked.Go(func() {
+						_ = test.ask(d, repr)
+						clear(repr)
+					})
 				}
 				if err := waitUntil(func() error {
 					if d.raft.AppliedIndex() <= first.Index() {
@@ -113,6 +120,96 @@ func TestCloseAnswersAll(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// TestCloseWaitsForTheMerge: a batch belongs to its caller again as soon as the write has ended. So no write may end while
+// the loop makes an entry of it, and the loop may use none after that.
+func TestCloseWaitsForTheMerge(t *testing.T) {
+	t.Parallel()
+	s := &testServer{t: t, id: "n0", dir: t.TempDir(), addrs: freeAddrs(t, 1)}
+	s.start(nil)
+	(&group{t: t, all: []*testServer{s}}).write(1, s)
+	d, written, closed := s.raft, make(chan error, 2), make(chan error, 1)
+	d.merging.Lock() // as the loop has it
+	for range cap(written) {
+		repr := s.oneWrite("one", 1)
+		go func() { written <- d.Replicate(repr) }()
+	}
+	if err := waitUntil(func() error {
+		if len(d.applyCh) != 1 {
+			return errors.New("the loop has none of the writes")
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	go func() { closed <- d.Close() }()
+	time.Sleep(300 * time.Millisecond)
+	if len(written) > 0 || len(closed) > 0 {
+		t.Errorf("%d writes have ended too early, and Close %d times", len(written), len(closed))
+	}
+	d.merging.Unlock()
+	if err := <-closed; err != nil {
+		t.Error(err)
+	}
+	for range cap(written) {
+		if err := <-written; err == nil {
+			t.Error("the group has not got a write, and yet it is certain")
+		}
+	}
+	late := &applyReq{repr: []byte("no batch"), done: make(chan error, 1)}
+	if _, ok := d.submit(late); ok || len(late.done) > 0 {
+		t.Error("the loop looks at a request after the end")
+	}
+	s.stop()
+}
+
+// TestCloseWhileManyWrite: every write ends, and then its batch belongs to the caller again. Only the race
+// detector notices if somebody still reads it.
+func TestCloseWhileManyWrite(t *testing.T) {
+	t.Parallel()
+	for round := range 20 {
+		s := &testServer{t: t, id: "n0", dir: t.TempDir(), addrs: freeAddrs(t, 1), window: 1 + round%2*(MaxApplyWindow-1)}
+		s.start(nil)
+		(&group{t: t, all: []*testServer{s}}).write(1, s)
+		var writers sync.WaitGroup
+		var written atomic.Int64
+		d := s.raft
+		for id := range 200 {
+			repr := s.oneWrite(fmt.Sprint("of-", id), 1)
+			own := bytes.Clone(repr)
+			writers.Go(func() {
+				for {
+					err := d.Replicate(repr)
+					clear(repr)
+					if err != nil {
+						return
+					}
+					written.Add(1)
+					copy(repr, own)
+				}
+			})
+		}
+		if err := waitUntil(func() error {
+			if written.Load() < int64(1000+100*round) {
+				return errors.New("they do not write")
+			}
+			return nil
+		}); err != nil {
+			t.Error(err)
+		}
+		s.stop()
+		ended := make(chan struct{})
+		go func() {
+			writers.Wait()
+			close(ended)
+		}()
+		select {
+		case <-ended:
+		case <-time.After(20 * time.Second):
+			t.Fatal("a write never ends")
+		}
 	}
 }
 
