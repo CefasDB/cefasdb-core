@@ -35,6 +35,21 @@ type logStore struct {
 	// the lost snapshots: see history.losesBeginning.
 	mu     sync.Mutex
 	begins func(b *pebbledb.Batch, upTo uint64) (bool, error)
+
+	// With each lead, Raft starts a goroutine that looks at the oldest entry every ten seconds, and its
+	// shutdown does not wait for that one. So FirstIndex and GetLog can come when the stores are closed,
+	// and Pebble panics then. They hold open while they read, and after closing they return an error.
+	open   sync.RWMutex
+	closed bool
+}
+
+var errLogClosed = errors.New("raft: the log is closed")
+
+// closing is called when Raft has stopped, before the store of the log closes.
+func (s *logStore) closing() {
+	s.open.Lock()
+	defer s.open.Unlock()
+	s.closed = true
 }
 
 // raftLogs is the log as Raft sees it. It notices when a follower cannot take the entries of the
@@ -219,7 +234,14 @@ func decodeLog(value []byte, out *hraft.Log) error {
 	return nil
 }
 
-func (s *logStore) FirstIndex() (uint64, error) { return s.next(0) }
+func (s *logStore) FirstIndex() (uint64, error) {
+	s.open.RLock()
+	defer s.open.RUnlock()
+	if s.closed {
+		return 0, errLogClosed
+	}
+	return s.next(0)
+}
 
 // next returns the first entry from one on that the log has, or 0 if there is none.
 func (s *logStore) next(from uint64) (uint64, error) {
@@ -258,6 +280,11 @@ func (s *logStore) previous(to uint64) (uint64, error) {
 }
 
 func (s *logStore) GetLog(index uint64, log *hraft.Log) error {
+	s.open.RLock()
+	defer s.open.RUnlock()
+	if s.closed {
+		return errLogClosed
+	}
 	val, closer, err := s.pebble.Get(logKey(index))
 	if errors.Is(err, pebbledb.ErrNotFound) {
 		return errLogNotFound

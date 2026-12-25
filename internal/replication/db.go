@@ -159,6 +159,7 @@ var ErrNotFound = pebbledb.ErrNotFound
 type DB struct {
 	pebble         *pebbledb.DB
 	raftPebble     *pebbledb.DB
+	logs           *logStore
 	raft           *hraft.Raft
 	fsm            *fsm
 	trans          *transport
@@ -252,6 +253,7 @@ func Open(ctx context.Context, cfg Config, pdb *pebbledb.DB, raftStores ...*pebb
 	}
 
 	logs, stable := newRaftStores(raftPDB, cfg.QuorumSync)
+	d.logs = logs
 	logs.stats = cfg.WriteStats
 	snaps, err := newSnapshotStore(cfg.Path + "/snapshots")
 	if err != nil {
@@ -474,6 +476,9 @@ func (d *DB) Close() error {
 	}
 	d.reads.Lock()
 	defer d.reads.Unlock()
+	if d.logs != nil {
+		d.logs.closing() // a goroutine of Raft can still come: see logStore.open
+	}
 	return nil
 }
 
